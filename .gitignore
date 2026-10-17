@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+dev-config/
+.env
+.env.*
+!.env.example
+.tools/
+dist/
+

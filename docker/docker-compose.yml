@@ -1,0 +1,22 @@
+services:
+  primetime:
+    image: ${PRIMETIME_IMAGE:?Set PRIMETIME_IMAGE to the private GHCR image tag}
+    platform: linux/amd64
+    restart: unless-stopped
+    ports:
+      - "${PRIMETIME_BIND_IP:?Set the NAS LAN IP}:8090:8090"
+    environment:
+      PRIMETIME_HOST: 0.0.0.0
+      PRIMETIME_PORT: "8090"
+      TZ: ${TZ:-America/New_York}
+      JELLYFIN_URL: ${JELLYFIN_URL:-}
+      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+    volumes:
+      - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
