@@ -50,6 +50,7 @@ final class PlaybackProbe: ObservableObject {
                 status = "Offset must be before the end of A."
                 return
             }
+            let seekRequested = CACurrentMediaTime()
             let sought = await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
                                            toleranceBefore: .zero, toleranceAfter: .zero)
             guard run == generation else { return }
@@ -58,7 +59,7 @@ final class PlaybackProbe: ObservableObject {
                 status = "The seek was interrupted."
                 return
             }
-            record("Seek completed", CACurrentMediaTime() - requested)
+            record("Seek call → completion", CACurrentMediaTime() - seekRequested)
             status = "Playing A; B is queued"
             player.play()
             poll = Task { [weak self] in
@@ -79,10 +80,11 @@ final class PlaybackProbe: ObservableObject {
                         if firstA == nil {
                             firstA = now
                             self.record("Request → first decoded A frame", now - requested)
+                            self.record("Seek call → first decoded A frame", now - seekRequested)
                         }
                     }
-                    if self.player.currentItem === itemB,
-                       Self.consumeFrame(outputB, hostTime: now), firstB == nil {
+                    if firstB == nil, self.player.currentItem === itemB,
+                       Self.consumeFrame(outputB, hostTime: now) {
                         firstB = now
                         self.status = "Playing B"
                         if let lastA {
