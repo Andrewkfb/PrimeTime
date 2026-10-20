@@ -14,13 +14,15 @@ import Testing
     for url in ["file:///tmp/key", "http://name:password@nas", "http://nas?api_key=secret", "http://nas/#fragment"] {
         #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: url, apiKey: "secret") }
     }
+    #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: "http://nas", apiKey: #"se"cret"#) }
 }
 
 @Test func jellyfinUsesAuthHeaderAndPreservesBasePath() async throws {
     let config = try JellyfinConfiguration(url: "http://nas:8096/jellyfin/", apiKey: "test-secret")
     let client = JellyfinClient(configuration: config) { request in
         #expect(request.url?.absoluteString == "http://nas:8096/jellyfin/Library/VirtualFolders")
-        #expect(request.value(forHTTPHeaderField: "X-Emby-Token") == "test-secret")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == #"MediaBrowser Token="test-secret""#)
+        #expect(request.value(forHTTPHeaderField: "X-Emby-Token") == nil)
         #expect(request.url?.query == nil)
         return (Data(#"[{"ItemId":"movies","Name":"Movies","CollectionType":"movies"},{"ItemId":"videos","Name":"Home Videos","CollectionType":null}]"#.utf8), 200)
     }

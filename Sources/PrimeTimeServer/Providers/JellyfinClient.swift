@@ -43,7 +43,8 @@ struct JellyfinClient: LibraryProvider {
     func libraries() async throws -> [MediaLibrary] {
         let url = configuration.baseURL.appendingPathComponent("Library/VirtualFolders")
         var request = URLRequest(url: url)
-        request.setValue(configuration.apiKey, forHTTPHeaderField: "X-Emby-Token")
+        // Jellyfin 12 rejects the legacy X-Emby-Token header with 401.
+        request.setValue("MediaBrowser Token=\"\(configuration.apiKey)\"", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, status) = try await transport(request)
         guard status == 200 else { throw JellyfinError.httpStatus(status) }

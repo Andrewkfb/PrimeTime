@@ -58,7 +58,7 @@ class JellyfinFixture(http.server.BaseHTTPRequestHandler):
     requests = []
 
     def do_GET(self):
-        type(self).requests.append((self.path, self.headers.get("X-Emby-Token")))
+        type(self).requests.append((self.path, self.headers.get("Authorization")))
         self.send_response(type(self).status)
         self.send_header("Content-Type", "application/json")
         if type(self).status == 302:
@@ -84,7 +84,7 @@ def main():
         with server(binary, f"http://127.0.0.1:{fixture.server_port}/jellyfin") as base:
             status, body = get(base + "/jellyfin/ping")
             assert status == 200 and json.loads(body)["libraries"][0]["id"] == "movies"
-            assert JellyfinFixture.requests == [("/jellyfin/Library/VirtualFolders", "fixture-key")]
+            assert JellyfinFixture.requests == [("/jellyfin/Library/VirtualFolders", 'MediaBrowser Token="fixture-key"')]
             for upstream_status, upstream_body in [(401, b"fixture-key"), (200, b"invalid JSON"), (302, b"")]:
                 JellyfinFixture.status, JellyfinFixture.body = upstream_status, upstream_body
                 status, body = get(base + "/jellyfin/ping")

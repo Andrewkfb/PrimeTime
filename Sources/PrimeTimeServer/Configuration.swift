@@ -33,7 +33,7 @@ struct JellyfinConfiguration: Sendable {
               components.query == nil, components.fragment == nil,
               let baseURL = components.url,
               !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !apiKey.contains("\r"), !apiKey.contains("\n") else {
+              !apiKey.contains("\r"), !apiKey.contains("\n"), !apiKey.contains("\"") else {
             throw ConfigurationError("Set both JELLYFIN_URL (an HTTP(S) base URL) and JELLYFIN_API_KEY.")
         }
         self.baseURL = baseURL
