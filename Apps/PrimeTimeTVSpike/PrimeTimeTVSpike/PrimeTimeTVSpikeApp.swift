@@ -33,6 +33,12 @@ struct SpikeView: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(50)
+        .task {
+            // Unattended runs (the tvOS Simulator has no touch input to press Play).
+            if ProcessInfo.processInfo.environment["SPIKE_AUTOSTART"] == "1" {
+                await playback.start(urlA: urlA, urlB: urlB, offset: offset)
+            }
+        }
         .onDisappear { playback.stop() }
     }
 }
