@@ -1,5 +1,6 @@
-// Settings. M1 has Appearance only; channel groups, renumbering, playout and Apple TV arrive in M2.
-import { escapeHTML } from "./main.js";
+// Settings: channel groups, renumbering, the playout panel, server-wide Apple TV settings and appearance.
+import { api } from "./api.js";
+import { escapeHTML as h, toast, formatDateTime } from "./main.js";
 
 const THEME_KEY = "primetime.theme";
 
@@ -14,26 +15,174 @@ export function applyTheme(theme) {
 }
 
 export function renderSettings(view) {
-  const theme = storedTheme();
-  const options = [["auto", "Automatic"], ["light", "Light"], ["dark", "Dark"]];
+  const state = { groups: [], disposed: false };
   view.innerHTML = `
     <div class="page-head"><h1>Settings</h1></div>
-    <section class="panel">
-      <h2>Appearance</h2>
-      <div class="segmented" role="group" aria-label="Theme">
-        ${options.map(([value, label]) => `<button type="button" data-theme-option="${value}" aria-pressed="${value === theme}">${escapeHTML(label)}</button>`).join("")}
-      </div>
-      <p class="meta">Automatic follows your system's light or dark setting.</p>
-    </section>
-    <section class="panel">
-      <h2>Coming in Milestone 2</h2>
-      <p class="meta">Channel groups, renumbering, the playout panel and the server-wide Apple TV settings.</p>
-    </section>`;
-  view.querySelectorAll("[data-theme-option]").forEach((button) => {
-    button.addEventListener("click", () => {
-      applyTheme(button.dataset.themeOption);
-      view.querySelectorAll("[data-theme-option]").forEach((b) => b.setAttribute("aria-pressed", String(b === button)));
+    <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="renumber-panel"></section>
+    <section class="panel" id="appletv-panel"><h2>Apple TV</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="playout-panel"><h2>Playout</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="appearance-panel"></section>`;
+  loadGroups();
+  loadAppleTV();
+  loadPlayout();
+  renderAppearance();
+
+  // MARK: Groups
+
+  async function loadGroups() {
+    try {
+      state.groups = (await api.groups()).groups;
+    } catch (error) {
+      document.getElementById("groups-panel").innerHTML = `<h2>Channel groups</h2><p class="meta">${h(error.message)}</p>`;
+      return;
+    }
+    if (state.disposed) return;
+    renderGroups();
+    renderRenumber();
+  }
+
+  function renderGroups() {
+    const el = document.getElementById("groups-panel");
+    el.innerHTML = `<h2>Channel groups</h2>
+      <p class="meta">Groups filter the guide on the Apple TV and here. A channel can be in several. Deleting a group keeps its channels.</p>
+      <ul class="settings-list">${state.groups.map((g) => `
+        <li data-id="${g.id}"><input value="${h(g.name)}" maxlength="40" aria-label="Group name"><span class="meta">${g.channelCount} ${g.channelCount === 1 ? "channel" : "channels"}</span>
+          <span class="spacer"></span><button type="button" class="btn small" data-rename>Rename</button><button type="button" class="btn small" data-delete>Delete</button></li>`).join("")
+        || `<li class="meta">No groups yet.</li>`}</ul>
+      <div class="field-row"><input id="group-name" placeholder="New group, e.g. Sitcoms" maxlength="40" aria-label="New group name">
+        <button type="button" class="btn" id="group-add">Add group</button></div>`;
+    el.querySelector("#group-add").addEventListener("click", addGroup);
+    el.querySelector("#group-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addGroup(); });
+    el.querySelectorAll("li[data-id]").forEach((li) => {
+      const id = Number(li.dataset.id);
+      li.querySelector("[data-rename]").addEventListener("click", async () => {
+        try { await api.renameGroup(id, li.querySelector("input").value); toast("Renamed"); loadGroups(); } catch (error) { toast(error.message); }
+      });
+      li.querySelector("[data-delete]").addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        if (button.dataset.armed !== "1") { button.dataset.armed = "1"; button.textContent = "Confirm delete"; button.classList.add("danger"); return; }
+        try { await api.deleteGroup(id); toast("Group deleted; its channels stay"); loadGroups(); } catch (error) { toast(error.message); }
+      });
     });
-  });
-  return null;
+  }
+
+  async function addGroup() {
+    const input = document.getElementById("group-name");
+    if (!input.value.trim()) return;
+    try { await api.createGroup(input.value); loadGroups(); } catch (error) { toast(error.message); }
+  }
+
+  // MARK: Renumber
+
+  function renderRenumber() {
+    const el = document.getElementById("renumber-panel");
+    el.innerHTML = `<h2>Renumber</h2>
+      <p class="meta">Renumbers a group's channels in their current order. Preview first; conflicts with other channels block the change.</p>
+      <div class="field-row">
+        <label class="field"><span>Channels</span><select id="rn-group"><option value="">All channels</option>
+          ${state.groups.map((g) => `<option value="${g.id}">${h(g.name)}</option>`).join("")}</select></label>
+        <label class="field number"><span>Start</span><input id="rn-start" inputmode="numeric" value="101" maxlength="3"></label>
+        <label class="field"><span>Step</span><select id="rn-step">${[1, 2, 5, 10].map((s) => `<option>${s}</option>`).join("")}</select></label>
+        <button type="button" class="btn" id="rn-preview">Preview</button>
+      </div>
+      <div id="rn-result"></div>`;
+    el.querySelector("#rn-preview").addEventListener("click", () => renumber(false));
+  }
+
+  function renumberBody(apply) {
+    const group = document.getElementById("rn-group").value;
+    return { groupID: group ? Number(group) : null, start: Number(document.getElementById("rn-start").value),
+      step: Number(document.getElementById("rn-step").value), apply };
+  }
+
+  async function renumber(apply) {
+    const out = document.getElementById("rn-result");
+    try {
+      const result = await api.renumber(renumberBody(apply));
+      if (result.applied) { toast("Channels renumbered"); out.innerHTML = ""; loadGroups(); return; }
+      const conflicts = result.changes.filter((c) => c.conflict).length;
+      out.innerHTML = result.changes.length ? `
+        <div class="table-wrap"><table><thead><tr><th>Channel</th><th class="num">From</th><th class="num">To</th><th>Conflict</th></tr></thead><tbody>
+          ${result.changes.map((c) => `<tr><td>${h(c.name)}</td><td class="num">${c.from}</td><td class="num">${c.to}</td>
+            <td>${c.conflict ? `<span class="badge flagged">${h(c.conflict)}</span>` : ""}</td></tr>`).join("")}</tbody></table></div>
+        <div class="field-row" style="margin-top:8px">${conflicts ? `<span class="badge flagged">${conflicts} conflict${conflicts === 1 ? "" : "s"}: choose another start</span>`
+          : `<button type="button" class="btn primary" id="rn-apply">Apply</button>`}</div>` : `<p class="meta">No channels to renumber.</p>`;
+      out.querySelector("#rn-apply")?.addEventListener("click", () => renumber(true));
+    } catch (error) {
+      out.innerHTML = `<p class="meta">${h(error.message)}</p>`;
+    }
+  }
+
+  // MARK: Apple TV
+
+  async function loadAppleTV() {
+    const el = document.getElementById("appletv-panel");
+    let settings;
+    try { settings = await api.appleTV(); } catch (error) { el.innerHTML = `<h2>Apple TV</h2><p class="meta">${h(error.message)}</p>`; return; }
+    if (state.disposed) return;
+    const select = (id, value, options) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${String(v) === String(value) ? "selected" : ""}>${h(l)}</option>`).join("")}</select>`;
+    el.innerHTML = `<h2>Apple TV</h2>
+      <p class="meta">These apply to every Apple TV and can also be changed on any Apple TV. Only the server address and Reduce Motion stay per device.</p>
+      <div class="settings-grid">
+        <label><input type="checkbox" id="tv-boot" ${settings.bootToLastChannel ? "checked" : ""}> Boot into the last channel</label><span></span>
+        <span>Info banner hides after</span>${select("tv-banner", settings.bannerSeconds, [[3, "3 seconds"], [5, "5 seconds"], [8, "8 seconds"]])}
+        <span>Guide window</span>${select("tv-window", settings.guideWindowMinutes, [[120, "2 hours"], [150, "2½ hours"], [180, "3 hours"]])}
+        <span>Hold up or down to jump to the top or bottom</span>${select("tv-hold", settings.holdToJumpSeconds, [[2, "2 seconds"], [3, "3 seconds"], [0, "Off"]])}
+        <span>Channel-change transition</span>${select("tv-transition", settings.transition, [["static", "Built-in static"], ["none", "None"]])}
+        <span>Auto Play (on-demand, Milestone 5)</span>${select("tv-autoplay", settings.autoPlay, [["next", "Play next item"], ["prompt", "Prompt"], ["off", "Off"]])}
+      </div>
+      <p class="meta">A custom transition clip arrives with on-demand in Milestone 5.</p>
+      <button type="button" class="btn primary" id="tv-save">Save Apple TV settings</button>`;
+    el.querySelector("#tv-save").addEventListener("click", async () => {
+      const body = {
+        ...settings,
+        bootToLastChannel: el.querySelector("#tv-boot").checked,
+        bannerSeconds: Number(el.querySelector("#tv-banner").value),
+        guideWindowMinutes: Number(el.querySelector("#tv-window").value),
+        holdToJumpSeconds: Number(el.querySelector("#tv-hold").value),
+        transition: el.querySelector("#tv-transition").value,
+        autoPlay: el.querySelector("#tv-autoplay").value,
+      };
+      try { settings = await api.saveAppleTV(body); toast("Apple TV settings saved"); } catch (error) { toast(error.message); }
+    });
+  }
+
+  // MARK: Playout
+
+  async function loadPlayout() {
+    const el = document.getElementById("playout-panel");
+    try {
+      const p = await api.playout();
+      if (state.disposed) return;
+      el.innerHTML = `<h2>Playout</h2><dl class="facts">
+        <dt>Horizon</dt><dd>${p.horizonDays} days, extended nightly at ${h(p.nightlyRun)}</dd>
+        <dt>Random order</dt><dd>${h(p.randomOrder)}</dd>
+        <dt>Time zone</dt><dd>${h(p.timeZone)}</dd>
+        <dt>On save</dt><dd>Rebuilds ${h(p.rebuildOnEdit.toLowerCase())}</dd>
+        <dt>Scheduled</dt><dd>${p.airings} airings on ${p.channels} channels${p.lastAiringEnd ? `, through ${formatDateTime(p.lastAiringEnd)}` : ""}</dd>
+        <dt>Database</dt><dd class="path">${h(p.databasePath)} (schema ${p.schemaVersion})</dd></dl>`;
+    } catch (error) {
+      el.innerHTML = `<h2>Playout</h2><p class="meta">${h(error.message)}</p>`;
+    }
+  }
+
+  // MARK: Appearance
+
+  function renderAppearance() {
+    const theme = storedTheme();
+    const options = [["auto", "Automatic"], ["light", "Light"], ["dark", "Dark"]];
+    const el = document.getElementById("appearance-panel");
+    el.innerHTML = `<h2>Appearance</h2>
+      <div class="segmented" role="group" aria-label="Theme">
+        ${options.map(([value, label]) => `<button type="button" data-theme-option="${value}" aria-pressed="${value === theme}">${h(label)}</button>`).join("")}
+      </div>
+      <p class="meta">Automatic follows your system's light or dark setting.</p>`;
+    el.querySelectorAll("[data-theme-option]").forEach((button) => button.addEventListener("click", () => {
+      applyTheme(button.dataset.themeOption);
+      el.querySelectorAll("[data-theme-option]").forEach((b) => b.setAttribute("aria-pressed", String(b === button)));
+    }));
+  }
+
+  return () => { state.disposed = true; };
 }

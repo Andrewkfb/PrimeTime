@@ -100,6 +100,49 @@ let migrations: [String] = [
         value TEXT NOT NULL
     );
     """,
+    // 2: Channels, channel groups and the playout (M2).
+    """
+    CREATE TABLE channels (
+        id INTEGER PRIMARY KEY,
+        number INTEGER NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        logo_url TEXT,
+        logo_file TEXT,
+        order_mode TEXT NOT NULL DEFAULT 'custom',
+        favorite INTEGER NOT NULL DEFAULT 0,
+        program_hash TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE channel_entries (
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        ref_id INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, position)
+    );
+    CREATE INDEX channel_entries_ref ON channel_entries(kind, ref_id);
+    CREATE TABLE channel_groups (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    );
+    CREATE TABLE channel_group_members (
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        group_id INTEGER NOT NULL REFERENCES channel_groups(id) ON DELETE CASCADE,
+        PRIMARY KEY (channel_id, group_id)
+    );
+    CREATE TABLE airings (
+        id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        start INTEGER NOT NULL,
+        end INTEGER NOT NULL,
+        item_id INTEGER NOT NULL REFERENCES items(id),
+        seq_index INTEGER NOT NULL,
+        seq_day TEXT
+    );
+    CREATE INDEX airings_channel_start ON airings(channel_id, start);
+    CREATE INDEX airings_window ON airings(end, start);
+    """,
 ]
 
 extension Database {

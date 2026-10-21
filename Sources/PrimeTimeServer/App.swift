@@ -20,15 +20,30 @@ struct AppServices: Sendable {
     var provider: (any LibraryProvider)?
     var db: Database
     var sync: LibrarySync
+    var playout: PlayoutService
     var webhookSecret: String?
     var publicDirectory: String?
+    /// Where uploaded logos live; `logos/` under the config directory.
+    var configDirectory: String
+    var databasePath: String
 
-    init(provider: (any LibraryProvider)?, db: Database, webhookSecret: String? = nil, publicDirectory: String? = nil) {
+    init(provider: (any LibraryProvider)?, db: Database, webhookSecret: String? = nil, publicDirectory: String? = nil,
+         configDirectory: String = NSTemporaryDirectory(), databasePath: String = ":memory:",
+         playout: PlayoutService? = nil) {
         self.provider = provider
         self.db = db
-        self.sync = LibrarySync(db: db, provider: provider)
+        let playout = playout ?? PlayoutService(db: db)
+        self.playout = playout
+        // A sync can add, remove or fix items; rebuild only the channels whose program list changed.
+        self.sync = LibrarySync(db: db, provider: provider, afterSync: { try? await playout.refreshAll() })
         self.webhookSecret = webhookSecret
         self.publicDirectory = publicDirectory
+        self.configDirectory = configDirectory
+        self.databasePath = databasePath
+    }
+
+    func logoPath(_ file: String) -> String {
+        ((configDirectory as NSString).appendingPathComponent("logos") as NSString).appendingPathComponent(file)
     }
 }
 
@@ -39,7 +54,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M1", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "M2", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in
@@ -47,6 +62,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
         return PingResponse(libraries: try await upstream { try await provider.libraries() }.map(\.mediaLibrary))
     }
     addLibraryRoutes(router.group("api"), services: services)
+    addChannelRoutes(router.group("api"), services: services)
     return router
 }
 
@@ -90,10 +106,13 @@ enum PrimeTimeServer {
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
         let services = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
-                                   publicDirectory: hasPublic ? configuration.publicDirectory : nil)
+                                   publicDirectory: hasPublic ? configuration.publicDirectory : nil,
+                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath)
 
-        // Full sync daily at 3:00 AM local time (TZ), and at startup if the last one is over a day old.
+        // Catch the playout up at startup, then sync daily at 3:00 AM local time (TZ) and extend every
+        // channel's 7-day playout. A startup sync also runs if the last one is over a day old.
         Task {
+            try? await services.playout.refreshAll()
             let lastSuccess = await services.sync.status.lastSuccessAt
             if lastSuccess.map({ Date().timeIntervalSince($0) > 86_400 }) ?? true {
                 await services.sync.startFull(trigger: "startup")
@@ -101,6 +120,7 @@ enum PrimeTimeServer {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(secondsUntilNextNightlyRun()))
                 await services.sync.runFull(trigger: "schedule")
+                try? await services.playout.refreshAll()
             }
         }
 

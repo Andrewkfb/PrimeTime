@@ -74,17 +74,25 @@ func addLibraryRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
                                 sort: query["sort"].map(String.init), offset: offset, limit: limit)
     }
 
+    let channels = ChannelStore(db: services.db)
+
     api.get("library/items/:id") { _, context -> ItemDetail in
-        guard let id = context.parameters.get("id", as: Int.self), let detail = try queries.item(id: id, provider: provider) else {
+        guard let id = context.parameters.get("id", as: Int.self), var detail = try queries.item(id: id, provider: provider) else {
             throw HTTPError(.notFound)
         }
+        // Channels using the item directly, through its show or through its video group.
+        var usedBy = try EntryKind(rawValue: detail.entry.kind).map { try channels.channelsUsing(kind: $0, refID: id) } ?? []
+        if let series = detail.seriesID { usedBy += try channels.channelsUsing(kind: .series, refID: series) }
+        if let group = detail.videoGroupID { usedBy += try channels.channelsUsing(kind: .videoGroup, refID: group) }
+        detail.usedBy = Array(Set(usedBy)).sorted { naturalLess($0, $1) }
         return detail
     }
 
     api.get("library/groups/:id") { _, context -> VideoGroupDetail in
-        guard let id = context.parameters.get("id", as: Int.self), let detail = try queries.videoGroup(id: id) else {
+        guard let id = context.parameters.get("id", as: Int.self), var detail = try queries.videoGroup(id: id) else {
             throw HTTPError(.notFound)
         }
+        detail.usedBy = try channels.channelsUsing(kind: .videoGroup, refID: id)
         return detail
     }
 

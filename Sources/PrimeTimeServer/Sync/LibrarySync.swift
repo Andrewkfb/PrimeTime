@@ -45,10 +45,12 @@ actor LibrarySync {
     private var pendingRemoved: Set<String> = []
     private var debounce: Task<Void, Never>?
     private var runCounter = 0
+    private let afterSync: (@Sendable () async -> Void)?
 
-    init(db: Database, provider: (any LibraryProvider)?) {
+    init(db: Database, provider: (any LibraryProvider)?, afterSync: (@Sendable () async -> Void)? = nil) {
         self.db = db
         self.provider = provider
+        self.afterSync = afterSync
         if let row = try? db.query("SELECT finished_at FROM sync_runs WHERE status = 'ok' ORDER BY id DESC LIMIT 1").first,
            let finished = row.string("finished_at") {
             status.lastSuccessAt = ISO8601DateFormatter().date(from: finished)
@@ -168,6 +170,7 @@ actor LibrarySync {
             try await probe(provider: provider, writer: writer, summary: &summary)
             summary = try writer.counts(summary)
             finish(runID: runID, summary: summary, error: nil)
+            await afterSync?()
         } catch {
             finish(runID: runID, summary: nil, error: error)
         }
@@ -197,6 +200,7 @@ actor LibrarySync {
             try await probe(provider: provider, writer: writer, summary: &summary)
             summary = try writer.counts(summary)
             finish(runID: runID, summary: summary, error: nil)
+            await afterSync?()
         } catch {
             finish(runID: runID, summary: nil, error: error)
         }

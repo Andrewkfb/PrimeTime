@@ -58,6 +58,7 @@ struct LibraryEntry: Codable, Sendable, Equatable {
     var problemSummaries: [String]?
     var advice: String?
     var fixCommand: String?
+    var usedBy: [String]?
 }
 
 struct LibraryPage: ResponseCodable, Sendable {
@@ -212,6 +213,13 @@ struct LibraryQueries {
         entry.problemSummaries = problems.map(\.summary)
         entry.advice = Eligibility.advice(for: problems)
         entry.fixCommand = entry.path.flatMap { Eligibility.fixCommand(path: $0, problems: problems, streams: streams) }
+        // Channels using it directly, through its show or through its video group.
+        entry.usedBy = (try? db.query("""
+            SELECT DISTINCT c.number, c.name FROM channel_entries e JOIN channels c ON c.id = e.channel_id
+            WHERE (e.kind = ? AND e.ref_id = ?) OR (e.kind = 'series' AND e.ref_id = ?) OR (e.kind = 'videoGroup' AND e.ref_id = ?)
+            ORDER BY c.number
+            """, row.string("kind"), row.int("id"), row.int("series_id"), row.int("video_group_id")))?
+            .map { "\($0.int("number")!) \($0.string("name")!)" } ?? []
     }
 
     private func videoGroups(search: String?, offset: Int, limit: Int) throws -> LibraryPage {

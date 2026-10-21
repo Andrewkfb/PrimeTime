@@ -1,0 +1,162 @@
+// Web guide preview: the next 24 hours from the current half hour.
+import { api } from "./api.js";
+import { escapeHTML as h, formatTime, formatRuntime } from "./main.js";
+import { openDrawer } from "./library.js";
+
+const PX_PER_MINUTE = 4;
+const HOURS = 24;
+
+export function renderGuide(view, query) {
+  const state = { filter: query.get("filter") || "all", data: null, groups: [], disposed: false, timer: null };
+  const start = halfHour(new Date());
+  const end = new Date(start.getTime() + HOURS * 3600_000);
+
+  view.innerHTML = `
+    <div class="page-head"><h1>Guide</h1><span class="meta">Next 24 hours</span><span class="spacer"></span>
+      <select id="guide-filter" aria-label="Filter channels"></select>
+      <button type="button" class="btn" id="back-to-now">Back to now</button></div>
+    <div class="guide" id="guide"><p class="empty">Loading…</p></div>
+    <div class="popover" id="popover" hidden></div>`;
+  view.querySelector("#guide-filter").addEventListener("change", (e) => {
+    state.filter = e.target.value;
+    history.replaceState(null, "", "#/guide" + (state.filter !== "all" ? `?filter=${state.filter}` : ""));
+    load();
+  });
+  view.querySelector("#back-to-now").addEventListener("click", scrollToNow);
+  document.addEventListener("click", closePopoverOutside);
+  load();
+  // Keep the now line moving.
+  state.timer = setInterval(placeNowLine, 30_000);
+
+  async function load() {
+    const params = { from: start.toISOString(), to: end.toISOString() };
+    if (state.filter === "favorites") params.favorites = "1";
+    else if (state.filter !== "all") params.group = state.filter;
+    try {
+      const [guide, channels] = await Promise.all([api.guide(params), api.channels()]);
+      if (state.disposed) return;
+      state.data = guide;
+      state.groups = channels.groups;
+      renderFilter(channels);
+      renderGrid();
+    } catch (error) {
+      document.getElementById("guide").innerHTML = `<p class="empty">${h(error.message)}</p>`;
+    }
+  }
+
+  function renderFilter(channels) {
+    const favorites = channels.channels.filter((c) => c.favorite).length;
+    const options = [["all", `All (${channels.channels.length})`], ["favorites", `★ Favorites (${favorites})`],
+      ...channels.groups.map((g) => [String(g.id), `${g.name} (${g.channelCount})`])];
+    document.getElementById("guide-filter").innerHTML = options.map(([v, l]) =>
+      `<option value="${v}" ${v === state.filter ? "selected" : ""}>${h(l)}</option>`).join("");
+  }
+
+  function renderGrid() {
+    const el = document.getElementById("guide");
+    const { channels } = state.data;
+    if (!channels.length) {
+      el.innerHTML = `<p class="empty">${state.filter === "favorites" ? "No favorite channels yet. Star a channel in its editor."
+        : state.filter === "all" ? `No channels yet. <a href="#/channels/new">Create one</a>.` : "No channels in this group."}</p>`;
+      return;
+    }
+    const width = HOURS * 60 * PX_PER_MINUTE;
+    const ticks = [];
+    for (let t = start.getTime(); t < end.getTime(); t += 1800_000) {
+      const date = new Date(t);
+      const x = ((t - start.getTime()) / 60_000) * PX_PER_MINUTE;
+      const dayLabel = date.getHours() === 0 && date.getMinutes() === 0 || t === start.getTime()
+        ? `<span class="day">${date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</span>` : "";
+      ticks.push(`<div class="tick" style="left:${x}px">${dayLabel}${formatTime(date.toISOString())}</div>`);
+    }
+    el.innerHTML = `
+      <div class="guide-scroll" id="guide-scroll">
+        <div class="guide-inner" style="width:calc(${width}px + var(--col))">
+          <div class="guide-ruler"><div class="corner"></div><div class="ticks" style="width:${width}px">${ticks.join("")}</div></div>
+          ${channels.map((row) => `
+            <div class="guide-row">
+              <a class="guide-channel" href="#/channels/${row.channel.id}" title="Edit channel">
+                <img src="${h(row.channel.logoURL)}" alt="" class="logo-sm"><span class="num">${row.channel.number}</span>
+                <span class="name">${h(row.channel.name)}</span>${row.channel.favorite ? `<span class="star">★</span>` : ""}</a>
+              <div class="guide-airings" style="width:${width}px">
+                ${row.airings.length ? row.airings.map((a) => airingHTML(a)).join("") : `<div class="airing off-air" style="left:0;width:${width}px">Nothing scheduled</div>`}
+              </div>
+            </div>`).join("")}
+          <div class="now-line" id="now-line"></div>
+        </div>
+      </div>`;
+    el.querySelectorAll("[data-airing]").forEach((node) => node.addEventListener("click", (event) => {
+      event.stopPropagation();
+      showPopover(node, Number(node.dataset.channel), Number(node.dataset.airing));
+    }));
+    placeNowLine();
+    scrollToNow();
+  }
+
+  function airingHTML(a) {
+    const s = Math.max(new Date(a.start).getTime(), start.getTime());
+    const e = Math.min(new Date(a.end).getTime(), end.getTime());
+    const left = ((s - start.getTime()) / 60_000) * PX_PER_MINUTE;
+    const width = Math.max(2, ((e - s) / 60_000) * PX_PER_MINUTE - 2);
+    const live = new Date(a.start).getTime() <= Date.now() && new Date(a.end).getTime() > Date.now();
+    return `<button type="button" class="airing ${live ? "live" : ""}" style="left:${left}px;width:${width}px" data-airing="${a.id}" data-channel="${a.channelID}"
+      title="${h(a.title)}"><b>${h(a.title)}</b><span>${formatTime(a.start)}${a.subtitle ? " · " + h(a.subtitle) : ""}</span></button>`;
+  }
+
+  function placeNowLine() {
+    const line = document.getElementById("now-line");
+    if (!line) return;
+    const column = document.querySelector(".guide-channel")?.offsetWidth ?? 200;
+    const x = column + ((Date.now() - start.getTime()) / 60_000) * PX_PER_MINUTE;
+    line.style.left = `${x}px`;
+  }
+
+  function scrollToNow() {
+    const scroll = document.getElementById("guide-scroll");
+    if (!scroll) return;
+    const x = ((Date.now() - start.getTime()) / 60_000) * PX_PER_MINUTE;
+    scroll.scrollTo({ left: Math.max(0, x - 120), behavior: "smooth" });
+  }
+
+  function showPopover(node, channelID, airingID) {
+    const row = state.data.channels.find((r) => r.channel.id === channelID);
+    const airing = row?.airings.find((a) => a.id === airingID);
+    if (!airing) return;
+    const popover = document.getElementById("popover");
+    const rect = node.getBoundingClientRect();
+    popover.innerHTML = `
+      <div class="popover-head">${airing.imageURL ? `<img src="${h(airing.imageURL)}?h=160" alt="">` : ""}
+        <div><b>${h(airing.title)}</b>${airing.subtitle ? `<div class="meta">${h(airing.subtitle)}</div>` : ""}
+        <div class="meta">${row.channel.number} ${h(row.channel.name)} · ${formatTime(airing.start)}–${formatTime(airing.end)} ·
+          ${formatRuntime((new Date(airing.end) - new Date(airing.start)) * 10_000)}</div></div></div>
+      ${airing.overview ? `<p class="clamp">${h(airing.overview)}</p>` : ""}
+      <div class="actions"><a class="btn" href="#/channels/${channelID}">Edit channel</a>
+        <button type="button" class="btn" id="item-details">Item details</button></div>`;
+    popover.hidden = false;
+    const top = Math.min(window.innerHeight - popover.offsetHeight - 12, rect.bottom + 6);
+    const left = Math.min(window.innerWidth - popover.offsetWidth - 12, Math.max(12, rect.left));
+    popover.style.top = `${Math.max(12, top)}px`;
+    popover.style.left = `${left}px`;
+    popover.querySelector("#item-details").addEventListener("click", () => {
+      popover.hidden = true;
+      openDrawer(airing.kind, airing.itemID);
+    });
+  }
+
+  function closePopoverOutside(event) {
+    const popover = document.getElementById("popover");
+    if (popover && !popover.hidden && !popover.contains(event.target)) popover.hidden = true;
+  }
+
+  return () => {
+    state.disposed = true;
+    clearInterval(state.timer);
+    document.removeEventListener("click", closePopoverOutside);
+  };
+}
+
+function halfHour(date) {
+  const d = new Date(date);
+  d.setMinutes(d.getMinutes() < 30 ? 0 : 30, 0, 0);
+  return d;
+}

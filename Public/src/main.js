@@ -1,6 +1,8 @@
 // Router and app shell.
-import { renderLibrary } from "./library.js";
+import { renderLibrary, closeDrawer } from "./library.js";
 import { renderSettings } from "./settings.js";
+import { renderChannels, hasUnsavedChannels } from "./channels.js";
+import { renderGuide } from "./guide.js";
 
 const view = document.getElementById("view");
 let cleanup = null;
@@ -56,10 +58,22 @@ function route() {
   if (cleanup) { cleanup(); cleanup = null; }
   if (section === "settings") {
     cleanup = renderSettings(view);
+  } else if (section === "channels") {
+    cleanup = renderChannels(view, path.slice(1), query);
+  } else if (section === "guide") {
+    cleanup = renderGuide(view, query);
   } else {
     cleanup = renderLibrary(view, path.slice(1), query);
   }
 }
 
+export function formatTime(iso) {
+  const date = new Date(iso);
+  return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
+document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
+window.addEventListener("beforeunload", (event) => { if (hasUnsavedChannels()) event.preventDefault(); });
 window.addEventListener("hashchange", route);
 route();

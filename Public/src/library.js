@@ -313,113 +313,112 @@ export function renderLibrary(view, sub, query) {
         ${e.path ? `<div class="path">${h(e.path)}</div>` : ""}
         ${e.advice ? `<p>${h(e.advice)}</p>` : ""}
         ${e.fixCommand ? `<div class="command"><code>${h(e.fixCommand)}</code><button type="button" class="btn small" data-copy="${h(e.fixCommand)}">Copy</button></div>` : ""}
-        <p class="meta">Used by channels: none yet (channels arrive in Milestone 2).</p>
+        <p class="meta">${e.usedBy?.length ? `On channels: ${e.usedBy.map(h).join(", ")}` : "Not on any channel."}</p>
       </article>`).join("")}</div>`;
   }
-
-  // MARK: Drawer
-
-  async function openDrawer(kind, id) {
-    const drawer = document.getElementById("drawer");
-    const backdrop = document.getElementById("drawer-backdrop");
-    drawer.hidden = false;
-    backdrop.hidden = false;
-    drawer.innerHTML = `<p class="meta">Loading…</p>`;
-    try {
-      if (kind === "videoGroup") renderGroupDrawer(drawer, await api.group(id));
-      else renderItemDrawer(drawer, await api.item(id));
-    } catch (error) {
-      drawer.innerHTML = `<div class="drawer-head"><span class="spacer"></span><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div><p class="empty">${h(error.message)}</p>`;
-    }
-    drawer.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeDrawer));
-    drawer.querySelectorAll("[data-open]").forEach((node) => node.addEventListener("click", () => openDrawer(node.dataset.kind, Number(node.dataset.open))));
-    drawer.querySelectorAll("[data-copy]").forEach((button) => button.addEventListener("click", () => copy(button.dataset.copy)));
-    drawer.focus();
-  }
-
-  function drawerHead(entry, imageClass, meta) {
-    return `<div class="drawer-head">
-      ${entry.imageURL ? `<img class="${imageClass}" src="${h(entry.imageURL)}?h=480" alt="">` : ""}
-      <div class="spacer"><h1>${h(entry.title)}</h1><div class="meta">${meta}</div><div style="margin-top:6px">${statusBadge(entry.status)}</div></div>
-      <button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>`;
-  }
-
-  function renderItemDrawer(drawer, d) {
-    const e = d.entry;
-    const meta = [
-      d.seriesTitle && d.seriesID ? `<a href="javascript:void 0" data-open="${d.seriesID}" data-kind="series">${h(d.seriesTitle)}</a>` : "",
-      d.seasonNumber != null && d.episodeNumber != null ? `S${d.seasonNumber} E${d.episodeNumber}` : "",
-      e.year, e.officialRating, formatRuntime(e.runtimeTicks),
-      e.communityRating ? "★ " + e.communityRating.toFixed(1) : "",
-      e.kind === "series" ? h(e.subtitle) : "",
-    ].filter(Boolean).map((v) => (typeof v === "string" && v.startsWith("<a") ? v : h(v))).join(" · ");
-    const directors = d.people.filter((p) => p.type === "Director").map((p) => p.name);
-    const cast = d.people.filter((p) => p.type === "Actor").slice(0, 12);
-    drawer.innerHTML = `
-      ${drawerHead(e, e.kind === "video" || e.kind === "episode" ? "wide-art" : "", meta)}
-      ${d.overview ? `<p>${h(d.overview)}</p>` : ""}
-      ${e.genres.length ? `<div class="chips">${e.genres.map((g) => `<span class="chip">${h(g)}</span>`).join("")}</div>` : ""}
-      ${d.problems.length ? `<h3>Problems</h3><ul>${d.problems.map((p) => `<li>${h(p.summary)}</li>`).join("")}</ul>
-        ${d.advice ? `<p class="meta">${h(d.advice)}</p>` : ""}
-        ${d.fixCommand ? `<div class="command"><code>${h(d.fixCommand)}</code><button type="button" class="btn small" data-copy="${h(d.fixCommand)}">Copy</button></div>` : ""}` : ""}
-      ${d.seasons ? seasonsHTML(d.seasons) : ""}
-      <h3>Details</h3>
-      <dl class="facts">
-        ${d.libraryName ? `<dt>Library</dt><dd>${h(d.libraryName)}</dd>` : ""}
-        ${d.videoGroupName ? `<dt>Video group</dt><dd><a href="javascript:void 0" data-open="${d.videoGroupID}" data-kind="videoGroup">${h(d.videoGroupName)}</a></dd>` : ""}
-        ${d.premiereDate ? `<dt>Released</dt><dd>${formatDate(d.premiereDate)}</dd>` : ""}
-        ${e.dateAdded ? `<dt>Added</dt><dd>${formatDate(e.dateAdded)}</dd>` : ""}
-        ${e.kind !== "series" ? `<dt>Faststart</dt><dd>${d.faststart === true ? "Yes" : d.faststart === false ? "No (slow to start)" : "Not checked"}</dd>` : ""}
-        ${d.fileSize ? `<dt>File size</dt><dd>${formatBytes(d.fileSize)}</dd>` : ""}
-        ${directors.length ? `<dt>Directors</dt><dd>${h(directors.join(", "))}</dd>` : ""}
-        ${e.kind !== "series" ? `<dt>Watched</dt><dd>${d.played ? "Yes" : "No"}${d.favorite ? " · ★ Favorite" : ""}</dd>` : ""}
-        <dt>Path</dt><dd class="path">${h(d.path || "")}</dd>
-        <dt>Jellyfin ID</dt><dd class="path">${h(d.providerID)}</dd>
-      </dl>
-      ${d.streams.length ? `<h3>Streams</h3><div class="table-wrap"><table class="streams"><thead><tr><th>Type</th><th>Codec</th><th>Details</th><th>Language</th></tr></thead><tbody>
-        ${d.streams.map((s) => `<tr><td>${h(s.type)}${s.isDefault ? " ·&nbsp;default" : ""}</td><td>${h([s.codec, s.codecTag].filter(Boolean).join(" / "))}</td>
-          <td>${h(streamDetails(s))}</td><td>${h(s.language || "")}</td></tr>`).join("")}</tbody></table></div>` : ""}
-      ${cast.length ? `<h3>Cast</h3><p>${cast.map((p) => `${h(p.name)}${p.role ? ` <span class="meta">as ${h(p.role)}</span>` : ""}`).join(", ")}</p>` : ""}
-      <h3>Channels</h3><p class="meta">Not used by any channel yet. Channels arrive in Milestone 2.</p>
-      ${d.providerURL ? `<p><a class="btn" href="${h(d.providerURL)}" target="_blank" rel="noopener">Open in Jellyfin</a> <span class="meta">to edit metadata</span></p>` : ""}`;
-  }
-
-  function seasonsHTML(seasons) {
-    if (!seasons.length) return `<h3>Episodes</h3><p class="meta">No episodes in Jellyfin.</p>`;
-    return seasons.map((s) => `<h3>${h(s.title)}</h3><ul class="episode-list">${s.episodes.map((ep) =>
-      `<li data-open="${ep.id}" data-kind="episode"><span class="n">${h(ep.subtitle || "")}</span>
-        <span class="t">${h(ep.title)}</span><span class="meta">${formatRuntime(ep.runtimeTicks)}</span>${ep.status !== "ok" && ep.status !== "unchecked" ? statusBadge(ep.status) : ""}</li>`).join("")}</ul>`).join("");
-  }
-
-  function renderGroupDrawer(drawer, d) {
-    const e = d.entry;
-    drawer.innerHTML = `
-      ${drawerHead(e, "wide-art", `${h(d.libraryName)} · ${e.count} ${e.count === 1 ? "video" : "videos"} · ${formatRuntime(e.runtimeTicks)}`)}
-      <dl class="facts" style="margin-top:12px">
-        <dt>Folder</dt><dd class="path">${h(d.path)}</dd>
-        ${d.subfolders.length ? `<dt>Merged</dt><dd>${d.subfolders.map((f) => `<span class="chip">${h(f)}</span>`).join(" ")}</dd>` : ""}
-      </dl>
-      <h3>Videos in filename order</h3>
-      <ol class="video-list">${d.videos.map((v, i) => `<li data-open="${v.id}" data-kind="video"><span class="n">${v.status === "missing" ? "–" : i + 1}</span>
-        <span class="t">${h(v.title)}${v.subtitle && v.subtitle.includes("/") ? `<span class="path">${h(v.subtitle)}</span>` : ""}</span>
-        <span class="meta">${formatRuntime(v.runtimeTicks)}</span>${v.status !== "ok" && v.status !== "unchecked" ? statusBadge(v.status) : ""}</li>`).join("")}</ol>
-      <h3>Channels</h3><p class="meta">Not used by any channel yet. Channels arrive in Milestone 2.</p>`;
-  }
-
-  const onKey = (event) => { if (event.key === "Escape") closeDrawer(); };
-  document.addEventListener("keydown", onKey);
-  document.getElementById("drawer-backdrop").onclick = closeDrawer;
 
   return () => {
     state.disposed = true;
     clearTimeout(state.pollTimer);
     clearTimeout(state.searchTimer);
-    document.removeEventListener("keydown", onKey);
     closeDrawer();
   };
 }
 
-function closeDrawer() {
+// MARK: Drawer
+
+export async function openDrawer(kind, id) {
+  const drawer = document.getElementById("drawer");
+  const backdrop = document.getElementById("drawer-backdrop");
+  drawer.hidden = false;
+  backdrop.hidden = false;
+  drawer.innerHTML = `<p class="meta">Loading…</p>`;
+  try {
+    if (kind === "videoGroup") renderGroupDrawer(drawer, await api.group(id));
+    else renderItemDrawer(drawer, await api.item(id));
+  } catch (error) {
+    drawer.innerHTML = `<div class="drawer-head"><span class="spacer"></span><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div><p class="empty">${h(error.message)}</p>`;
+  }
+  drawer.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeDrawer));
+  drawer.querySelectorAll("[data-open]").forEach((node) => node.addEventListener("click", () => openDrawer(node.dataset.kind, Number(node.dataset.open))));
+  drawer.querySelectorAll("[data-copy]").forEach((button) => button.addEventListener("click", () => copy(button.dataset.copy)));
+  drawer.focus();
+}
+
+function drawerHead(entry, imageClass, meta) {
+  return `<div class="drawer-head">
+    ${entry.imageURL ? `<img class="${imageClass}" src="${h(entry.imageURL)}?h=480" alt="">` : ""}
+    <div class="spacer"><h1>${h(entry.title)}</h1><div class="meta">${meta}</div><div style="margin-top:6px">${statusBadge(entry.status)}</div></div>
+    <button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>`;
+}
+
+function renderItemDrawer(drawer, d) {
+  const e = d.entry;
+  const meta = [
+    d.seriesTitle && d.seriesID ? `<a href="javascript:void 0" data-open="${d.seriesID}" data-kind="series">${h(d.seriesTitle)}</a>` : "",
+    d.seasonNumber != null && d.episodeNumber != null ? `S${d.seasonNumber} E${d.episodeNumber}` : "",
+    e.year, e.officialRating, formatRuntime(e.runtimeTicks),
+    e.communityRating ? "★ " + e.communityRating.toFixed(1) : "",
+    e.kind === "series" ? h(e.subtitle) : "",
+  ].filter(Boolean).map((v) => (typeof v === "string" && v.startsWith("<a") ? v : h(v))).join(" · ");
+  const directors = d.people.filter((p) => p.type === "Director").map((p) => p.name);
+  const cast = d.people.filter((p) => p.type === "Actor").slice(0, 12);
+  drawer.innerHTML = `
+    ${drawerHead(e, e.kind === "video" || e.kind === "episode" ? "wide-art" : "", meta)}
+    ${d.overview ? `<p>${h(d.overview)}</p>` : ""}
+    ${e.genres.length ? `<div class="chips">${e.genres.map((g) => `<span class="chip">${h(g)}</span>`).join("")}</div>` : ""}
+    ${d.problems.length ? `<h3>Problems</h3><ul>${d.problems.map((p) => `<li>${h(p.summary)}</li>`).join("")}</ul>
+      ${d.advice ? `<p class="meta">${h(d.advice)}</p>` : ""}
+      ${d.fixCommand ? `<div class="command"><code>${h(d.fixCommand)}</code><button type="button" class="btn small" data-copy="${h(d.fixCommand)}">Copy</button></div>` : ""}` : ""}
+    ${d.seasons ? seasonsHTML(d.seasons) : ""}
+    <h3>Details</h3>
+    <dl class="facts">
+      ${d.libraryName ? `<dt>Library</dt><dd>${h(d.libraryName)}</dd>` : ""}
+      ${d.videoGroupName ? `<dt>Video group</dt><dd><a href="javascript:void 0" data-open="${d.videoGroupID}" data-kind="videoGroup">${h(d.videoGroupName)}</a></dd>` : ""}
+      ${d.premiereDate ? `<dt>Released</dt><dd>${formatDate(d.premiereDate)}</dd>` : ""}
+      ${e.dateAdded ? `<dt>Added</dt><dd>${formatDate(e.dateAdded)}</dd>` : ""}
+      ${e.kind !== "series" ? `<dt>Faststart</dt><dd>${d.faststart === true ? "Yes" : d.faststart === false ? "No (slow to start)" : "Not checked"}</dd>` : ""}
+      ${d.fileSize ? `<dt>File size</dt><dd>${formatBytes(d.fileSize)}</dd>` : ""}
+      ${directors.length ? `<dt>Directors</dt><dd>${h(directors.join(", "))}</dd>` : ""}
+      ${e.kind !== "series" ? `<dt>Watched</dt><dd>${d.played ? "Yes" : "No"}${d.favorite ? " · ★ Favorite" : ""}</dd>` : ""}
+      <dt>Path</dt><dd class="path">${h(d.path || "")}</dd>
+      <dt>Jellyfin ID</dt><dd class="path">${h(d.providerID)}</dd>
+    </dl>
+    ${d.streams.length ? `<h3>Streams</h3><div class="table-wrap"><table class="streams"><thead><tr><th>Type</th><th>Codec</th><th>Details</th><th>Language</th></tr></thead><tbody>
+      ${d.streams.map((s) => `<tr><td>${h(s.type)}${s.isDefault ? " ·&nbsp;default" : ""}</td><td>${h([s.codec, s.codecTag].filter(Boolean).join(" / "))}</td>
+        <td>${h(streamDetails(s))}</td><td>${h(s.language || "")}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    ${cast.length ? `<h3>Cast</h3><p>${cast.map((p) => `${h(p.name)}${p.role ? ` <span class="meta">as ${h(p.role)}</span>` : ""}`).join(", ")}</p>` : ""}
+    <h3>Channels</h3>${usedByHTML(d.usedBy)}
+    ${d.providerURL ? `<p><a class="btn" href="${h(d.providerURL)}" target="_blank" rel="noopener">Open in Jellyfin</a> <span class="meta">to edit metadata</span></p>` : ""}`;
+}
+
+function seasonsHTML(seasons) {
+  if (!seasons.length) return `<h3>Episodes</h3><p class="meta">No episodes in Jellyfin.</p>`;
+  return seasons.map((s) => `<h3>${h(s.title)}</h3><ul class="episode-list">${s.episodes.map((ep) =>
+    `<li data-open="${ep.id}" data-kind="episode"><span class="n">${h(ep.subtitle || "")}</span>
+      <span class="t">${h(ep.title)}</span><span class="meta">${formatRuntime(ep.runtimeTicks)}</span>${ep.status !== "ok" && ep.status !== "unchecked" ? statusBadge(ep.status) : ""}</li>`).join("")}</ul>`).join("");
+}
+
+function renderGroupDrawer(drawer, d) {
+  const e = d.entry;
+  drawer.innerHTML = `
+    ${drawerHead(e, "wide-art", `${h(d.libraryName)} · ${e.count} ${e.count === 1 ? "video" : "videos"} · ${formatRuntime(e.runtimeTicks)}`)}
+    <dl class="facts" style="margin-top:12px">
+      <dt>Folder</dt><dd class="path">${h(d.path)}</dd>
+      ${d.subfolders.length ? `<dt>Merged</dt><dd>${d.subfolders.map((f) => `<span class="chip">${h(f)}</span>`).join(" ")}</dd>` : ""}
+    </dl>
+    <h3>Videos in filename order</h3>
+    <ol class="video-list">${d.videos.map((v, i) => `<li data-open="${v.id}" data-kind="video"><span class="n">${v.status === "missing" ? "–" : i + 1}</span>
+      <span class="t">${h(v.title)}${v.subtitle && v.subtitle.includes("/") ? `<span class="path">${h(v.subtitle)}</span>` : ""}</span>
+      <span class="meta">${formatRuntime(v.runtimeTicks)}</span>${v.status !== "ok" && v.status !== "unchecked" ? statusBadge(v.status) : ""}</li>`).join("")}</ol>
+    <h3>Channels</h3>${usedByHTML(d.usedBy)}`;
+}
+
+function usedByHTML(list) {
+  return list?.length ? `<p>${list.map(h).join(", ")}</p>` : `<p class="meta">Not used by any channel.</p>`;
+}
+
+export function closeDrawer() {
   document.getElementById("drawer").hidden = true;
   document.getElementById("drawer-backdrop").hidden = true;
 }

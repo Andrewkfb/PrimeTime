@@ -169,6 +169,11 @@ struct Row: Sendable {
         self.values = values
     }
 
+    private init(values: [String: SQLValue]) { self.values = values }
+
+    /// A copy with extra or replaced columns.
+    func merging(_ extra: [String: SQLValue]) -> Row { Row(values: values.merging(extra) { $1 }) }
+
     subscript(_ column: String) -> SQLValue { values[column] ?? .null }
 
     func int(_ column: String) -> Int? {
