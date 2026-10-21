@@ -7,6 +7,7 @@ extension NowResponse: ResponseEncodable {}
 extension AppleTVSettings: ResponseEncodable {}
 extension ChannelSummary: ResponseEncodable {}
 extension ChannelGroupInfo: ResponseEncodable {}
+extension ChannelList: ResponseEncodable {}
 
 struct GuideQueries {
     let db: Database

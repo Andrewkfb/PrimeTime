@@ -1,0 +1,388 @@
+import AVFoundation
+import MediaPlayer
+import Observation
+import PrimeTimeCore
+
+/// Plays one channel's schedule: each airing is its Jellyfin direct-play MP4, started at the live offset
+/// (`now - start`) and followed by the next airing in an `AVQueuePlayer`. Pause, skips and Start Over move
+/// the play position back along today's playout; it never goes past live.
+@MainActor @Observable
+final class LivePlayer {
+    enum Status: Equatable {
+        case idle
+        case tuning
+        case playing
+        /// Nothing is scheduled now; `next` is the next airing, if any.
+        case offAir(next: Airing?)
+        /// The airing's file wouldn't play. The channel comes back with the next airing.
+        case unavailable(Airing)
+        /// PrimeTime couldn't be reached. Retries on its own.
+        case failed(String)
+    }
+
+    /// Behind live by more than this shows the Return to Live pill.
+    static let liveTolerance: TimeInterval = 3
+
+    let player = AVQueuePlayer()
+    private(set) var channel: ChannelSummary?
+    private(set) var status = Status.idle
+    /// The airing on screen (behind live, this isn't what's on now).
+    private(set) var current: Airing?
+    private(set) var isPaused = false
+    /// The schedule time on screen.
+    private(set) var position: Date?
+    /// Refreshed with the position, so views that show times stay in step.
+    private(set) var clock = Date()
+    /// Video is moving (the static transition waits for it).
+    private(set) var hasPicture = false
+
+    var behind: TimeInterval {
+        guard let position else { return 0 }
+        return max(0, clock.timeIntervalSince(position))
+    }
+
+    var isBehindLive: Bool { isPaused || behind > Self.liveTolerance }
+
+    func isWatchingFromStart(_ airing: Airing) -> Bool { watched.isWatchingFromStart(airing) }
+
+    /// The airing after the one on screen, for Up Next.
+    var next: Airing? { current.flatMap { timeline.next(after: $0) } }
+
+    var onAiringChanged: ((Airing) -> Void)?
+    /// The airing was seen from its start to its end.
+    var onWatched: ((Airing) -> Void)?
+    var onProblem: ((Airing, String) -> Void)?
+
+    private var api: APIClient?
+    private var timeline = ChannelTimeline([])
+    private var airings: [ObjectIdentifier: Airing] = [:]
+    private var watched = WatchedTracker()
+    private var generation = 0
+    private var pausedAt: Date?
+    private var retry: Task<Void, Never>?
+    private var extending = false
+    /// An airing is loading and seeking; the clock leaves the queue alone until it's done.
+    private var loading = false
+    @ObservationIgnored private var observers: [Any] = []
+    @ObservationIgnored private var clockTask: Task<Void, Never>?
+    @ObservationIgnored private var keyValueObservations: [NSKeyValueObservation] = []
+
+    init() {
+        player.actionAtItemEnd = .advance
+        // A plain timer rather than a periodic time observer, which stops while paused (the
+        // Return to Live counter keeps counting then).
+        clockTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                self?.tick()
+            }
+        }
+        keyValueObservations.append(player.observe(\.timeControlStatus) { [weak self] _, _ in
+            Task { @MainActor in self?.tick() }
+        })
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            let id = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated { self?.itemEnded(id) }
+        })
+        observers.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            let id = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            MainActor.assumeIsolated { self?.itemFailed(id, message: error?.localizedDescription ?? "Playback stopped.") }
+        })
+    }
+
+    // MARK: Tuning
+
+    func tune(_ channel: ChannelSummary, api: APIClient) {
+        self.api = api
+        self.channel = channel
+        isPaused = false
+        pausedAt = nil
+        watched.reset()
+        restart(at: nil, status: .tuning)
+    }
+
+    /// Updates the channel's details (a favorite or rename) without retuning.
+    func update(_ channel: ChannelSummary) {
+        if channel.id == self.channel?.id { self.channel = channel }
+    }
+
+    func stop() {
+        generation += 1
+        retry?.cancel()
+        clearQueue()
+        channel = nil
+        current = nil
+        position = nil
+        status = .idle
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    /// Reloads the channel's airings, then plays from `target` (nil is live).
+    private func restart(at target: Date?, status newStatus: Status) {
+        generation += 1
+        let run = generation
+        retry?.cancel()
+        clearQueue()
+        loading = false
+        current = nil
+        position = nil
+        status = newStatus
+        Task { await load(run: run, at: target) }
+    }
+
+    private func load(run: Int, at target: Date?) async {
+        guard let api, let channel else { return }
+        do {
+            let now = Date()
+            // From local midnight: rewinding reaches back into today's playout.
+            let guide = try await api.guide(from: Calendar.current.startOfDay(for: now), to: now.addingTimeInterval(4 * 3600),
+                                            numbers: channel.number...channel.number)
+            guard run == generation else { return }
+            timeline = ChannelTimeline(guide.channels.first { $0.channel.id == channel.id }?.airings ?? [])
+            await play(at: target, run: run)
+        } catch {
+            guard run == generation else { return }
+            status = .failed("Can't reach PrimeTime. Trying again…")
+            schedule(after: 10, run: run) { $0.restart(at: target, status: $0.status) }
+        }
+    }
+
+    /// Starts the airing at `target` (nil is live) from the right offset and queues the next one.
+    private func play(at target: Date?, run: Int) async {
+        loading = true
+        defer { if run == generation { loading = false } }
+        let aim = target ?? Date()
+        guard let airing = timeline.airing(at: aim) else {
+            let next = timeline.upcoming(from: aim)
+            clearQueue()
+            current = nil
+            status = .offAir(next: next)
+            let wait = next.map { max(1, $0.start.timeIntervalSinceNow) } ?? 60
+            schedule(after: wait, run: run) { $0.restart(at: nil, status: .tuning) }
+            return
+        }
+        clearQueue()
+        guard let item = makeItem(airing) else {
+            failed(airing, message: "The airing has no stream URL.", run: run)
+            return
+        }
+        player.insert(item, after: nil)
+        do {
+            // Loading the duration surfaces a missing file (Jellyfin's 404) before seeking.
+            _ = try await item.asset.load(.duration)
+        } catch {
+            guard run == generation else { return }
+            failed(airing, message: error.localizedDescription, run: run)
+            return
+        }
+        guard run == generation else { return }
+        // Live is measured after loading, so the time it took isn't lost.
+        let start = target ?? Date()
+        let offset = max(0, start.timeIntervalSince(airing.start))
+        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+        _ = await player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
+        guard run == generation else { return }
+        current = airing
+        position = start
+        pausedAt = isPaused ? start : nil
+        watched.began(airing, at: start)
+        status = .playing
+        if !isPaused { player.play() }
+        topUpQueue()
+        onAiringChanged?(airing)
+        updateNowPlaying()
+    }
+
+    // MARK: Pause, skips and Start Over
+
+    func togglePause() {
+        guard status == .playing else { return }
+        if isPaused {
+            isPaused = false
+            pausedAt = nil
+            player.play()
+        } else {
+            isPaused = true
+            pausedAt = position
+            player.pause()
+        }
+        tick()
+        updateNowPlaying()
+    }
+
+    /// Moves the play position by `seconds` (−10 or +30 from the remote), within today's playout and never past live.
+    func skip(by seconds: TimeInterval) {
+        guard let position else { return }
+        seek(to: position.addingTimeInterval(seconds))
+    }
+
+    func startOver() {
+        guard let current else { return }
+        watched.startedOver(current)
+        seek(to: current.start)
+    }
+
+    func returnToLive() {
+        isPaused = false
+        pausedAt = nil
+        seek(to: Date())
+    }
+
+    /// Back from the background: tvOS may have paused the video, so tune in again at live
+    /// unless the viewer had paused it.
+    func resumeAfterBackground() {
+        guard let channel, let api, !isPaused else { return }
+        tune(channel, api: api)
+    }
+
+    private func seek(to requested: Date) {
+        guard status == .playing, let current else { return }
+        let now = Date()
+        let earliest = timeline.airings.first?.start ?? current.start
+        var target = min(max(requested, earliest), now)
+        let live = target >= now.addingTimeInterval(-Self.liveTolerance)
+        if live { target = now }
+        if target >= current.start, target < current.end {
+            let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+            player.seek(to: CMTime(seconds: target.timeIntervalSince(current.start), preferredTimescale: 600),
+                        toleranceBefore: tolerance, toleranceAfter: tolerance)
+            position = target
+            if isPaused { pausedAt = target } else { player.play() }
+            if live, isPaused { togglePause() }
+            tick()
+            updateNowPlaying()
+        } else {
+            // Another airing: rebuild the queue from it, keeping pause.
+            generation += 1
+            let run = generation
+            Task { await play(at: live ? nil : target, run: run) }
+        }
+    }
+
+    // MARK: The queue
+
+    private func makeItem(_ airing: Airing) -> AVPlayerItem? {
+        guard let text = airing.streamURL, let url = URL(string: text) else { return nil }
+        let item = AVPlayerItem(asset: AVURLAsset(url: url))
+        item.preferredForwardBufferDuration = 8
+        airings[ObjectIdentifier(item)] = airing
+        return item
+    }
+
+    private func clearQueue() {
+        player.pause()
+        player.removeAllItems()
+        airings = [:]
+        hasPicture = false
+    }
+
+    /// Keeps the next airing queued so the handoff is seamless, fetching more of the schedule when needed.
+    private func topUpQueue() {
+        let items = player.items()
+        guard items.count < 2, let last = items.last, let airing = airings[ObjectIdentifier(last)] else { return }
+        if let next = timeline.next(after: airing) {
+            if let item = makeItem(next) { player.insert(item, after: last) }
+        } else {
+            extendTimeline()
+        }
+    }
+
+    private func extendTimeline() {
+        guard !extending, let api, let channel, let last = timeline.airings.last else { return }
+        extending = true
+        let run = generation
+        Task {
+            defer { extending = false }
+            guard let guide = try? await api.guide(from: last.start, to: max(last.end, Date()).addingTimeInterval(4 * 3600),
+                                                   numbers: channel.number...channel.number),
+                  run == generation else { return }
+            timeline.merge(guide.channels.first { $0.channel.id == channel.id }?.airings ?? [])
+            topUpQueue()
+        }
+    }
+
+    private func tick() {
+        clock = Date()
+        guard status == .playing, !loading else { return }
+        guard let item = player.currentItem, let airing = airings[ObjectIdentifier(item)] else {
+            // The queue ran dry (the schedule ended or a fetch failed): tune back in at live.
+            if player.items().isEmpty { restart(at: nil, status: .tuning) }
+            return
+        }
+        if item.status == .failed {
+            failed(airing, message: item.error?.localizedDescription ?? "The file couldn't be played.", run: generation)
+            return
+        }
+        if airing.id != current?.id { advanced(to: airing) }
+        if let pausedAt {
+            position = pausedAt
+        } else {
+            let seconds = item.currentTime().seconds
+            if seconds.isFinite { position = airing.start.addingTimeInterval(seconds) }
+        }
+        hasPicture = player.timeControlStatus == .playing || (isPaused && item.status == .readyToPlay)
+    }
+
+    /// The queue moved on to the next airing.
+    private func advanced(to airing: Airing) {
+        current = airing
+        watched.began(airing, at: airing.start)
+        topUpQueue()
+        onAiringChanged?(airing)
+        updateNowPlaying()
+        // Back-to-back files drift from the clock only if a runtime was wrong; correct big drifts at live.
+        if !isBehindLive, let seconds = player.currentItem?.currentTime().seconds, seconds.isFinite {
+            let drift = Date().timeIntervalSince(airing.start) - seconds
+            if abs(drift) > 10 { seek(to: Date()) }
+        }
+    }
+
+    private func itemEnded(_ id: ObjectIdentifier?) {
+        guard let id, let airing = airings[id] else { return }
+        if watched.finished(airing) { onWatched?(airing) }
+    }
+
+    private func itemFailed(_ id: ObjectIdentifier?, message: String) {
+        guard let id, let airing = airings[id] else { return }
+        failed(airing, message: message, run: generation)
+    }
+
+    private func failed(_ airing: Airing, message: String, run: Int) {
+        guard run == generation else { return }
+        generation += 1
+        let next = generation
+        clearQueue()
+        watched.reset()
+        current = airing
+        status = .unavailable(airing)
+        onProblem?(airing, message)
+        schedule(after: max(1, airing.end.timeIntervalSinceNow), run: next) { $0.restart(at: nil, status: .tuning) }
+    }
+
+    private func schedule(after seconds: TimeInterval, run: Int, _ action: @escaping @MainActor (LivePlayer) -> Void) {
+        retry?.cancel()
+        retry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self, run == self.generation else { return }
+            action(self)
+        }
+    }
+
+    // MARK: Now Playing
+
+    private func updateNowPlaying() {
+        guard let current, let channel else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: current.title,
+            MPMediaItemPropertyArtist: "\(channel.number) \(channel.name)",
+            MPMediaItemPropertyPlaybackDuration: current.end.timeIntervalSince(current.start),
+            MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+        ]
+        if let position { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position.timeIntervalSince(current.start) }
+        if let subtitle = current.subtitle { info[MPMediaItemPropertyAlbumTitle] = subtitle }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}

@@ -1,3 +1,5 @@
+import PrimeTimeCore
+
 /// SplitMix64: a tiny PRNG whose output is identical on every platform and Swift version, so a
 /// channel's shuffle for a given day never changes across restarts. Never use the system RNG or
 /// `shuffled()` for scheduling.
@@ -24,16 +26,6 @@ struct SplitMix64: RandomNumberGenerator {
             if value < limit { return Int(value % bound) }
         }
     }
-}
-
-/// FNV-1a over UTF-8, for stable seeds (Swift's `Hasher` is randomized per process).
-func stableHash(_ text: String) -> UInt64 {
-    var hash: UInt64 = 0xCBF2_9CE4_8422_2325
-    for byte in text.utf8 {
-        hash ^= UInt64(byte)
-        hash &*= 0x0000_0100_0000_01B3
-    }
-    return hash
 }
 
 /// The seed for a channel's Random order on one local day (`yyyy-MM-dd`).

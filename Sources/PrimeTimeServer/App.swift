@@ -54,7 +54,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M2", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "M3", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in
@@ -63,6 +63,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     addLibraryRoutes(router.group("api"), services: services)
     addChannelRoutes(router.group("api"), services: services)
+    addPlaybackRoutes(router.group("api"), services: services)
     return router
 }
 

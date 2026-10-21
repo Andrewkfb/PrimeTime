@@ -102,6 +102,8 @@ protocol LibraryProvider: Sendable {
     func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)?
     /// A link that opens the item in the provider's own UI, for metadata editing.
     func webURL(itemID: String) -> URL
+    /// Marks the item played for the provider's user (watched reporting from the TV clients).
+    func markPlayed(itemID: String) async throws
 }
 
 struct RangeRead: Sendable {

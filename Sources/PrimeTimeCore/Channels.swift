@@ -55,6 +55,24 @@ public struct ChannelGroupInfo: Codable, Sendable, Equatable {
     }
 }
 
+/// `GET /api/channels`: every channel by number, plus the channel groups.
+public struct ChannelList: Codable, Sendable, Equatable {
+    public var channels: [ChannelSummary]
+    public var groups: [ChannelGroupInfo]
+
+    public init(channels: [ChannelSummary], groups: [ChannelGroupInfo]) {
+        self.channels = channels
+        self.groups = groups
+    }
+}
+
+/// `PUT /api/channels/{id}/favorite`.
+public struct FavoriteRequest: Codable, Sendable, Equatable {
+    public var favorite: Bool
+
+    public init(favorite: Bool) { self.favorite = favorite }
+}
+
 public struct Airing: Codable, Sendable, Equatable {
     public var id: Int
     public var channelID: Int

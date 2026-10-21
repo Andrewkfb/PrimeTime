@@ -12,6 +12,8 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     private var _collections: [ProviderCollection] = []
     private var _files: [String: [UInt8]] = [:]
     private(set) var rangeReads = 0
+    private var _played: [String] = []
+    var played: [String] { lock.withLock { _played } }
 
     func set(libraries: [ProviderLibrary], items: [String: [ProviderItem]], collections: [ProviderCollection] = [],
              files: [String: [UInt8]] = [:]) {
@@ -23,6 +25,10 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
         }
     }
 
+    func remove(_ id: String) {
+        lock.withLock { _items = _items.mapValues { $0.filter { $0.id != id } } }
+    }
+
     func libraries() async throws -> [ProviderLibrary] { lock.withLock { _libraries } }
     func items(in library: ProviderLibrary) async throws -> [ProviderItem] { lock.withLock { _items[library.id] ?? [] } }
     func items(ids: [String]) async throws -> [ProviderItem] {
@@ -31,6 +37,7 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     func collections() async throws -> [ProviderCollection] { lock.withLock { _collections } }
     func streamURL(itemID: String) -> URL { URL(string: "http://fake/Videos/\(itemID)")! }
     func webURL(itemID: String) -> URL { URL(string: "http://fake/web/#/details?id=\(itemID)")! }
+    func markPlayed(itemID: String) async throws { lock.withLock { _played.append(itemID) } }
     func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)? {
         (Data([0xFF, 0xD8]), "image/jpeg")
     }

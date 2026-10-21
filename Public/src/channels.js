@@ -213,7 +213,7 @@ export function renderChannels(view, sub, query) {
 
         <section class="panel">
           <h2>Logo</h2>
-          <p class="meta">Square, 500 × 500. Transparent PNG or SVG preferred. Uploads up to 2 MB (PNG, SVG, WebP or JPEG). A generated logo is used when none is set.</p>
+          <p class="meta">Square, 500 × 500, ideally a transparent PNG. Uploads up to 2 MB (PNG, SVG, WebP or JPEG); the Apple TV can't show SVG and uses the generated logo instead. A generated logo is used when none is set.</p>
           <div class="field-row">
             <label class="field grow"><span>Logo URL</span><input id="f-logo" value="${h(d.logoURL)}" placeholder="https://…" ${d.hasUploadedLogo ? "disabled" : ""}></label>
             ${d.id ? `<label class="btn">Upload…<input type="file" id="f-upload" accept="image/png,image/svg+xml,image/webp,image/jpeg" hidden></label>` : ""}

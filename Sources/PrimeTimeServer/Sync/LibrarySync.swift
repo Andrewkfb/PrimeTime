@@ -94,8 +94,10 @@ actor LibrarySync {
         let changed = Array(pendingChanged), removed = Array(pendingRemoved)
         pendingChanged = []
         pendingRemoved = []
-        guard provider != nil, !(changed.isEmpty && removed.isEmpty) else { return }
-        enqueue { await $0.performIncremental(changed: changed, removed: removed) }
+        if provider != nil, !(changed.isEmpty && removed.isEmpty) {
+            enqueue { await $0.performIncremental(changed: changed, removed: removed) }
+        }
+        // Wait even with nothing pending: the debounce may have started this batch already.
         await queue?.value
     }
 

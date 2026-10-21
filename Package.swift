@@ -21,6 +21,7 @@ let package = Package(
             "PrimeTimeCore", "CSQLite",
             .product(name: "Hummingbird", package: "hummingbird"),
         ]),
+        .testTarget(name: "PrimeTimeCoreTests", dependencies: ["PrimeTimeCore"]),
         .testTarget(name: "PrimeTimeServerTests", dependencies: [
             "PrimeTimeServer",
             .product(name: "HummingbirdTesting", package: "hummingbird"),

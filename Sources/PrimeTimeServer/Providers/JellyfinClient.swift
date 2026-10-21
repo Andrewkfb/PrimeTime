@@ -193,6 +193,13 @@ struct JellyfinClient: LibraryProvider {
         return (result.data, result.header("Content-Type") ?? "image/jpeg")
     }
 
+    func markPlayed(itemID: String) async throws {
+        var request = request(url("UserPlayedItems/\(itemID)", query: ["userId": try await userID()]))
+        request.httpMethod = "POST"
+        let result = try await transport(request)
+        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
+    }
+
     func webURL(itemID: String) -> URL {
         let base = configuration.baseURL.absoluteString.hasSuffix("/")
             ? configuration.baseURL.absoluteString : configuration.baseURL.absoluteString + "/"

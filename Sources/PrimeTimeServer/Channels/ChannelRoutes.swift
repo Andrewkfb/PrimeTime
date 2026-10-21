@@ -3,11 +3,6 @@ import Hummingbird
 import NIOCore
 import PrimeTimeCore
 
-struct ChannelList: ResponseCodable {
-    var channels: [ChannelSummary]
-    var groups: [ChannelGroupInfo]
-}
-
 struct AiringList: ResponseCodable {
     var airings: [Airing]
     var randomSeed: String?
@@ -19,7 +14,6 @@ struct PreviewRequest: Codable {
     var entries: [ChannelEntry]
 }
 
-struct FavoriteRequest: Codable { var favorite: Bool }
 struct GroupList: ResponseCodable { var groups: [ChannelGroupInfo] }
 struct GroupRequest: Codable { var name: String }
 
@@ -390,13 +384,10 @@ enum LogoUpload {
 
 /// A square logo with the channel number and initials, for channels without one.
 func generatedLogo(number: Int, name: String) -> String {
-    let palette = ["#2f5bd3", "#b4472c", "#2e7d4f", "#7b3fb0", "#a26200", "#1f7a8c", "#a8325e", "#4d5b6b"]
-    let color = palette[Int(stableHash(name) % UInt64(palette.count))]
-    let initials = name.split(separator: " ").compactMap { $0.first(where: { $0.isLetter || $0.isNumber }) }
-        .prefix(2).map(String.init).joined().uppercased()
-    let escaped = initials.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+    let logo = GeneratedLogo(number: number, name: name)
+    let escaped = logo.initials.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
     return """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500"><rect width="500" height="500" rx="90" fill="\(color)"/>\
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500"><rect width="500" height="500" rx="90" fill="\(logo.color)"/>\
         <text x="250" y="235" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="190" font-weight="700" \
         fill="#fff" text-anchor="middle">\(escaped)</text><text x="250" y="380" font-family="-apple-system, Helvetica, Arial, \
         sans-serif" font-size="110" font-weight="600" fill="#fff" fill-opacity="0.85" text-anchor="middle">\(number)</text></svg>

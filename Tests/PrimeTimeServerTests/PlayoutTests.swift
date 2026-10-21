@@ -280,3 +280,39 @@ private func itemID(_ db: Database, _ providerID: String) throws -> Int {
         #expect(try db.query("SELECT COUNT(*) AS n FROM airings WHERE channel_id = ?", channelID).first?.int("n") == 0)
     }
 }
+
+@Test func playbackReports() async throws {
+    let (db, provider, services, _) = try await playoutFixture()
+    let decoder = JSONDecoder()
+    let heat = try itemID(db, "m1")
+
+    try await Application(router: makeRouter(services: services)).test(.router) { client in
+        try await client.execute(uri: "/api/items/\(heat)/played", method: .post) { response in
+            #expect(response.status == .noContent)
+        }
+        #expect(provider.played == ["m1"])
+        let played = try db.query("SELECT played FROM items WHERE id = ?", heat).first?.int("played")
+        #expect(played == 1)
+        try await client.execute(uri: "/api/items/999999/played", method: .post) { response in
+            #expect(response.status == .notFound)
+        }
+
+        let report = #"{"itemID":\#(heat),"channelID":1,"message":"HTTP 404"}"#
+        try await client.execute(uri: "/api/playback/problems", method: .post, body: ByteBuffer(string: report)) { response in
+            let result = try decoder.decode(PlaybackProblemResult.self, from: Data(response.body.readableBytesView))
+            #expect(result.action == "rechecked")
+        }
+        await services.sync.flushChanges()
+        let kept = try db.query("SELECT missing FROM items WHERE id = ?", heat).first?.int("missing")
+        #expect(kept == 0)
+
+        provider.remove("m1")
+        try await client.execute(uri: "/api/playback/problems", method: .post, body: ByteBuffer(string: report)) { response in
+            let result = try decoder.decode(PlaybackProblemResult.self, from: Data(response.body.readableBytesView))
+            #expect(result.action == "removed")
+        }
+        await services.sync.flushChanges()
+        let missing = try db.query("SELECT missing FROM items WHERE id = ?", heat).first?.int("missing")
+        #expect(missing == 1)
+    }
+}
