@@ -1,0 +1,234 @@
+import Foundation
+import Hummingbird
+
+struct SyncSummary: Codable, Sendable, Equatable {
+    var movies = 0
+    var series = 0
+    var episodes = 0
+    var videos = 0
+    var videoGroups = 0
+    var collections = 0
+    var relinked = 0
+    var missing = 0
+    var flagged = 0
+    var slow = 0
+    var probed = 0
+    var probeFailures = 0
+}
+
+struct SyncStatus: ResponseCodable, Sendable, Equatable {
+    var state = "idle" // idle, running, failed
+    var trigger: String?
+    var step: String?
+    var stepIndex = 0
+    var stepCount = LibrarySync.steps.count
+    var detail: String?
+    var startedAt: Date?
+    var finishedAt: Date?
+    var lastSuccessAt: Date?
+    var error: String?
+    var summary: SyncSummary?
+}
+
+/// Mirrors the provider's library into the SQLite cache. Runs are serialized: a full sync, a webhook
+/// batch or a recheck never overlap.
+actor LibrarySync {
+    static let steps = ["Connecting", "Reading libraries", "Reading collections", "Saving", "Checking files"]
+    static let probeConcurrency = 4
+
+    let db: Database
+    let provider: (any LibraryProvider)?
+    private(set) var status = SyncStatus()
+    private var queue: Task<Void, Never>?
+    private var fullSyncQueued = false
+    private var pendingChanged: Set<String> = []
+    private var pendingRemoved: Set<String> = []
+    private var debounce: Task<Void, Never>?
+    private var runCounter = 0
+
+    init(db: Database, provider: (any LibraryProvider)?) {
+        self.db = db
+        self.provider = provider
+        if let row = try? db.query("SELECT finished_at FROM sync_runs WHERE status = 'ok' ORDER BY id DESC LIMIT 1").first,
+           let finished = row.string("finished_at") {
+            status.lastSuccessAt = ISO8601DateFormatter().date(from: finished)
+        }
+    }
+
+    var isRunning: Bool { status.state == "running" }
+
+    /// Starts a full sync in the background. Returns false if one is already running or queued.
+    @discardableResult
+    func startFull(trigger: String, recheck: Bool = false) -> Bool {
+        guard provider != nil, !isRunning, !fullSyncQueued else { return false }
+        fullSyncQueued = true
+        enqueue { await $0.performFull(trigger: trigger, recheck: recheck) }
+        return true
+    }
+
+    /// Runs a full sync and waits for it (scheduler and tests).
+    func runFull(trigger: String, recheck: Bool = false) async {
+        guard provider != nil else { return }
+        fullSyncQueued = true
+        enqueue { await $0.performFull(trigger: trigger, recheck: recheck) }
+        await queue?.value
+    }
+
+    /// Webhook entry point: collects item IDs and syncs them after a quiet period, so a library scan's
+    /// burst of events becomes one batch.
+    func enqueueChanges(changed: [String], removed: [String], delay: Duration = .seconds(5)) {
+        pendingChanged.formUnion(changed)
+        pendingRemoved.formUnion(removed)
+        pendingChanged.subtract(pendingRemoved)
+        debounce?.cancel()
+        debounce = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.flushChanges()
+        }
+    }
+
+    func flushChanges() async {
+        let changed = Array(pendingChanged), removed = Array(pendingRemoved)
+        pendingChanged = []
+        pendingRemoved = []
+        guard provider != nil, !(changed.isEmpty && removed.isEmpty) else { return }
+        enqueue { await $0.performIncremental(changed: changed, removed: removed) }
+        await queue?.value
+    }
+
+    private func enqueue(_ work: @escaping @Sendable (LibrarySync) async -> Void) {
+        let previous = queue
+        queue = Task {
+            await previous?.value
+            await work(self)
+        }
+    }
+
+    // MARK: Runs
+
+    private func begin(trigger: String) -> (stamp: String, runID: Int64) {
+        runCounter += 1
+        let started = Date()
+        status = SyncStatus(state: "running", trigger: trigger, step: Self.steps[0], stepIndex: 0,
+                            startedAt: started, lastSuccessAt: status.lastSuccessAt)
+        let iso = ISO8601DateFormatter().string(from: started)
+        _ = try? db.run("INSERT INTO sync_runs (trigger, started_at, status) VALUES (?, ?, 'running')", trigger, iso)
+        return (iso + "#\(runCounter)", db.lastInsertRowID)
+    }
+
+    private func step(_ index: Int, _ detail: String? = nil) {
+        status.stepIndex = index
+        status.step = Self.steps[index]
+        status.detail = detail
+    }
+
+    private func finish(runID: Int64, summary: SyncSummary?, error: Error?) {
+        let finished = Date()
+        status.finishedAt = finished
+        status.summary = summary
+        status.detail = nil
+        if let error {
+            status.state = "failed"
+            // Provider errors may include URLs or paths; keep the message generic but useful.
+            status.error = (error as? JellyfinError)?.description ?? "Sync failed: \(type(of: error))."
+        } else {
+            status.state = "idle"
+            status.step = nil
+            status.lastSuccessAt = finished
+        }
+        let summaryJSON = summary.flatMap { try? String(decoding: JSONEncoder().encode($0), as: UTF8.self) }
+        _ = try? db.run("UPDATE sync_runs SET finished_at = ?, status = ?, error = ?, summary = ? WHERE id = ?",
+                    ISO8601DateFormatter().string(from: finished), error == nil ? "ok" : "failed",
+                    status.error, summaryJSON, runID)
+    }
+
+    private func performFull(trigger: String, recheck: Bool) async {
+        fullSyncQueued = false
+        guard let provider else { return }
+        let (stamp, runID) = begin(trigger: trigger)
+        do {
+            let libraries = try await provider.libraries().filter(LibraryWriter.isSupported)
+            step(1)
+            var fetched: [(ProviderLibrary, [ProviderItem])] = []
+            for library in libraries {
+                status.detail = library.name
+                fetched.append((library, try await provider.items(in: library)))
+            }
+            step(2)
+            let collections = try await provider.collections()
+            step(3)
+            let writer = LibraryWriter(db: db, stamp: stamp)
+            var summary = try db.transaction {
+                if recheck { try db.run("UPDATE items SET faststart = NULL, faststart_size = NULL WHERE faststart = 0") }
+                try writer.writeFull(fetched, collections: collections)
+                return writer.summary
+            }
+            step(4)
+            try await probe(provider: provider, writer: writer, summary: &summary)
+            summary = try writer.counts(summary)
+            finish(runID: runID, summary: summary, error: nil)
+        } catch {
+            finish(runID: runID, summary: nil, error: error)
+        }
+    }
+
+    private func performIncremental(changed: [String], removed: [String]) async {
+        guard let provider else { return }
+        let (stamp, runID) = begin(trigger: "webhook")
+        do {
+            step(1, "\(changed.count) changed, \(removed.count) removed")
+            let items = changed.isEmpty ? [] : try await provider.items(ids: changed)
+            step(2)
+            let collections = try await provider.collections()
+            step(3)
+            let writer = LibraryWriter(db: db, stamp: stamp)
+            let complete = try db.transaction {
+                try writer.writeIncremental(items, removed: removed, collections: collections)
+            }
+            guard complete else {
+                // An episode arrived before its series was cached: fall back to a full sync.
+                finish(runID: runID, summary: writer.summary, error: nil)
+                await performFull(trigger: "webhook", recheck: false)
+                return
+            }
+            step(4)
+            var summary = writer.summary
+            try await probe(provider: provider, writer: writer, summary: &summary)
+            summary = try writer.counts(summary)
+            finish(runID: runID, summary: summary, error: nil)
+        } catch {
+            finish(runID: runID, summary: nil, error: error)
+        }
+    }
+
+    private func probe(provider: any LibraryProvider, writer: LibraryWriter, summary: inout SyncSummary) async throws {
+        let candidates = try writer.probeCandidates()
+        var done = 0
+        var results: [(Int64, FaststartProbe.Result?)] = []
+        // Probe in small batches to keep the NAS and Jellyfin responsive.
+        for start in stride(from: 0, to: candidates.count, by: Self.probeConcurrency) {
+            let batch = candidates[start..<min(start + Self.probeConcurrency, candidates.count)]
+            results = await withTaskGroup(of: (Int64, FaststartProbe.Result?).self) { group in
+                for candidate in batch {
+                    group.addTask {
+                        (candidate.id, try? await FaststartProbe.probe(itemID: candidate.providerID, provider: provider))
+                    }
+                }
+                var batchResults: [(Int64, FaststartProbe.Result?)] = []
+                for await result in group { batchResults.append(result) }
+                return batchResults
+            }
+            for (id, result) in results {
+                done += 1
+                if let result, result.faststart != nil {
+                    try writer.recordProbe(itemID: id, result: result)
+                    summary.probed += 1
+                } else {
+                    summary.probeFailures += 1
+                }
+            }
+            status.detail = "\(done) of \(candidates.count)"
+        }
+    }
+}

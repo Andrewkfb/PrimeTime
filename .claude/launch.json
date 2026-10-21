@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "primetime",
+      "runtimeExecutable": "Scripts/dev-server.sh",
+      "runtimeArgs": [],
+      "port": 8090
+    }
+  ]
+}

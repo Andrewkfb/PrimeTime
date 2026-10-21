@@ -4,8 +4,10 @@ import http.server
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -26,10 +28,11 @@ def server(binary, jellyfin=None):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("JELLYFIN_", "PRIMETIME_"))}
-    env.update(PRIMETIME_HOST="127.0.0.1", PRIMETIME_PORT=str(port))
+    config_dir = tempfile.mkdtemp(prefix="primetime-smoke-")
+    env.update(PRIMETIME_HOST="127.0.0.1", PRIMETIME_PORT=str(port), PRIMETIME_CONFIG_DIR=config_dir)
     if jellyfin:
         env.update(JELLYFIN_URL=jellyfin, JELLYFIN_API_KEY="fixture-key")
-    with subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+    with subprocess.Popen([binary], env=env, cwd=config_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
         try:
             base = f"http://127.0.0.1:{port}"
             for _ in range(100):
@@ -50,6 +53,7 @@ def server(binary, jellyfin=None):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+            shutil.rmtree(config_dir, ignore_errors=True)
 
 
 class JellyfinFixture(http.server.BaseHTTPRequestHandler):
@@ -84,12 +88,15 @@ def main():
         with server(binary, f"http://127.0.0.1:{fixture.server_port}/jellyfin") as base:
             status, body = get(base + "/jellyfin/ping")
             assert status == 200 and json.loads(body)["libraries"][0]["id"] == "movies"
-            assert JellyfinFixture.requests == [("/jellyfin/Library/VirtualFolders", 'MediaBrowser Token="fixture-key"')]
+            # The startup library sync also calls the fixture, so check the ping's request is among them.
+            assert ("/jellyfin/Library/VirtualFolders", 'MediaBrowser Token="fixture-key"') in JellyfinFixture.requests
+            assert all(auth == 'MediaBrowser Token="fixture-key"' for _, auth in JellyfinFixture.requests)
             for upstream_status, upstream_body in [(401, b"fixture-key"), (200, b"invalid JSON"), (302, b"")]:
                 JellyfinFixture.status, JellyfinFixture.body = upstream_status, upstream_body
                 status, body = get(base + "/jellyfin/ping")
                 assert status == 502 and b"fixture-key" not in body
-            assert len(JellyfinFixture.requests) == 4, "The API key request followed a redirect"
+            assert not any(path.startswith("/redirect-target") for path, _ in JellyfinFixture.requests), \
+                "The API key request followed a redirect"
     finally:
         fixture.shutdown()
         fixture.server_close()

@@ -3,3 +3,5 @@
 !dist/PrimeTimeServer
 !docker/
 !docker/Dockerfile
+!Public/
+!Public/**

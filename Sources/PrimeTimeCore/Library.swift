@@ -9,8 +9,3 @@ public struct MediaLibrary: Codable, Sendable, Equatable {
         self.kind = kind
     }
 }
-
-// M0 deliberately exposes only the operation exercised by the connection spike.
-public protocol LibraryProvider: Sendable {
-    func libraries() async throws -> [MediaLibrary]
-}

@@ -11,3 +11,5 @@ dev-config/
 .tools/
 dist/
 
+data/
+.claude/worktrees/

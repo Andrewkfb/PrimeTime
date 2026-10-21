@@ -4,9 +4,29 @@ import FoundationNetworking
 #endif
 import PrimeTimeCore
 
-enum JellyfinError: Error {
+enum JellyfinError: Error, CustomStringConvertible {
     case invalidResponse
     case httpStatus(Int)
+    case userRequired(count: Int)
+
+    var description: String {
+        switch self {
+        case .invalidResponse: "Jellyfin sent an invalid response."
+        case .httpStatus(let status): "Jellyfin returned HTTP \(status)."
+        case .userRequired(let count):
+            "Jellyfin has \(count) users. Set JELLYFIN_USER_ID to the user whose watch state PrimeTime reads."
+        }
+    }
+}
+
+struct HTTPResult: Sendable {
+    var status: Int
+    var headers: [String: String] = [:]
+    var data: Data
+
+    func header(_ name: String) -> String? {
+        headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
 }
 
 // Never forward the dedicated API key to a redirect destination.
@@ -18,10 +38,21 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     ) { completionHandler(nil) }
 }
 
+/// The resolved Jellyfin user, looked up once when JELLYFIN_USER_ID isn't set.
+private actor UserCache {
+    var userID: String?
+    func set(_ id: String) { userID = id }
+}
+
 struct JellyfinClient: LibraryProvider {
-    typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
+    typealias Transport = @Sendable (URLRequest) async throws -> HTTPResult
+    static let pageSize = 200
+    static let fields = "Path,Genres,Tags,People,Overview,ProviderIds,MediaStreams,MediaSources,DateCreated,"
+        + "SortName,ParentId,OfficialRating,PremiereDate"
+
     let configuration: JellyfinConfiguration
     let transport: Transport
+    private let userCache = UserCache()
 
     init(configuration: JellyfinConfiguration, transport: Transport? = nil) {
         self.configuration = configuration
@@ -30,35 +61,285 @@ struct JellyfinClient: LibraryProvider {
         } else {
             let settings = URLSessionConfiguration.ephemeral
             settings.timeoutIntervalForRequest = 10
-            settings.timeoutIntervalForResource = 15
+            settings.timeoutIntervalForResource = 30
             let session = URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
             self.transport = { request in
                 let (data, response) = try await session.data(for: request)
                 guard let response = response as? HTTPURLResponse else { throw JellyfinError.invalidResponse }
-                return (data, response.statusCode)
+                var headers: [String: String] = [:]
+                for (key, value) in response.allHeaderFields {
+                    if let key = key as? String, let value = value as? String { headers[key] = value }
+                }
+                return HTTPResult(status: response.statusCode, headers: headers, data: data)
             }
         }
     }
 
-    func libraries() async throws -> [MediaLibrary] {
-        let url = configuration.baseURL.appendingPathComponent("Library/VirtualFolders")
+    // MARK: Requests
+
+    private func url(_ path: String, query: [String: String] = [:]) -> URL {
+        let base = configuration.baseURL.appendingPathComponent(path)
+        guard !query.isEmpty, var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        return components.url ?? base
+    }
+
+    private func request(_ url: URL, accept: String = "application/json", range: String? = nil) -> URLRequest {
         var request = URLRequest(url: url)
         // Jellyfin 12 rejects the legacy X-Emby-Token header with 401.
         request.setValue("MediaBrowser Token=\"\(configuration.apiKey)\"", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, status) = try await transport(request)
-        guard status == 200 else { throw JellyfinError.httpStatus(status) }
-        return try JSONDecoder().decode([VirtualFolder].self, from: data).map {
-            MediaLibrary(id: $0.itemID, name: $0.name, kind: $0.collectionType)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        return request
+    }
+
+    private func get<T: Decodable>(_ type: T.Type, _ path: String, query: [String: String] = [:]) async throws -> T {
+        let result = try await transport(request(url(path, query: query)))
+        guard result.status == 200 else { throw JellyfinError.httpStatus(result.status) }
+        return try JSONDecoder().decode(T.self, from: result.data)
+    }
+
+    func userID() async throws -> String {
+        if let id = configuration.userID { return id }
+        if let id = await userCache.userID { return id }
+        let users = try await get([JellyfinUser].self, "Users")
+        guard users.count == 1 else { throw JellyfinError.userRequired(count: users.count) }
+        await userCache.set(users[0].id)
+        return users[0].id
+    }
+
+    /// Fetches every page of an `/Items` query.
+    private func allItems(_ query: [String: String]) async throws -> [JellyfinItem] {
+        var query = query
+        query["userId"] = try await userID()
+        query["fields"] = Self.fields
+        query["enableImageTypes"] = "Primary"
+        query["imageTypeLimit"] = "1"
+        query["limit"] = String(Self.pageSize)
+        var items: [JellyfinItem] = []
+        while true {
+            query["startIndex"] = String(items.count)
+            let page = try await get(JellyfinItemPage.self, "Items", query: query)
+            items += page.items
+            if page.items.isEmpty || items.count >= page.totalRecordCount { return items }
         }
     }
+
+    // MARK: LibraryProvider
+
+    func libraries() async throws -> [ProviderLibrary] {
+        try await get([VirtualFolder].self, "Library/VirtualFolders").map {
+            ProviderLibrary(id: $0.itemID, name: $0.name, kind: $0.collectionType, locations: $0.locations ?? [])
+        }
+    }
+
+    func items(in library: ProviderLibrary) async throws -> [ProviderItem] {
+        let types: String
+        switch library.kind {
+        case "movies": types = "Movie"
+        case "tvshows": types = "Series,Season,Episode"
+        case "homevideos": types = "Video"
+        case "musicvideos": types = "MusicVideo"
+        case nil, "mixed": types = "Movie,Series,Season,Episode,Video"
+        default: return []
+        }
+        return try await allItems(["parentId": library.id, "recursive": "true", "includeItemTypes": types])
+            .compactMap(\.providerItem)
+    }
+
+    func items(ids: [String]) async throws -> [ProviderItem] {
+        var result: [ProviderItem] = []
+        for start in stride(from: 0, to: ids.count, by: Self.pageSize) {
+            let batch = ids[start..<min(start + Self.pageSize, ids.count)]
+            result += try await allItems(["ids": batch.joined(separator: ",")]).compactMap(\.providerItem)
+        }
+        return result
+    }
+
+    func collections() async throws -> [ProviderCollection] {
+        let sets = try await allItems(["recursive": "true", "includeItemTypes": "BoxSet"])
+        var collections: [ProviderCollection] = []
+        for set in sets {
+            let members = try await allItems(["parentId": set.id])
+            collections.append(ProviderCollection(
+                id: set.id, title: set.name, sortTitle: set.sortName, overview: set.overview,
+                imageTag: set.imageTags?["Primary"], itemIDs: members.map(\.id)))
+        }
+        return collections
+    }
+
+    func streamURL(itemID: String) -> URL {
+        url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": configuration.apiKey])
+    }
+
+    func readBytes(itemID: String, range: ClosedRange<Int64>) async throws -> RangeRead {
+        let target = url("Videos/\(itemID)/stream.mp4", query: ["static": "true"])
+        let result = try await transport(request(target, accept: "*/*",
+                                                 range: "bytes=\(range.lowerBound)-\(range.upperBound)"))
+        guard result.status == 206 || result.status == 416 else { throw JellyfinError.httpStatus(result.status) }
+        // Content-Range: bytes 0-15/123456 (206) or bytes */123456 (416).
+        let total = result.header("Content-Range")?.split(separator: "/").last.flatMap { Int64($0) }
+        return RangeRead(data: result.status == 206 ? result.data : Data(), totalSize: total)
+    }
+
+    func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)? {
+        var query = ["maxHeight": String(maxHeight), "quality": "90"]
+        if let tag { query["tag"] = tag }
+        let result = try await transport(request(url("Items/\(itemID)/Images/Primary", query: query), accept: "image/*"))
+        if result.status == 404 { return nil }
+        guard result.status == 200 else { throw JellyfinError.httpStatus(result.status) }
+        return (result.data, result.header("Content-Type") ?? "image/jpeg")
+    }
+
+    func webURL(itemID: String) -> URL {
+        let base = configuration.baseURL.absoluteString.hasSuffix("/")
+            ? configuration.baseURL.absoluteString : configuration.baseURL.absoluteString + "/"
+        return URL(string: base + "web/#/details?id=" + itemID) ?? configuration.baseURL
+    }
 }
+
+// MARK: DTOs (only the fields PrimeTime uses)
 
 private struct VirtualFolder: Decodable {
     let itemID: String
     let name: String
     let collectionType: String?
+    let locations: [String]?
     enum CodingKeys: String, CodingKey {
-        case itemID = "ItemId", name = "Name", collectionType = "CollectionType"
+        case itemID = "ItemId", name = "Name", collectionType = "CollectionType", locations = "Locations"
+    }
+}
+
+private struct JellyfinUser: Decodable {
+    let id: String
+    enum CodingKeys: String, CodingKey { case id = "Id" }
+}
+
+struct JellyfinItemPage: Decodable {
+    let items: [JellyfinItem]
+    let totalRecordCount: Int
+    enum CodingKeys: String, CodingKey { case items = "Items", totalRecordCount = "TotalRecordCount" }
+}
+
+struct JellyfinItem: Decodable {
+    let id: String
+    let name: String
+    let type: String
+    let sortName: String?
+    let path: String?
+    let overview: String?
+    let productionYear: Int?
+    let premiereDate: String?
+    let officialRating: String?
+    let communityRating: Double?
+    let criticRating: Double?
+    let seriesID: String?
+    let seasonID: String?
+    let indexNumber: Int?
+    let parentIndexNumber: Int?
+    let runTimeTicks: Int64?
+    let container: String?
+    let mediaStreams: [Stream]?
+    let mediaSources: [Source]?
+    let people: [Person]?
+    let genres: [String]?
+    let tags: [String]?
+    let providerIDs: [String: String]?
+    let imageTags: [String: String]?
+    let dateCreated: String?
+    let userData: UserData?
+
+    enum CodingKeys: String, CodingKey {
+        case id = "Id", name = "Name", type = "Type", sortName = "SortName", path = "Path", overview = "Overview"
+        case productionYear = "ProductionYear", premiereDate = "PremiereDate", officialRating = "OfficialRating"
+        case communityRating = "CommunityRating", criticRating = "CriticRating", seriesID = "SeriesId"
+        case seasonID = "SeasonId", indexNumber = "IndexNumber", parentIndexNumber = "ParentIndexNumber"
+        case runTimeTicks = "RunTimeTicks", container = "Container", mediaStreams = "MediaStreams"
+        case mediaSources = "MediaSources", people = "People", genres = "Genres", tags = "Tags"
+        case providerIDs = "ProviderIds", imageTags = "ImageTags", dateCreated = "DateCreated", userData = "UserData"
+    }
+
+    struct Stream: Decodable {
+        let type: String
+        let codec: String?
+        let codecTag: String?
+        let profile: String?
+        let language: String?
+        let title: String?
+        let width: Int?
+        let height: Int?
+        let channels: Int?
+        let channelLayout: String?
+        let bitRate: Int?
+        let isDefault: Bool?
+        let isExternal: Bool?
+        enum CodingKeys: String, CodingKey {
+            case type = "Type", codec = "Codec", codecTag = "CodecTag", profile = "Profile", language = "Language", title = "Title"
+            case width = "Width", height = "Height", channels = "Channels", channelLayout = "ChannelLayout"
+            case bitRate = "BitRate", isDefault = "IsDefault", isExternal = "IsExternal"
+        }
+    }
+
+    struct Source: Decodable {
+        let size: Int64?
+        let container: String?
+        enum CodingKeys: String, CodingKey { case size = "Size", container = "Container" }
+    }
+
+    struct Person: Decodable {
+        let name: String
+        let role: String?
+        let type: String?
+        enum CodingKeys: String, CodingKey { case name = "Name", role = "Role", type = "Type" }
+    }
+
+    struct UserData: Decodable {
+        let played: Bool?
+        let isFavorite: Bool?
+        let playCount: Int?
+        let playbackPositionTicks: Int64?
+        let lastPlayedDate: String?
+        enum CodingKeys: String, CodingKey {
+            case played = "Played", isFavorite = "IsFavorite", playCount = "PlayCount"
+            case playbackPositionTicks = "PlaybackPositionTicks", lastPlayedDate = "LastPlayedDate"
+        }
+    }
+
+    var providerItem: ProviderItem? {
+        let kind: ProviderItemKind
+        switch type {
+        case "Movie": kind = .movie
+        case "Series": kind = .series
+        case "Season": kind = .season
+        case "Episode": kind = .episode
+        case "Video", "MusicVideo": kind = .video
+        default: return nil
+        }
+        // Some NFO writers put a full date (20221026) in the year field.
+        let year = productionYear.map { $0 > 9999 ? Int(String($0).prefix(4)) ?? $0 : $0 }
+        return ProviderItem(
+            id: id, kind: kind, title: name, sortTitle: sortName, path: path, overview: overview, year: year,
+            premiereDate: premiereDate, officialRating: officialRating, communityRating: communityRating,
+            criticRating: criticRating,
+            seriesID: kind == .episode || kind == .season ? seriesID : nil,
+            seasonID: kind == .episode ? seasonID : nil,
+            seasonNumber: kind == .episode ? parentIndexNumber : (kind == .season ? indexNumber : nil),
+            episodeNumber: kind == .episode ? indexNumber : nil,
+            runtimeTicks: runTimeTicks, fileSize: mediaSources?.first?.size,
+            container: mediaSources?.first?.container ?? container,
+            streams: (mediaStreams ?? []).filter { $0.isExternal != true }.map {
+                ProviderStream(type: $0.type, codec: $0.codec, codecTag: $0.codecTag, profile: $0.profile, language: $0.language,
+                               title: $0.title, width: $0.width, height: $0.height, channels: $0.channels,
+                               channelLayout: $0.channelLayout, bitRate: $0.bitRate, isDefault: $0.isDefault ?? false)
+            },
+            people: (people ?? []).map { ProviderPerson(name: $0.name, role: $0.role, type: $0.type ?? "Unknown") },
+            genres: genres ?? [], tags: tags ?? [], providerIDs: providerIDs ?? [:],
+            imageTag: imageTags?["Primary"], dateAdded: dateCreated,
+            userData: ProviderUserData(
+                played: userData?.played ?? false, favorite: userData?.isFavorite ?? false,
+                playCount: userData?.playCount ?? 0, positionTicks: userData?.playbackPositionTicks ?? 0,
+                lastPlayed: userData?.lastPlayedDate))
     }
 }

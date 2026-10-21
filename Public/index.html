@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PrimeTime</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script>
+    // Apply the saved theme before first paint.
+    try { const t = localStorage.getItem("primetime.theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch {}
+  </script>
+  <script type="module" src="/src/main.js"></script>
+</head>
+<body>
+  <div class="app">
+    <nav class="nav" aria-label="Main">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">▶</span> PrimeTime</div>
+      <a href="#/library" data-nav="library">Library</a>
+      <span class="nav-soon" title="Milestone 2">Channels</span>
+      <span class="nav-soon" title="Milestone 2">Guide</span>
+      <a href="#/settings" data-nav="settings">Settings</a>
+      <div class="nav-foot" id="nav-foot"></div>
+    </nav>
+    <main id="view" class="view" tabindex="-1"></main>
+  </div>
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="drawer" class="drawer" aria-label="Item details" hidden></aside>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

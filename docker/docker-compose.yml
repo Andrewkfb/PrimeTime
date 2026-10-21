@@ -11,6 +11,8 @@ services:
       TZ: ${TZ:-America/New_York}
       JELLYFIN_URL: ${JELLYFIN_URL:-}
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      JELLYFIN_USER_ID: ${JELLYFIN_USER_ID:-}
+      PRIMETIME_WEBHOOK_SECRET: ${PRIMETIME_WEBHOOK_SECRET:-}
     volumes:
       - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
     security_opt:

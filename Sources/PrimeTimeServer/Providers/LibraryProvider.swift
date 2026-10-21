@@ -1,0 +1,117 @@
+import Foundation
+import PrimeTimeCore
+
+/// A library as the provider reports it, with the folders it scans.
+struct ProviderLibrary: Sendable, Equatable {
+    var id: String
+    var name: String
+    /// Provider collection type: movies, tvshows, homevideos, musicvideos or nil for mixed.
+    var kind: String?
+    var locations: [String]
+}
+
+enum ProviderItemKind: String, Sendable, Codable, CaseIterable {
+    case movie, series, season, episode, video
+}
+
+struct ProviderStream: Sendable, Equatable, Codable {
+    var type: String
+    var codec: String?
+    /// Container codec tag, e.g. hvc1 or hev1 for HEVC.
+    var codecTag: String?
+    var profile: String?
+    var language: String?
+    var title: String?
+    var width: Int?
+    var height: Int?
+    var channels: Int?
+    var channelLayout: String?
+    var bitRate: Int?
+    var isDefault: Bool
+}
+
+struct ProviderPerson: Sendable, Equatable, Codable {
+    var name: String
+    var role: String?
+    var type: String
+}
+
+struct ProviderUserData: Sendable, Equatable {
+    var played = false
+    var favorite = false
+    var playCount = 0
+    var positionTicks: Int64 = 0
+    var lastPlayed: String?
+}
+
+/// One library item in backend-neutral form. Every item carries both the provider ID and the path.
+struct ProviderItem: Sendable, Equatable {
+    var id: String
+    var kind: ProviderItemKind
+    var title: String
+    var sortTitle: String?
+    var path: String?
+    var overview: String?
+    var year: Int?
+    var premiereDate: String?
+    var officialRating: String?
+    var communityRating: Double?
+    var criticRating: Double?
+    /// Provider IDs of the parent series and season (episodes, seasons).
+    var seriesID: String?
+    var seasonID: String?
+    var seasonNumber: Int?
+    var episodeNumber: Int?
+    var runtimeTicks: Int64?
+    var fileSize: Int64?
+    var container: String?
+    var streams: [ProviderStream] = []
+    var people: [ProviderPerson] = []
+    var genres: [String] = []
+    var tags: [String] = []
+    var providerIDs: [String: String] = [:]
+    var imageTag: String?
+    var dateAdded: String?
+    var userData = ProviderUserData()
+}
+
+struct ProviderCollection: Sendable, Equatable {
+    var id: String
+    var title: String
+    var sortTitle: String?
+    var overview: String?
+    var imageTag: String?
+    /// Provider IDs of the collection's members, in the provider's order.
+    var itemIDs: [String]
+}
+
+/// Backend-neutral library access. Jellyfin is the only implementation; Plex or a native scanner
+/// can be added later.
+protocol LibraryProvider: Sendable {
+    func libraries() async throws -> [ProviderLibrary]
+    /// All playable items and their containers (series, seasons) in one library.
+    func items(in library: ProviderLibrary) async throws -> [ProviderItem]
+    /// Items by provider ID, for incremental updates.
+    func items(ids: [String]) async throws -> [ProviderItem]
+    func collections() async throws -> [ProviderCollection]
+    /// The direct-play URL for an item, with the credential in the query for clients that
+    /// can't send headers (AVPlayer, Media3).
+    func streamURL(itemID: String) -> URL
+    /// Reads `range` bytes of the item's file through the direct-play endpoint.
+    func readBytes(itemID: String, range: ClosedRange<Int64>) async throws -> RangeRead
+    func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)?
+    /// A link that opens the item in the provider's own UI, for metadata editing.
+    func webURL(itemID: String) -> URL
+}
+
+struct RangeRead: Sendable {
+    var data: Data
+    /// Total file size from `Content-Range`, if the server sent one.
+    var totalSize: Int64?
+}
+
+extension ProviderLibrary {
+    var mediaLibrary: MediaLibrary { MediaLibrary(id: id, name: name, kind: kind) }
+    /// Libraries whose top-level folders become video groups.
+    var isVideoLibrary: Bool { kind == "homevideos" || kind == "musicvideos" }
+}
