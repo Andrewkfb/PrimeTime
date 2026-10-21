@@ -143,6 +143,38 @@ let migrations: [String] = [
     CREATE INDEX airings_channel_start ON airings(channel_id, start);
     CREATE INDEX airings_window ON airings(end, start);
     """,
+    // 3: PrimeTime collections, Smart Rule channel entries, studios and favorite times (M4).
+    """
+    CREATE TABLE collections (
+        id INTEGER PRIMARY KEY,
+        title TEXT NOT NULL,
+        sort_name TEXT,
+        rule TEXT,
+        rule_types TEXT NOT NULL DEFAULT '["movie","show"]',
+        sort_by TEXT NOT NULL DEFAULT 'custom',
+        direction TEXT NOT NULL DEFAULT 'forward',
+        playback TEXT NOT NULL DEFAULT 'browse',
+        autoplay TEXT NOT NULL DEFAULT 'default',
+        in_movies INTEGER NOT NULL DEFAULT 0,
+        image_url TEXT,
+        image_file TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE collection_entries (
+        collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        ref_id INTEGER NOT NULL,
+        PRIMARY KEY (collection_id, position)
+    );
+    CREATE INDEX collection_entries_ref ON collection_entries(kind, ref_id);
+    ALTER TABLE channel_entries ADD COLUMN rule TEXT;
+    ALTER TABLE channel_entries ADD COLUMN rule_types TEXT;
+    ALTER TABLE channels ADD COLUMN follow_collection_order INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE items ADD COLUMN studios TEXT;
+    ALTER TABLE items ADD COLUMN favorited_at TEXT;
+    """,
 ]
 
 extension Database {

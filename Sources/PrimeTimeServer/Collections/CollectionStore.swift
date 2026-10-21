@@ -1,0 +1,539 @@
+import Foundation
+import Hummingbird
+import PrimeTimeCore
+
+// PrimeTime collections: one feature for shelves, play-in-order lists and rule-based sets. Entries point at
+// PrimeTime's cache IDs (which keep the provider ID and path), like channel entries.
+
+enum CollectionSort: String, Codable, Sendable, CaseIterable {
+    case custom, alpha, release, added, updated, watched, favorited, rating, duration
+}
+
+struct CollectionEntry: Codable, Sendable, Equatable, Hashable {
+    /// movie, series, episode, video or videoGroup
+    var kind: EntryKind
+    var refID: Int
+}
+
+/// The body of a collection create or save.
+struct CollectionDraft: Codable, Sendable, Equatable {
+    var title: String
+    var sortName: String?
+    var entries: [CollectionEntry] = []
+    var rule: SmartRule?
+    var ruleTypes: [RuleItemType] = RuleItemType.collectionDefault
+    var sortBy: CollectionSort = .custom
+    /// forward or reverse
+    var direction: String = "forward"
+    /// order (Play in order) or browse
+    var playback: String = "browse"
+    /// default, next, prompt or off
+    var autoplay: String = "default"
+    var inMovies: Bool = false
+    var imageURL: String?
+
+    init(title: String) { self.title = title }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decode(String.self, forKey: .title)
+        sortName = try c.decodeIfPresent(String.self, forKey: .sortName)
+        entries = try c.decodeIfPresent([CollectionEntry].self, forKey: .entries) ?? []
+        rule = try c.decodeIfPresent(SmartRule.self, forKey: .rule)
+        ruleTypes = try c.decodeIfPresent([RuleItemType].self, forKey: .ruleTypes) ?? RuleItemType.collectionDefault
+        sortBy = try c.decodeIfPresent(CollectionSort.self, forKey: .sortBy) ?? .custom
+        direction = try c.decodeIfPresent(String.self, forKey: .direction) ?? "forward"
+        playback = try c.decodeIfPresent(String.self, forKey: .playback) ?? "browse"
+        autoplay = try c.decodeIfPresent(String.self, forKey: .autoplay) ?? "default"
+        inMovies = try c.decodeIfPresent(Bool.self, forKey: .inMovies) ?? false
+        imageURL = try c.decodeIfPresent(String.self, forKey: .imageURL)
+    }
+}
+
+/// A resolved entry: something picked by hand, a rule match, or both.
+struct ResolvedEntry: Sendable {
+    var entry: CollectionEntry
+    var hand: Bool
+    var rule: Bool
+}
+
+/// What a collection plays, in order (also the order a channel follows when its switch is on).
+struct CollectionPlay: Sendable {
+    var itemIDs: [Int]
+    var seconds: Int
+    var skipped: Int
+    var fromRule: Int
+    /// Shows and video groups added by hand: new episodes and videos join automatically.
+    var live: [String]
+}
+
+struct CollectionSummary: ResponseCodable, Sendable {
+    var id: Int
+    var title: String
+    var sortName: String?
+    /// movie, tv, video, mixed or empty
+    var type: String
+    var countText: String
+    var smart: Bool
+    var playback: String
+    var imageURL: String?
+    var updatedAt: String
+}
+
+struct CollectionItemInfo: Codable, Sendable {
+    var kind: EntryKind
+    var refID: Int
+    var title: String
+    var subtitle: String?
+    var imageURL: String?
+    var hand: Bool
+    var rule: Bool
+    /// A whole show or video group added by hand.
+    var live: Bool
+    var liveCount: Int?
+    /// ok, empty or missing
+    var status: String
+}
+
+struct PlayRow: Codable, Sendable {
+    var itemID: Int
+    var title: String
+    var subtitle: String?
+    var offset: Int
+    var seconds: Int
+}
+
+struct CollectionDetail: ResponseCodable, Sendable {
+    var id: Int
+    var draft: CollectionDraft
+    var summary: CollectionSummary
+    var items: [CollectionItemInfo]
+    var plays: [PlayRow]
+    var playCount: Int
+    var playSeconds: Int
+    var skipped: Int
+    var fromRule: Int
+    var live: [String]
+    var ruleMatches: Int
+    var ruleSummary: String?
+    var ruleError: String?
+    var usedBy: [UsedByChannel]
+    var hasUploadedImage: Bool
+}
+
+struct UsedByChannel: Codable, Sendable {
+    var id: Int
+    var number: Int
+    var name: String
+}
+
+struct CollectionStore {
+    let db: Database
+
+    static let maxImageBytes = 4 * 1024 * 1024
+    static let imageTypes = ["image/png": "png", "image/webp": "webp", "image/jpeg": "jpg"]
+
+    // MARK: Reading
+
+    func draft(id: Int) throws -> CollectionDraft? {
+        guard let row = try db.query("SELECT * FROM collections WHERE id = ?", id).first else { return nil }
+        var draft = CollectionDraft(title: row.string("title") ?? "")
+        let decoder = JSONDecoder()
+        draft.sortName = row.string("sort_name")
+        draft.rule = row.string("rule").flatMap { try? decoder.decode(SmartRule.self, from: Data($0.utf8)) }
+        draft.ruleTypes = row.string("rule_types").flatMap { try? decoder.decode([RuleItemType].self, from: Data($0.utf8)) } ?? []
+        draft.sortBy = CollectionSort(rawValue: row.string("sort_by") ?? "") ?? .custom
+        draft.direction = row.string("direction") ?? "forward"
+        draft.playback = row.string("playback") ?? "browse"
+        draft.autoplay = row.string("autoplay") ?? "default"
+        draft.inMovies = row.bool("in_movies") ?? false
+        draft.imageURL = row.string("image_url")
+        draft.entries = try db.query("SELECT kind, ref_id FROM collection_entries WHERE collection_id = ? ORDER BY position", id).compactMap {
+            guard let kind = EntryKind(rawValue: $0.string("kind") ?? "") else { return nil }
+            return CollectionEntry(kind: kind, refID: $0.int("ref_id")!)
+        }
+        return draft
+    }
+
+    func summaries(index: RuleIndex) throws -> [CollectionSummary] {
+        try db.query("SELECT id FROM collections").compactMap { row in
+            try summary(id: row.int("id")!, index: index)
+        }.sorted { sortKey($0.sortName ?? $0.title) < sortKey($1.sortName ?? $1.title) }
+    }
+
+    func summary(id: Int, index: RuleIndex) throws -> CollectionSummary? {
+        guard let draft = try draft(id: id), let row = try db.query("SELECT image_file, updated_at FROM collections WHERE id = ?", id).first else {
+            return nil
+        }
+        let resolved = resolve(draft, index: index)
+        return summary(id: id, draft: draft, resolved: resolved, index: index, imageFile: row.string("image_file"),
+                       updatedAt: row.string("updated_at") ?? "")
+    }
+
+    private func summary(id: Int, draft: CollectionDraft, resolved: [ResolvedEntry], index: RuleIndex, imageFile: String?,
+                         updatedAt: String) -> CollectionSummary {
+        let type = Self.type(of: resolved)
+        let play = self.play(draft, resolved: resolved, index: index)
+        return CollectionSummary(
+            id: id, title: draft.title, sortName: draft.sortName, type: type,
+            countText: Self.countText(resolved, type: type, play: play), smart: draft.rule != nil, playback: draft.playback,
+            imageURL: imageFile != nil ? "/api/collections/\(id)/image?v=\(stableHash(imageFile! + updatedAt) % 1_000_000)" : draft.imageURL,
+            updatedAt: updatedAt)
+    }
+
+    func detail(id: Int, index: RuleIndex) throws -> CollectionDetail? {
+        guard let draft = try draft(id: id), let row = try db.query("SELECT image_file, updated_at FROM collections WHERE id = ?", id).first else {
+            return nil
+        }
+        return try detail(id: id, draft: draft, index: index, imageFile: row.string("image_file"), updatedAt: row.string("updated_at") ?? "")
+    }
+
+    /// A detail for any draft, saved or not (the editor previews unsaved changes this way).
+    func detail(id: Int, draft: CollectionDraft, index: RuleIndex, imageFile: String?, updatedAt: String) throws -> CollectionDetail {
+        let resolved = resolve(draft, index: index)
+        let play = self.play(draft, resolved: resolved, index: index)
+        var offset = 0
+        let plays = play.itemIDs.prefix(40).map { itemID -> PlayRow in
+            let item = index.item(itemID)
+            let seconds = Int(((item?.runtimeMinutes ?? 0) * 60).rounded())
+            defer { offset += seconds }
+            return PlayRow(itemID: itemID, title: item.map(Self.displayTitle) ?? "", subtitle: item.map(Self.playSubtitle), offset: offset,
+                           seconds: seconds)
+        }
+        var ruleError: String?
+        if let rule = draft.rule {
+            do { _ = try RuleExpression.node(for: rule) } catch { ruleError = error.message }
+        }
+        return CollectionDetail(
+            id: id, draft: draft,
+            summary: summary(id: id, draft: draft, resolved: resolved, index: index, imageFile: imageFile, updatedAt: updatedAt),
+            items: resolved.map { describe($0, index: index) }, plays: plays, playCount: play.itemIDs.count, playSeconds: play.seconds,
+            skipped: play.skipped, fromRule: play.fromRule, live: play.live,
+            ruleMatches: resolved.filter { $0.rule && !$0.hand }.count,
+            ruleSummary: draft.rule.map { RuleExpression.summary(for: $0) }, ruleError: ruleError,
+            usedBy: try usedBy(kind: .primeCollection, refID: id), hasUploadedImage: imageFile != nil)
+    }
+
+    func usedBy(kind: EntryKind, refID: Int) throws -> [UsedByChannel] {
+        try db.query("""
+            SELECT DISTINCT c.id, c.number, c.name FROM channel_entries e JOIN channels c ON c.id = e.channel_id
+            WHERE e.kind = ? AND e.ref_id = ? ORDER BY c.number
+            """, kind.rawValue, refID).map { UsedByChannel(id: $0.int("id")!, number: $0.int("number")!, name: $0.string("name")!) }
+    }
+
+    // MARK: Resolution
+
+    /// Hand-picked entries first, then rule matches not already covered (a hand-picked show covers its
+    /// episodes, a hand-picked group its videos), in shelf order.
+    func resolve(_ draft: CollectionDraft, index: RuleIndex, forward: Bool = false) -> [ResolvedEntry] {
+        var seen: [CollectionEntry: Int] = [:]
+        var list: [ResolvedEntry] = []
+        var wholeShows: Set<Int> = [], wholeGroups: Set<Int> = []
+        for entry in draft.entries where seen[entry] == nil {
+            seen[entry] = list.count
+            list.append(ResolvedEntry(entry: entry, hand: true, rule: false))
+            if entry.kind == .series { wholeShows.insert(entry.refID) }
+            if entry.kind == .videoGroup { wholeGroups.insert(entry.refID) }
+        }
+        let handCount = list.count
+        if let rule = draft.rule, let node = try? RuleExpression.node(for: rule) {
+            for item in index.evaluate(node, types: draft.ruleTypes) {
+                let entry = CollectionEntry(kind: Self.entryKind(item), refID: item.id)
+                if let position = seen[entry] {
+                    list[position].rule = true
+                    continue
+                }
+                if item.kind == "episode", let series = item.seriesID, wholeShows.contains(series) { continue }
+                if item.kind == "video", let group = item.videoGroupID, wholeGroups.contains(group) { continue }
+                seen[entry] = list.count
+                list.append(ResolvedEntry(entry: entry, hand: false, rule: true))
+            }
+        }
+        if draft.sortBy == .custom {
+            let extra = list[handCount...].sorted { compare($0.entry, $1.entry, by: .alpha, index: index) }
+            list = Array(list[..<handCount]) + extra
+        } else {
+            list = stableSorted(list) { compare($0.entry, $1.entry, by: draft.sortBy, index: index) }
+        }
+        if draft.direction == "reverse", !forward { list.reverse() }
+        return list
+    }
+
+    /// The play order: each entry's playable items (live shows and groups expand), deduplicated. Sorts other than
+    /// Custom go item by item.
+    func play(_ draft: CollectionDraft, resolved: [ResolvedEntry]? = nil, index: RuleIndex) -> CollectionPlay {
+        let entries = resolved.map { draft.direction == "reverse" ? $0.reversed() : $0 } ?? resolve(draft, index: index, forward: true)
+        var seen: Set<Int> = []
+        var ids: [Int] = []
+        var skipped = 0, fromRule = 0
+        var live: [String] = []
+        for resolved in entries {
+            if resolved.hand, [.series, .videoGroup].contains(resolved.entry.kind), let name = title(of: resolved.entry, index: index) {
+                live.append(name)
+            }
+            for leaf in candidates(of: resolved.entry, index: index) where seen.insert(leaf.id).inserted {
+                guard leaf.playable else { skipped += 1; continue }
+                if !resolved.hand { fromRule += 1 }
+                ids.append(leaf.id)
+            }
+        }
+        if draft.sortBy != .custom {
+            let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+            ids.sort { a, b in
+                let ka = Self.key(index.item(a), by: draft.sortBy), kb = Self.key(index.item(b), by: draft.sortBy)
+                return ka != kb ? ka < kb : order[a]! < order[b]!
+            }
+        }
+        if draft.direction == "reverse" { ids.reverse() }
+        let seconds = ids.reduce(0) { $0 + Int(((index.item($1)?.runtimeMinutes ?? 0) * 60).rounded()) }
+        return CollectionPlay(itemIDs: ids, seconds: seconds, skipped: skipped, fromRule: fromRule, live: live)
+    }
+
+    /// Every item an entry stands for, playable or not (so skipped files can be counted).
+    private func candidates(of entry: CollectionEntry, index: RuleIndex) -> [RuleItem] {
+        switch entry.kind {
+        case .series:
+            return (index.allEpisodesBySeries[entry.refID] ?? []).compactMap(index.item)
+        case .videoGroup:
+            return (index.allVideosByGroup[entry.refID] ?? []).compactMap(index.item)
+        default:
+            return index.item(entry.refID).map { [$0] } ?? []
+        }
+    }
+
+    static func entryKind(_ item: RuleItem) -> EntryKind {
+        switch item.kind {
+        case "series": .series
+        case "episode": .episode
+        case "video": .video
+        default: .movie
+        }
+    }
+
+    private func title(of entry: CollectionEntry, index: RuleIndex) -> String? {
+        if entry.kind == .videoGroup {
+            return try? db.query("SELECT name FROM video_groups WHERE id = ?", entry.refID).first?.string("name")
+        }
+        return index.item(entry.refID)?.title
+    }
+
+    /// Movies, TV, videos or mixed, from what the collection holds.
+    static func type(of resolved: [ResolvedEntry]) -> String {
+        let groups = Set(resolved.map { entry -> String in
+            switch entry.entry.kind {
+            case .movie: "movie"
+            case .series, .episode: "tv"
+            default: "video"
+            }
+        })
+        if groups.isEmpty { return "empty" }
+        return groups.count > 1 ? "mixed" : groups.first!
+    }
+
+    static func countText(_ resolved: [ResolvedEntry], type: String, play: CollectionPlay) -> String {
+        func plural(_ n: Int, _ word: String) -> String { n == 1 ? "1 \(word)" : "\(n) \(word)s" }
+        switch type {
+        case "movie": return plural(resolved.count, "movie")
+        case "video": return plural(play.itemIDs.count, "video")
+        case "tv":
+            return resolved.allSatisfy { $0.entry.kind == .series } ? plural(resolved.count, "show") : plural(play.itemIDs.count, "episode")
+        default: return plural(resolved.count, "item")
+        }
+    }
+
+    // MARK: Sorting
+
+    /// Sort keys where ascending is the forward order (newest, highest and most recent sorts are negated).
+    private enum Key: Comparable {
+        case text(String)
+        case number(Double)
+    }
+
+    private static func key(_ item: RuleItem?, by sort: CollectionSort) -> Key {
+        guard let item else { return .number(.infinity) }
+        func time(_ date: Date?) -> Double { date?.timeIntervalSince1970 ?? 0 }
+        switch sort {
+        case .custom, .alpha: return .text(alphaKey(item))
+        case .release: return .number(time(item.released) == 0 ? Double(item.year ?? 9999) * 31_557_600 - 62_135_596_800 : time(item.released))
+        case .added: return .number(-time(item.dateAdded))
+        case .updated: return .number(-time(item.released ?? item.dateAdded))
+        case .watched: return .number(-time(item.lastPlayed))
+        case .favorited: return .number(-time(item.favoritedAt))
+        case .rating: return .number(-(item.score ?? 0))
+        case .duration: return .number(item.runtimeMinutes ?? 0)
+        }
+    }
+
+    private static func alphaKey(_ item: RuleItem) -> String {
+        if item.kind == "episode" {
+            return (item.seriesSortTitle ?? "") + String(format: " %03d%03d", item.season ?? 0, item.episode ?? 0)
+        }
+        return item.sortTitle
+    }
+
+    /// Entry-level comparison; shows and groups sort by their episodes or videos (earliest release, newest
+    /// addition, total length).
+    private func compare(_ a: CollectionEntry, _ b: CollectionEntry, by sort: CollectionSort, index: RuleIndex) -> Bool {
+        let ka = entryKey(a, by: sort, index: index), kb = entryKey(b, by: sort, index: index)
+        if ka != kb { return ka < kb }
+        return entryKey(a, by: .alpha, index: index) < entryKey(b, by: .alpha, index: index)
+    }
+
+    private func entryKey(_ entry: CollectionEntry, by sort: CollectionSort, index: RuleIndex) -> Key {
+        switch entry.kind {
+        case .series, .videoGroup:
+            let leaves = candidates(of: entry, index: index)
+            if sort == .alpha || sort == .custom {
+                if entry.kind == .series, let show = index.item(entry.refID) { return .text(show.sortTitle) }
+                return .text((title(of: entry, index: index) ?? "").lowercased())
+            }
+            if sort == .duration { return .number(leaves.reduce(0) { $0 + ($1.runtimeMinutes ?? 0) }) }
+            if entry.kind == .series, sort == .rating || sort == .watched || sort == .favorited, let show = index.item(entry.refID) {
+                return Self.key(show, by: sort)
+            }
+            let keys = leaves.map { Self.key($0, by: sort) }
+            return keys.min() ?? .number(.infinity)
+        default:
+            return Self.key(index.item(entry.refID), by: sort)
+        }
+    }
+
+    private func stableSorted(_ list: [ResolvedEntry], by less: (ResolvedEntry, ResolvedEntry) -> Bool) -> [ResolvedEntry] {
+        list.enumerated().sorted { less($0.element, $1.element) || (!less($1.element, $0.element) && $0.offset < $1.offset) }.map(\.element)
+    }
+
+    private func sortKey(_ text: String) -> String {
+        var lower = text.lowercased()
+        for article in ["the ", "a ", "an "] where lower.hasPrefix(article) { lower.removeFirst(article.count); break }
+        return lower
+    }
+
+    // MARK: Describing
+
+    static func displayTitle(_ item: RuleItem) -> String {
+        item.kind == "episode" ? (item.seriesTitle ?? item.title) : item.title
+    }
+
+    static func playSubtitle(_ item: RuleItem) -> String {
+        switch item.kind {
+        case "episode":
+            let code = [item.season.map { "S\($0)" }, item.episode.map { "E\($0)" }].compactMap { $0 }.joined()
+            return [code.isEmpty ? nil : code, item.title].compactMap { $0 }.joined(separator: " · ")
+        case "video": return item.folders.first ?? "Video"
+        default: return [item.year.map(String.init), item.genres.prefix(2).joined(separator: ", ")].compactMap { $0 }
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    private func describe(_ resolved: ResolvedEntry, index: RuleIndex) -> CollectionItemInfo {
+        let entry = resolved.entry
+        let live = resolved.hand && (entry.kind == .series || entry.kind == .videoGroup)
+        if entry.kind == .videoGroup {
+            let row = try? db.query("SELECT name, missing FROM video_groups WHERE id = ?", entry.refID).first
+            let videos = index.videosByGroup[entry.refID] ?? []
+            return CollectionItemInfo(kind: entry.kind, refID: entry.refID, title: row?.string("name") ?? "Removed group",
+                                      subtitle: "Video group", imageURL: videos.first.map { "/api/images/items/\($0)" }, hand: resolved.hand,
+                                      rule: resolved.rule, live: live, liveCount: videos.count,
+                                      status: row == nil || row?.bool("missing") == true ? "missing" : videos.isEmpty ? "empty" : "ok")
+        }
+        guard let item = index.item(entry.refID) else {
+            return CollectionItemInfo(kind: entry.kind, refID: entry.refID, title: "Removed item", subtitle: nil, imageURL: nil,
+                                      hand: resolved.hand, rule: resolved.rule, live: false, liveCount: nil, status: "missing")
+        }
+        let episodes = item.kind == "series" ? index.episodesBySeries[item.id]?.count ?? 0 : nil
+        let subtitle: String? = switch item.kind {
+        case "episode": Self.playSubtitle(item).isEmpty ? item.seriesTitle : (item.seriesTitle ?? "") + " · " + Self.playSubtitle(item)
+        case "series": episodes == 1 ? "1 episode" : "\(episodes ?? 0) episodes"
+        case "video": item.folders.first
+        default: item.year.map(String.init)
+        }
+        let playable = item.kind == "series" ? (episodes ?? 0) > 0 : item.playable
+        return CollectionItemInfo(kind: entry.kind, refID: entry.refID, title: item.title, subtitle: subtitle,
+                                  imageURL: "/api/images/items/\(item.id)", hand: resolved.hand, rule: resolved.rule, live: live,
+                                  liveCount: episodes, status: playable ? "ok" : "empty")
+    }
+
+    // MARK: Writing
+
+    func validate(_ draft: CollectionDraft) throws -> CollectionDraft {
+        var draft = draft
+        draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.title.isEmpty, draft.title.count <= 80 else {
+            throw ChannelValidationError(description: "A collection needs a name of up to 80 characters.")
+        }
+        draft.sortName = draft.sortName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if draft.sortName?.isEmpty == true { draft.sortName = nil }
+        guard ["forward", "reverse"].contains(draft.direction), ["order", "browse"].contains(draft.playback),
+              ["default", "next", "prompt", "off"].contains(draft.autoplay) else {
+            throw ChannelValidationError(description: "Unknown order, playback or Auto Play choice.")
+        }
+        guard draft.entries.allSatisfy({ [.movie, .series, .episode, .video, .videoGroup].contains($0.kind) }) else {
+            throw ChannelValidationError(description: "Collections hold movies, shows, episodes, videos and video groups.")
+        }
+        guard draft.entries.count <= 5000 else { throw ChannelValidationError(description: "Too many items.") }
+        if let rule = draft.rule {
+            do { _ = try RuleExpression.node(for: rule) } catch {
+                throw ChannelValidationError(description: "Smart Rule: \(error.message)")
+            }
+        }
+        if let url = draft.imageURL?.trimmingCharacters(in: .whitespaces), !url.isEmpty {
+            guard let components = URLComponents(string: url), ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+                  components.host != nil else {
+                throw ChannelValidationError(description: "The image URL must be an http or https address.")
+            }
+            draft.imageURL = url
+        } else {
+            draft.imageURL = nil
+        }
+        return draft
+    }
+
+    func create(_ draft: CollectionDraft, now: String) throws -> Int {
+        let draft = try validate(draft)
+        try db.run("INSERT INTO collections (title, created_at, updated_at) VALUES (?, ?, ?)", draft.title, now, now)
+        let id = Int(db.lastInsertRowID)
+        try write(id: id, draft, now: now)
+        return id
+    }
+
+    func update(id: Int, _ draft: CollectionDraft, now: String) throws {
+        guard try db.query("SELECT id FROM collections WHERE id = ?", id).first != nil else { throw HTTPError(.notFound) }
+        try write(id: id, try validate(draft), now: now)
+    }
+
+    private func write(id: Int, _ draft: CollectionDraft, now: String) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let rule = try draft.rule.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
+        let types = String(decoding: try encoder.encode(draft.ruleTypes), as: UTF8.self)
+        try db.run("""
+            UPDATE collections SET title = ?, sort_name = ?, rule = ?, rule_types = ?, sort_by = ?, direction = ?, playback = ?,
+              autoplay = ?, in_movies = ?, image_url = ?, updated_at = ? WHERE id = ?
+            """, draft.title, draft.sortName, rule, types, draft.sortBy.rawValue, draft.direction, draft.playback, draft.autoplay,
+            draft.inMovies, draft.imageURL, now, id)
+        try db.run("DELETE FROM collection_entries WHERE collection_id = ?", id)
+        for (position, entry) in draft.entries.enumerated() {
+            try db.run("INSERT INTO collection_entries (collection_id, position, kind, ref_id) VALUES (?, ?, ?, ?)",
+                       id, position, entry.kind.rawValue, entry.refID)
+        }
+    }
+
+    /// Deletes the collection and takes it off any channel that used it; returns those channels' IDs.
+    func delete(id: Int) throws -> [Int] {
+        let channels = try usedBy(kind: .primeCollection, refID: id).map(\.id)
+        try db.run("DELETE FROM collections WHERE id = ?", id)
+        for channel in channels {
+            let entries = try ChannelStore(db: db).entries(channelID: channel).filter { !($0.kind == .primeCollection && $0.refID == id) }
+            try ChannelStore(db: db).replaceEntries(channelID: channel, entries)
+        }
+        return channels
+    }
+
+    func imageFile(id: Int) throws -> String? {
+        try db.query("SELECT image_file FROM collections WHERE id = ?", id).first?.string("image_file")
+    }
+
+    func setImageFile(id: Int, _ file: String?, now: String) throws {
+        try db.run("UPDATE collections SET image_file = ?, updated_at = ? WHERE id = ?", file, now, id)
+    }
+}

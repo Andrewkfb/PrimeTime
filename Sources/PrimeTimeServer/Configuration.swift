@@ -10,6 +10,8 @@ struct ServerConfiguration: Sendable {
     let publicDirectory: String
     /// Shared secret the Jellyfin Webhook plugin sends in `X-PrimeTime-Secret`. Unset disables the hook.
     let webhookSecret: String?
+    /// Optional fanart.tv personal API key, for channel logo suggestions.
+    let fanartKey: String?
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment) throws {
         host = environment["PRIMETIME_HOST"] ?? "127.0.0.1"
@@ -21,6 +23,8 @@ struct ServerConfiguration: Sendable {
         publicDirectory = environment["PRIMETIME_PUBLIC_DIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "Public"
         let secret = environment["PRIMETIME_WEBHOOK_SECRET"] ?? ""
         webhookSecret = secret.isEmpty ? nil : secret
+        let fanart = environment["FANART_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        fanartKey = fanart.isEmpty ? nil : fanart
         let url = environment["JELLYFIN_URL"] ?? ""
         let key = environment["JELLYFIN_API_KEY"] ?? ""
         if url.isEmpty && key.isEmpty {

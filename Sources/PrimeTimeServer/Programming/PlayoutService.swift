@@ -18,19 +18,22 @@ actor PlayoutService {
 
     private var nowSeconds: Int { Int(now().timeIntervalSince1970) }
 
-    func builder(channelID: Int, mode: OrderMode, entries: [ChannelEntry]) throws -> PlayoutBuilder {
-        let ordered = ProgramList.order(try ProgramList.expand(entries, db: db), mode: mode)
+    func builder(channelID: Int, mode: OrderMode, entries: [ChannelEntry], follow: Bool = true,
+                 context: ExpansionContext? = nil) throws -> PlayoutBuilder {
+        let ordered = ProgramList.order(try ProgramList.expand(entries, db: db, followCollectionOrder: follow, context: context), mode: mode)
         return PlayoutBuilder(channelID: channelID, mode: mode, programs: ordered, calendar: calendar)
     }
 
-    private func channelBuilder(_ id: Int) throws -> PlayoutBuilder? {
-        guard let row = try db.query("SELECT order_mode FROM channels WHERE id = ?", id).first else { return nil }
+    private func channelBuilder(_ id: Int, context: ExpansionContext? = nil) throws -> PlayoutBuilder? {
+        guard let row = try db.query("SELECT order_mode, follow_collection_order FROM channels WHERE id = ?", id).first else { return nil }
         let mode = OrderMode(rawValue: row.string("order_mode") ?? "") ?? .custom
-        return try builder(channelID: id, mode: mode, entries: ChannelStore(db: db).entries(channelID: id))
+        return try builder(channelID: id, mode: mode, entries: ChannelStore(db: db).entries(channelID: id),
+                           follow: row.bool("follow_collection_order") ?? true, context: context)
     }
 
     static func hash(_ builder: PlayoutBuilder) -> String {
-        let text = builder.mode.rawValue + ":" + builder.programs.map { "\($0.itemID)/\($0.duration)" }.joined(separator: ",")
+        let text = builder.mode.rawValue + ":" + builder.programs.map { "\($0.itemID)/\($0.duration)\($0.block.map { "/" + $0 } ?? "")" }
+            .joined(separator: ",")
         return String(stableHash(text), radix: 16)
     }
 
@@ -41,8 +44,8 @@ actor PlayoutService {
     // MARK: Rebuilding
 
     /// Replaces everything after the current airing. The current airing keeps playing.
-    func rebuild(channelID: Int) throws {
-        guard let builder = try channelBuilder(channelID) else { return }
+    func rebuild(channelID: Int, context: ExpansionContext? = nil) throws {
+        guard let builder = try channelBuilder(channelID, context: context) else { return }
         let now = nowSeconds
         try db.transaction {
             try db.run("DELETE FROM airings WHERE channel_id = ? AND start > ?", channelID, now)
@@ -54,12 +57,12 @@ actor PlayoutService {
     }
 
     /// Extends the playout to the 7-day horizon, or rebuilds it when the program list changed.
-    func refresh(channelID: Int) throws {
-        guard let builder = try channelBuilder(channelID) else { return }
+    func refresh(channelID: Int, context: ExpansionContext? = nil) throws {
+        guard let builder = try channelBuilder(channelID, context: context) else { return }
         let stored = try db.query("SELECT program_hash FROM channels WHERE id = ?", channelID).first?.string("program_hash")
         let now = nowSeconds
         guard stored == Self.hash(builder), let last = try lastAiring(channelID: channelID), last.end > now else {
-            try rebuild(channelID: channelID)
+            try rebuild(channelID: channelID, context: context)
             return
         }
         try db.transaction {
@@ -68,10 +71,18 @@ actor PlayoutService {
         }
     }
 
+    /// After a sync or at 3:00 AM. One rule index serves every channel.
     func refreshAll() throws {
+        let context = ExpansionContext(db: db)
         for row in try db.query("SELECT id FROM channels ORDER BY number") {
-            try refresh(channelID: row.int("id")!)
+            try refresh(channelID: row.int("id")!, context: context)
         }
+    }
+
+    /// Channels that use a PrimeTime collection, after it was saved or deleted.
+    func rebuild(channelIDs: [Int]) throws {
+        let context = ExpansionContext(db: db)
+        for id in channelIDs { try rebuild(channelID: id, context: context) }
     }
 
     private func lastAiring(channelID: Int) throws -> AiringDraft? {
@@ -91,9 +102,9 @@ actor PlayoutService {
     // MARK: Previews
 
     /// The next airings an unsaved draft would produce, starting where a save would rebuild from.
-    func preview(channelID: Int?, mode: OrderMode, entries: [ChannelEntry], count: Int = 10) throws -> [AiringDraft] {
+    func preview(channelID: Int?, mode: OrderMode, entries: [ChannelEntry], follow: Bool = true, count: Int = 10) throws -> [AiringDraft] {
         let now = nowSeconds
-        let builder = try builder(channelID: channelID ?? 0, mode: mode, entries: entries)
+        let builder = try builder(channelID: channelID ?? 0, mode: mode, entries: entries, follow: follow)
         var resume: AiringDraft?
         var current: AiringDraft?
         if let channelID, let row = try db.query(

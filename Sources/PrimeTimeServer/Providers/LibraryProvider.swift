@@ -69,6 +69,7 @@ struct ProviderItem: Sendable, Equatable {
     var people: [ProviderPerson] = []
     var genres: [String] = []
     var tags: [String] = []
+    var studios: [String] = []
     var providerIDs: [String: String] = [:]
     var imageTag: String?
     var dateAdded: String?
@@ -104,6 +105,8 @@ protocol LibraryProvider: Sendable {
     func webURL(itemID: String) -> URL
     /// Marks the item played for the provider's user (watched reporting from the TV clients).
     func markPlayed(itemID: String) async throws
+    /// Changes an item's genres, tags, studios or content rating in the provider (Batch Edit).
+    func editItem(itemID: String, edits: [MetadataEdit]) async throws
 }
 
 struct RangeRead: Sendable {

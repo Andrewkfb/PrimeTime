@@ -2,6 +2,8 @@
 // favorites, logos and the Up next preview.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatRuntime, formatTime, navigate } from "./main.js";
+import { openPicker, openModal, closeModal, KIND_LABELS } from "./picker.js";
+import { openRuleEditor } from "./rules.js";
 
 const ORDER_MODES = [
   ["custom", "Custom", "Plays your entries in the order you arrange them."],
@@ -13,9 +15,14 @@ const ORDER_MODES = [
   ["miniMarathon", "Mini Marathon", "Blocks of three episodes per show, taking turns."],
 ];
 const PICKER_TABS = [
-  ["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video groups"], ["collection", "Collections"],
+  ["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video groups"], ["collections", "Collections"],
 ];
-const EPISODE_SUGGESTIONS = ["Thanksgiving", "Christmas", "Pilot"];
+const COLLECTION_KINDS = ["collection", "pcollection"];
+
+/// What the server stores for an entry (rule entries carry their rule).
+function entryBody(e) {
+  return e.kind === "rule" ? { kind: e.kind, refID: 0, rule: e.rule, ruleTypes: e.ruleTypes } : { kind: e.kind, refID: e.refID };
+}
 
 /// Unsaved drafts by channel ID ("new" for an unsaved new channel). They survive switching channels.
 const drafts = new Map();
@@ -27,7 +34,7 @@ export function hasUnsavedChannels() {
 function draftBody(d) {
   return {
     name: d.name, number: d.number === "" ? null : Number(d.number), logoURL: d.logoURL || null, favorite: d.favorite,
-    orderMode: d.orderMode, groupIDs: d.groupIDs, entries: d.entries.map(({ kind, refID }) => ({ kind, refID })),
+    orderMode: d.orderMode, groupIDs: d.groupIDs, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder,
   };
 }
 
@@ -36,6 +43,7 @@ function fromDetail(detail) {
   return {
     id: c.id, name: c.name, number: String(c.number), logoURL: detail.customLogoURL || "", favorite: c.favorite,
     orderMode: c.orderMode, groupIDs: [...c.groupIDs], entries: detail.entries.map((e) => ({ ...e })),
+    followCollectionOrder: detail.followCollectionOrder !== false,
     hasUploadedLogo: detail.hasUploadedLogo, logo: c.logoURL, randomSeed: detail.randomSeed, dirty: false,
     saved: null,
   };
@@ -127,7 +135,7 @@ export function renderChannels(view, sub, query) {
         const highest = Math.max(100, ...state.channels.map((c) => c.number));
         drafts.set("new", { id: null, name: "", number: String(Math.min(999, highest + 1)), logoURL: "", favorite: false,
           orderMode: "custom", groupIDs: state.filter !== "all" && state.filter !== "favorites" ? [Number(state.filter)] : [],
-          entries: [], hasUploadedLogo: false, logo: null, dirty: true, saved: null });
+          entries: [], followCollectionOrder: true, hasUploadedLogo: false, logo: null, dirty: true, saved: null });
       }
       renderEditor();
       return;
@@ -196,8 +204,10 @@ export function renderChannels(view, sub, query) {
           <div class="field-row">
             <label class="field"><span>Order</span><select id="f-order">${ORDER_MODES.map(([v, l]) => `<option value="${v}" ${v === d.orderMode ? "selected" : ""}>${h(l)}</option>`).join("")}</select></label>
             <p class="meta grow" id="order-help">${h(ORDER_MODES.find(([v]) => v === d.orderMode)?.[2] || "")}</p>
+            <button type="button" class="btn" id="add-rule">Add Smart Rule</button>
             <button type="button" class="btn" id="add-content">Add content</button>
           </div>
+          <div id="follow"></div>
           <ol class="entry-list" id="entries"></ol>
         </section>
 
@@ -218,6 +228,7 @@ export function renderChannels(view, sub, query) {
             <label class="field grow"><span>Logo URL</span><input id="f-logo" value="${h(d.logoURL)}" placeholder="https://…" ${d.hasUploadedLogo ? "disabled" : ""}></label>
             ${d.id ? `<label class="btn">Upload…<input type="file" id="f-upload" accept="image/png,image/svg+xml,image/webp,image/jpeg" hidden></label>` : ""}
             ${d.hasUploadedLogo ? `<button type="button" class="btn" id="remove-logo">Remove upload</button>` : ""}
+            ${d.id ? `<button type="button" class="btn" id="logo-suggest">Suggestions…</button>` : ""}
           </div>
           ${d.id ? "" : `<p class="meta">Save the channel to upload a logo file.</p>`}
         </section>
@@ -251,7 +262,10 @@ export function renderChannels(view, sub, query) {
     bind("#revert", "click", revert);
     bind("#discard", "click", () => { drafts.delete("new"); navigate(["channels"]); state.selected = null; load(); });
     bind("#duplicate", "click", duplicate);
-    bind("#add-content", "click", () => openPicker(d, () => { renderEntries(); markDirty(); }));
+    bind("#add-content", "click", () => openPicker({ title: `Add to ${d.name || "channel"}`, owner: d, tabs: PICKER_TABS,
+      onChange: () => { renderEntries(); markDirty(); } }));
+    bind("#add-rule", "click", () => editRule(null));
+    bind("#logo-suggest", "click", suggestLogos);
     bind("#add-group", "click", addGroup);
     bind("#new-group", "keydown", (e) => { if (e.key === "Enter") addGroup(); });
     renderDelete();
@@ -317,19 +331,50 @@ export function renderChannels(view, sub, query) {
     }
   }
 
+  function renderFollow() {
+    const d = current();
+    const el = document.getElementById("follow");
+    if (!el) return;
+    if (!d.entries.some((e) => COLLECTION_KINDS.includes(e.kind))) { el.innerHTML = ""; return; }
+    el.innerHTML = `<label class="switch-row"><input type="checkbox" id="f-follow" ${d.followCollectionOrder ? "checked" : ""}>
+      <span><b>Follow each collection's own order</b><span class="meta">${d.followCollectionOrder
+        ? "On: each collection plays in its own order (its “Plays as” list) and counts as one block in the channel's order."
+        : "Off: collection items are mixed into the channel's order like everything else."}</span></span></label>`;
+    el.querySelector("#f-follow").addEventListener("change", (e) => { d.followCollectionOrder = e.target.checked; renderFollow(); markDirty(); });
+  }
+
+  function editRule(index) {
+    const d = current();
+    const entry = index == null ? null : d.entries[index];
+    openRuleEditor({
+      rule: entry?.rule, types: entry?.ruleTypes || ["movie", "show", "episode", "video"],
+      title: `Smart Rule for ${d.name || "this channel"}`,
+      onSave: ({ rule, types, summary }) => {
+        const updated = { kind: "rule", refID: 0, rule, ruleTypes: types, title: "Smart Rule", subtitle: summary, status: "ok" };
+        if (index == null) d.entries.push(updated); else d.entries[index] = updated;
+        renderEntries();
+        markDirty();
+        toast(index == null ? "Smart Rule added. Save the channel to keep it." : "Smart Rule updated. Save the channel to keep it.");
+      },
+    });
+  }
+
   function renderEntries() {
     const d = current();
     const el = document.getElementById("entries");
     const custom = d.orderMode === "custom";
+    renderFollow();
     if (!d.entries.length) {
-      el.innerHTML = `<li class="empty">No content yet. Add movies, shows, episodes, video groups or collections.</li>`;
+      el.innerHTML = `<li class="empty">No content yet. Add movies, shows, episodes, video groups, collections or a Smart Rule.</li>`;
       return;
     }
     el.innerHTML = d.entries.map((e, i) => `
       <li draggable="${custom}" data-index="${i}" class="${custom ? "draggable" : ""}">
         ${custom ? `<span class="grip" aria-hidden="true">⋮⋮</span>` : ""}
-        ${e.imageURL ? `<img src="${h(e.imageURL)}?h=120" alt="" class="thumb ${e.kind === "videoGroup" || e.kind === "video" || e.kind === "episode" ? "wide" : ""}" loading="lazy">` : `<span class="thumb placeholder"></span>`}
-        <span class="t"><b>${h(e.title)}</b><span class="meta">${h(kindLabel(e.kind))}${e.subtitle ? " · " + h(e.subtitle) : ""}</span></span>
+        ${e.kind === "rule" ? `<span class="thumb rule-thumb" aria-hidden="true">ƒ</span>`
+          : e.imageURL ? `<img src="${h(e.imageURL)}?h=120" alt="" class="thumb ${e.kind === "movie" || e.kind === "series" ? "" : "wide"}" loading="lazy" onerror="this.style.visibility='hidden'">` : `<span class="thumb placeholder"></span>`}
+        <span class="t"><b>${h(e.title)}</b><span class="meta">${h(kindLabel(e.kind))}${e.subtitle ? " · " + h(e.subtitle) : ""}${e.playableCount != null ? ` · ${e.playableCount} playable` : ""}</span></span>
+        ${e.kind === "rule" ? `<button type="button" class="btn small" data-edit-rule>Edit rule</button>` : ""}
         ${e.status === "missing" ? `<span class="badge missing">Missing</span>` : e.status === "empty" ? `<span class="badge flagged">Nothing playable</span>` : ""}
         ${custom ? `<button type="button" class="icon-btn" data-move="-1" aria-label="Move up" ${i === 0 ? "disabled" : ""}>↑</button>
           <button type="button" class="icon-btn" data-move="1" aria-label="Move down" ${i === d.entries.length - 1 ? "disabled" : ""}>↓</button>` : ""}
@@ -339,6 +384,7 @@ export function renderChannels(view, sub, query) {
     el.querySelectorAll("li[data-index]").forEach((li) => {
       const index = Number(li.dataset.index);
       li.querySelector("[data-remove]").addEventListener("click", () => { d.entries.splice(index, 1); renderEntries(); markDirty(); });
+      li.querySelector("[data-edit-rule]")?.addEventListener("click", () => editRule(index));
       li.querySelectorAll("[data-move]").forEach((b) => b.addEventListener("click", () => move(index, index + Number(b.dataset.move))));
       li.addEventListener("dragstart", (event) => { state.dragIndex = index; event.dataTransfer.effectAllowed = "move"; li.classList.add("dragging"); });
       li.addEventListener("dragend", () => li.classList.remove("dragging"));
@@ -370,7 +416,7 @@ export function renderChannels(view, sub, query) {
     if (!el || !d) return;
     try {
       const result = d.dirty || d.id == null
-        ? await api.preview({ id: d.id, orderMode: d.orderMode, entries: d.entries.map(({ kind, refID }) => ({ kind, refID })) })
+        ? await api.preview({ id: d.id, orderMode: d.orderMode, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder })
         : await api.upNext(d.id);
       if (state.disposed || current() !== d) return;
       const now = Date.now();
@@ -478,6 +524,40 @@ export function renderChannels(view, sub, query) {
     }
   }
 
+  // fanart.tv logos for the channel's movies and shows (optional; needs FANART_API_KEY on the server).
+  async function suggestLogos() {
+    const d = current();
+    const modal = openModal(`<div class="modal-head"><h2>Logo suggestions</h2><span class="spacer"></span><button type="button" class="btn" data-close>Close</button></div>
+      <div id="logo-results"><p class="meta">Asking fanart.tv…</p></div>`);
+    modal.querySelector("[data-close]").addEventListener("click", closeModal);
+    try {
+      const result = await api.logoSuggestions(d.id);
+      const out = modal.querySelector("#logo-results");
+      if (!result.configured) {
+        out.innerHTML = `<p class="meta">Logo suggestions come from fanart.tv. Get a free personal API key at fanart.tv, set <code>FANART_API_KEY</code> on the server and restart PrimeTime.</p>`;
+        return;
+      }
+      if (!result.logos.length) {
+        out.innerHTML = `<p class="meta">fanart.tv has no logos for this channel's movies and shows. Save the channel first if you just added content.</p>`;
+        return;
+      }
+      out.innerHTML = `<p class="meta">Logos for what the channel plays. They're wide, so they sit inside the square with space around them.</p>
+        <div class="logo-grid">${result.logos.map((l, i) => `<button type="button" class="logo-pick" data-logo="${i}" title="${h(l.source)}">
+          <img src="${h(l.url)}" alt="" loading="lazy"><span class="meta">${h(l.source)}</span></button>`).join("")}</div>`;
+      out.querySelectorAll("[data-logo]").forEach((b) => b.addEventListener("click", () => {
+        const logo = result.logos[Number(b.dataset.logo)];
+        if (current() !== d) return;
+        d.logoURL = logo.url;
+        closeModal();
+        renderEditor();
+        markDirty();
+        toast("Logo URL set. Save the channel to use it.");
+      }));
+    } catch (error) {
+      modal.querySelector("#logo-results").innerHTML = `<p class="meta">${h(error.message)}</p>`;
+    }
+  }
+
   function updateChannel(summary) {
     state.channels = state.channels.map((c) => (c.id === summary.id ? summary : c));
     renderList();
@@ -491,90 +571,6 @@ export function renderChannels(view, sub, query) {
 }
 
 function kindLabel(kind) {
-  return { movie: "Movie", series: "Show", episode: "Episode", video: "Video", videoGroup: "Video group", collection: "Collection" }[kind] || kind;
+  return KIND_LABELS[kind] || kind;
 }
 
-// MARK: Content picker
-
-function closeModal() {
-  document.getElementById("modal").hidden = true;
-  document.getElementById("modal-backdrop").hidden = true;
-}
-
-function openPicker(draft, onChange) {
-  const modal = document.getElementById("modal");
-  const backdrop = document.getElementById("modal-backdrop");
-  let tab = "movie";
-  let query = "";
-  let timer = null;
-  const key = (kind, id) => `${kind}:${id}`;
-  const added = () => new Set(draft.entries.map((e) => key(e.kind, e.refID)));
-
-  modal.hidden = false;
-  backdrop.hidden = false;
-  backdrop.onclick = done;
-  modal.innerHTML = `
-    <div class="modal-head"><h2>Add content</h2><span class="spacer"></span><button type="button" class="btn primary" id="picker-done">Done</button></div>
-    <nav class="tabs" id="picker-tabs"></nav>
-    <input type="search" id="picker-search" placeholder="Search" aria-label="Search the library">
-    <div id="picker-suggest" class="chips"></div>
-    <div id="picker-results" class="picker-results"></div>`;
-  modal.querySelector("#picker-done").addEventListener("click", done);
-  const search = modal.querySelector("#picker-search");
-  search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { query = search.value.trim(); load(); }, 200); });
-  modal.addEventListener("keydown", onKey);
-  renderTabs();
-  load();
-  search.focus();
-
-  function onKey(event) { if (event.key === "Escape") { event.stopPropagation(); done(); } }
-
-  function done() {
-    modal.removeEventListener("keydown", onKey);
-    closeModal();
-  }
-
-  function renderTabs() {
-    modal.querySelector("#picker-tabs").innerHTML = PICKER_TABS.map(([k, l]) =>
-      `<a href="javascript:void 0" data-tab="${k}" class="${k === tab ? "active" : ""}">${h(l)}</a>`).join("");
-    modal.querySelectorAll("[data-tab]").forEach((a) => a.addEventListener("click", () => { tab = a.dataset.tab; renderTabs(); load(); }));
-    modal.querySelector("#picker-suggest").innerHTML = tab === "episode"
-      ? EPISODE_SUGGESTIONS.map((s) => `<button type="button" class="chip" data-suggest="${s}">${s}</button>`).join("") : "";
-    modal.querySelectorAll("[data-suggest]").forEach((b) => b.addEventListener("click", () => {
-      search.value = b.dataset.suggest;
-      query = b.dataset.suggest;
-      load();
-    }));
-    search.placeholder = tab === "episode" ? "Search episodes (2+ characters)" : tab === "videoGroup" ? "Search groups and individual videos" : "Search";
-  }
-
-  async function load() {
-    const out = modal.querySelector("#picker-results");
-    if (tab === "episode" && query.length < 2) {
-      out.innerHTML = `<p class="meta">Type at least two characters, or try a suggestion.</p>`;
-      return;
-    }
-    try {
-      let results = (await api.search({ kind: tab, q: query })).results;
-      // Individual videos are found by search alongside their groups.
-      if (tab === "videoGroup" && query.length >= 2) results = results.concat((await api.search({ kind: "video", q: query })).results);
-      const have = added();
-      out.innerHTML = results.length ? results.map((r) => `
-        <div class="pick">
-          ${r.imageURL ? `<img src="${h(r.imageURL)}?h=120" alt="" class="thumb ${r.kind === "movie" || r.kind === "series" ? "" : "wide"}" loading="lazy">` : `<span class="thumb placeholder"></span>`}
-          <span class="t"><b>${h(r.title)}</b><span class="meta">${r.kind === "video" ? "Video · " : ""}${h(r.subtitle || "")}</span></span>
-          <button type="button" class="btn small" data-add="${r.kind}:${r.refID}" ${have.has(key(r.kind, r.refID)) ? "disabled" : ""}>${have.has(key(r.kind, r.refID)) ? "Added" : "Add"}</button>
-        </div>`).join("") : `<p class="meta">Nothing found.</p>`;
-      out.querySelectorAll("[data-add]").forEach((button) => button.addEventListener("click", () => {
-        const [kind, refID] = button.dataset.add.split(":");
-        const result = results.find((r) => r.kind === kind && r.refID === Number(refID));
-        draft.entries.push({ kind, refID: Number(refID), title: result.title, subtitle: result.subtitle, imageURL: result.imageURL, status: "ok" });
-        button.disabled = true;
-        button.textContent = "Added";
-        onChange();
-      }));
-    } catch (error) {
-      out.innerHTML = `<p class="meta">${h(error.message)}</p>`;
-    }
-  }
-}

@@ -12,6 +12,7 @@ struct PreviewRequest: Codable {
     var id: Int?
     var orderMode: OrderMode
     var entries: [ChannelEntry]
+    var followCollectionOrder: Bool?
 }
 
 struct GroupList: ResponseCodable { var groups: [ChannelGroupInfo] }
@@ -139,7 +140,8 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     // What an unsaved draft would schedule, from where a save would rebuild.
     api.post("channels/preview") { request, context -> AiringList in
         let body = try await request.decode(as: PreviewRequest.self, context: context)
-        let drafts = try await playout.preview(channelID: body.id, mode: body.orderMode, entries: body.entries)
+        let drafts = try await playout.preview(channelID: body.id, mode: body.orderMode, entries: body.entries,
+                                               follow: body.followCollectionOrder ?? true)
         let day = await playout.today()
         return AiringList(airings: try guide.previewAirings(drafts, channelID: body.id ?? 0),
                           randomSeed: body.orderMode == .random && body.id != nil
@@ -370,6 +372,18 @@ func pickerSearch(db: Database, kind: EntryKind, text: String, limit: Int) throw
             PickerResult(kind: .collection, refID: row.int("id")!, title: row.string("title")!,
                          subtitle: "Jellyfin collection · \(row.int("n") ?? 0) items", imageURL: nil)
         }
+    case .primeCollection:
+        return try db.query("""
+            SELECT id, title, rule, playback FROM collections WHERE title LIKE ? ESCAPE '\\' OR sort_name LIKE ? ESCAPE '\\'
+            ORDER BY COALESCE(sort_name, title) COLLATE NOCASE LIMIT ?
+            """, pattern, pattern, limit).map { row in
+            let parts = ["PrimeTime collection", row.string("rule") != nil ? "Smart" : nil,
+                         row.string("playback") == "order" ? "Plays in order" : nil].compactMap { $0 }
+            return PickerResult(kind: .primeCollection, refID: row.int("id")!, title: row.string("title")!,
+                                subtitle: parts.joined(separator: " · "), imageURL: "/api/collections/\(row.int("id")!)/image")
+        }
+    case .rule:
+        return []
     }
 }
 

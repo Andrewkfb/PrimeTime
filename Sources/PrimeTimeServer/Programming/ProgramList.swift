@@ -1,14 +1,27 @@
 import Foundation
 import PrimeTimeCore
 
-/// What a channel entry points at in the library cache.
+/// What a channel entry points at in the library cache. `collection` is a Jellyfin collection,
+/// `primeCollection` a PrimeTime one; a `rule` entry carries its own Smart Rule.
 enum EntryKind: String, Codable, Sendable, CaseIterable {
     case movie, series, episode, video, videoGroup, collection
+    case primeCollection = "pcollection"
+    case rule
 }
 
 struct ChannelEntry: Codable, Sendable, Equatable {
     var kind: EntryKind
     var refID: Int
+    var rule: SmartRule?
+    /// The item types a rule entry looks at (all four by default).
+    var ruleTypes: [RuleItemType]?
+
+    init(kind: EntryKind, refID: Int, rule: SmartRule? = nil, ruleTypes: [RuleItemType]? = nil) {
+        self.kind = kind
+        self.refID = refID
+        self.rule = rule
+        self.ruleTypes = ruleTypes
+    }
 }
 
 /// One playable item, with what the order modes sort by.
@@ -23,21 +36,72 @@ struct ProgramCandidate: Sendable, Equatable {
     var episode: Int?
     /// Sortable release key: premiere date, else year, else date added.
     var release: String
+    /// A collection followed in its own order: its items stay together as one unit (Random shuffles units).
+    var block: String?
+
+    init(itemID: Int, duration: Int, showKey: String, season: Int?, episode: Int?, release: String, block: String? = nil) {
+        self.itemID = itemID
+        self.duration = duration
+        self.showKey = showKey
+        self.season = season
+        self.episode = episode
+        self.release = release
+        self.block = block
+    }
+}
+
+/// Shared state for expanding several channels: the rule index is loaded once, when a rule or a PrimeTime
+/// collection first needs it.
+final class ExpansionContext {
+    let db: Database
+    private var cached: RuleIndex?
+
+    init(db: Database) { self.db = db }
+
+    func index() throws -> RuleIndex {
+        if let cached { return cached }
+        let index = try RuleIndex.load(db)
+        cached = index
+        return index
+    }
 }
 
 enum ProgramList {
     /// Present, direct-playable items with a known runtime. Slow-to-start files stay on channels.
     static let playable = "missing = 0 AND problems IN ('', 'faststart') AND COALESCE(runtime_ticks, 0) >= 10000000"
 
-    /// Expands entries into candidates in their natural order, dropping duplicates (first one wins).
-    static func expand(_ entries: [ChannelEntry], db: Database) throws -> [ProgramCandidate] {
+    /// Expands entries into candidates in their natural order, dropping duplicates (first one wins). With
+    /// `followCollectionOrder`, each collection plays in its own order as one block.
+    static func expand(_ entries: [ChannelEntry], db: Database, followCollectionOrder: Bool = true,
+                       context: ExpansionContext? = nil) throws -> [ProgramCandidate] {
+        let context = context ?? ExpansionContext(db: db)
         var result: [ProgramCandidate] = []
         var seen: Set<Int> = []
-        func add(_ rows: [Row]) {
+        func add(_ rows: [Row], block: String? = nil) {
+            var position = 0
             for row in rows {
-                guard let candidate = candidate(row), seen.insert(candidate.itemID).inserted else { continue }
+                guard var candidate = candidate(row), seen.insert(candidate.itemID).inserted else { continue }
+                if let block {
+                    position += 1
+                    candidate.showKey = block
+                    candidate.block = block
+                    candidate.season = nil
+                    candidate.episode = position
+                }
                 result.append(candidate)
             }
+        }
+        func rows(_ ids: [Int]) throws -> [Row] {
+            guard !ids.isEmpty else { return [] }
+            var byID: [Int: Row] = [:]
+            for start in stride(from: 0, to: ids.count, by: 500) {
+                let slice = Array(ids[start..<min(start + 500, ids.count)])
+                let placeholders = slice.map { _ in "?" }.joined(separator: ",")
+                for row in try db.query("SELECT * FROM items WHERE id IN (\(placeholders)) AND \(playable)", slice.map { $0 as SQLBindable }) {
+                    byID[row.int("id")!] = row
+                }
+            }
+            return ids.compactMap { byID[$0] }
         }
         for entry in entries {
             switch entry.kind {
@@ -53,13 +117,25 @@ enum ProgramList {
                     SELECT i.id, i.kind FROM provider_collection_items c JOIN items i ON i.id = c.item_id
                     WHERE c.collection_id = ? ORDER BY c.position
                     """, entry.refID)
+                var memberRows: [Row] = []
                 for member in members {
                     if member.string("kind") == "series" {
-                        add(try episodes(series: member.int("id")!, db: db))
+                        memberRows += try episodes(series: member.int("id")!, db: db)
                     } else {
-                        add(try db.query("SELECT * FROM items WHERE id = ? AND \(playable)", member.int("id")!))
+                        memberRows += try db.query("SELECT * FROM items WHERE id = ? AND \(playable)", member.int("id")!)
                     }
                 }
+                add(memberRows, block: followCollectionOrder ? "jcollection:\(entry.refID)" : nil)
+            case .primeCollection:
+                let store = CollectionStore(db: db)
+                guard let draft = try store.draft(id: entry.refID) else { continue }
+                let play = store.play(draft, index: try context.index())
+                add(try rows(play.itemIDs), block: followCollectionOrder ? "collection:\(entry.refID)" : nil)
+            case .rule:
+                guard let rule = entry.rule, let node = try? RuleExpression.node(for: rule) else { continue }
+                let index = try context.index()
+                let matches = index.evaluate(node, types: entry.ruleTypes ?? RuleItemType.channelDefault)
+                add(try rows(matches.flatMap { index.leaves(of: $0) }))
             }
         }
         return result
@@ -98,7 +174,12 @@ enum ProgramList {
         case .custom, .random:
             return candidates
         case .releaseDate:
-            return indexed.sorted { ($0.element.release, $0.offset) < ($1.element.release, $1.offset) }.map(\.element)
+            // A followed collection sorts as one unit, by its earliest release.
+            let units = self.units(candidates)
+            return units.enumerated().sorted { lhs, rhs in
+                let a = lhs.element.map(\.release).min() ?? "~", b = rhs.element.map(\.release).min() ?? "~"
+                return (a, lhs.offset) < (b, rhs.offset)
+            }.flatMap(\.element)
         case .show:
             return showGroups(candidates).flatMap { $0 }
         case .season:
@@ -125,6 +206,19 @@ enum ProgramList {
             }
             return keyed.sorted { $0.0 < $1.0 }.map(\.1)
         }
+    }
+
+    /// Consecutive candidates of one block form a unit; everything else is a unit of one.
+    static func units(_ candidates: [ProgramCandidate]) -> [[ProgramCandidate]] {
+        var units: [[ProgramCandidate]] = []
+        for item in candidates {
+            if let block = item.block, let last = units.last?.last, last.block == block {
+                units[units.count - 1].append(item)
+            } else {
+                units.append([item])
+            }
+        }
+        return units
     }
 
     /// Candidates grouped by show in first-appearance order; episodes sorted by season and episode.

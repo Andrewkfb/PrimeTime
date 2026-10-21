@@ -38,6 +38,26 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     func streamURL(itemID: String) -> URL { URL(string: "http://fake/Videos/\(itemID)")! }
     func webURL(itemID: String) -> URL { URL(string: "http://fake/web/#/details?id=\(itemID)")! }
     func markPlayed(itemID: String) async throws { lock.withLock { _played.append(itemID) } }
+    /// Edits change the in-memory items, as Jellyfin would.
+    func editItem(itemID: String, edits: [MetadataEdit]) async throws {
+        lock.withLock {
+            _items = _items.mapValues { list in
+                list.map { item in
+                    guard item.id == itemID else { return item }
+                    var item = item
+                    for edit in edits {
+                        switch edit.field {
+                        case .genres: item.genres = edit.apply(to: item.genres)
+                        case .tags: item.tags = edit.apply(to: item.tags)
+                        case .studios: item.studios = edit.apply(to: item.studios)
+                        case .officialRating: item.officialRating = edit.op == "clear" ? nil : edit.values.first
+                        }
+                    }
+                    return item
+                }
+            }
+        }
+    }
     func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)? {
         (Data([0xFF, 0xD8]), "image/jpeg")
     }

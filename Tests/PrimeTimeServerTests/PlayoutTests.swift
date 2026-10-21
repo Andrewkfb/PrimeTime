@@ -97,7 +97,7 @@ final class TestClock: @unchecked Sendable {
     func advance(_ seconds: TimeInterval) { lock.withLock { current += seconds } }
 }
 
-private func playoutFixture() async throws -> (Database, FakeProvider, AppServices, TestClock) {
+func playoutFixture() async throws -> (Database, FakeProvider, AppServices, TestClock) {
     let db = try testDatabase()
     let provider = FakeProvider()
     sampleLibrary(provider)
@@ -110,7 +110,7 @@ private func playoutFixture() async throws -> (Database, FakeProvider, AppServic
     return (db, provider, services, clock)
 }
 
-private func itemID(_ db: Database, _ providerID: String) throws -> Int {
+func itemID(_ db: Database, _ providerID: String) throws -> Int {
     try #require(try db.query("SELECT id FROM items WHERE provider_id = ?", providerID).first?.int("id"))
 }
 

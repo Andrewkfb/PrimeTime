@@ -196,7 +196,7 @@ final class LibraryWriter: @unchecked Sendable {
             ("video_codec", video?.codec), ("video_profile", video?.profile), ("width", video?.width), ("height", video?.height),
             ("audio_codec", audio?.codec), ("audio_channels", audio?.channels),
             ("streams", json(item.streams)), ("people", json(item.people)), ("genres", json(item.genres)),
-            ("tags", json(item.tags)), ("provider_ids", json(item.providerIDs)), ("image_tag", item.imageTag),
+            ("tags", json(item.tags)), ("studios", json(item.studios)), ("provider_ids", json(item.providerIDs)), ("image_tag", item.imageTag),
             ("date_added", item.dateAdded), ("played", item.userData.played), ("favorite", item.userData.favorite),
             ("play_count", item.userData.playCount), ("position_ticks", item.userData.positionTicks),
             ("last_played", item.userData.lastPlayed), ("missing", false),
@@ -215,6 +215,9 @@ final class LibraryWriter: @unchecked Sendable {
             id = db.lastInsertRowID
         }
         localIDs[item.id] = id
+        // Jellyfin doesn't say when something became a favorite, so the first sync that sees it does.
+        try db.run("UPDATE items SET favorited_at = CASE WHEN favorite = 1 THEN COALESCE(favorited_at, ?) ELSE NULL END WHERE id = ?",
+                   stamp, id)
     }
 
     private func sortTitle(_ item: ProviderItem) -> String {

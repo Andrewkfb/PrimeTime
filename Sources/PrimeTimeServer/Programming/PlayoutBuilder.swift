@@ -30,7 +30,9 @@ struct PlayoutBuilder {
 
     func sequence(day: String?) -> [ProgramCandidate] {
         guard mode == .random, let day else { return programs }
-        return seededShuffle(programs, seed: dailySeed(channelID: channelID, day: day))
+        // Shuffle units, so a collection followed in its own order moves as one block. Without blocks every
+        // unit is one program and the shuffle is the same as shuffling the programs.
+        return seededShuffle(ProgramList.units(programs), seed: dailySeed(channelID: channelID, day: day)).flatMap { $0 }
     }
 
     /// Builds from `start` until an airing ends at or after `until`, continuing after `resume`

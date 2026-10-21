@@ -11,9 +11,11 @@ struct ChannelDraft: Codable, Sendable, Equatable {
     var orderMode: OrderMode = .custom
     var groupIDs: [Int] = []
     var entries: [ChannelEntry] = []
+    /// Each collection plays in its own order as one block (on by default).
+    var followCollectionOrder = true
 
     init(name: String, number: Int? = nil, logoURL: String? = nil, favorite: Bool = false, orderMode: OrderMode = .custom,
-         groupIDs: [Int] = [], entries: [ChannelEntry] = []) {
+         groupIDs: [Int] = [], entries: [ChannelEntry] = [], followCollectionOrder: Bool = true) {
         self.name = name
         self.number = number
         self.logoURL = logoURL
@@ -21,6 +23,7 @@ struct ChannelDraft: Codable, Sendable, Equatable {
         self.orderMode = orderMode
         self.groupIDs = groupIDs
         self.entries = entries
+        self.followCollectionOrder = followCollectionOrder
     }
 
     // Only the name is required; everything else has a default.
@@ -32,13 +35,16 @@ struct ChannelDraft: Codable, Sendable, Equatable {
                   favorite: try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false,
                   orderMode: try container.decodeIfPresent(OrderMode.self, forKey: .orderMode) ?? .custom,
                   groupIDs: try container.decodeIfPresent([Int].self, forKey: .groupIDs) ?? [],
-                  entries: try container.decodeIfPresent([ChannelEntry].self, forKey: .entries) ?? [])
+                  entries: try container.decodeIfPresent([ChannelEntry].self, forKey: .entries) ?? [],
+                  followCollectionOrder: try container.decodeIfPresent(Bool.self, forKey: .followCollectionOrder) ?? true)
     }
 }
 
 struct EntryInfo: Codable, Sendable {
     var kind: EntryKind
     var refID: Int
+    var rule: SmartRule?
+    var ruleTypes: [RuleItemType]?
     var title: String
     var subtitle: String?
     var imageURL: String?
@@ -54,6 +60,7 @@ struct ChannelDetail: ResponseCodable, Sendable {
     var customLogoURL: String?
     var hasUploadedLogo: Bool
     var entries: [EntryInfo]
+    var followCollectionOrder: Bool
     /// Today's shuffle seed, for Random channels.
     var randomSeed: String?
 }
@@ -100,10 +107,18 @@ struct ChannelStore {
     }
 
     func entries(channelID: Int) throws -> [ChannelEntry] {
-        try db.query("SELECT kind, ref_id FROM channel_entries WHERE channel_id = ? ORDER BY position", channelID).compactMap {
+        let decoder = JSONDecoder()
+        return try db.query("SELECT kind, ref_id, rule, rule_types FROM channel_entries WHERE channel_id = ? ORDER BY position",
+                            channelID).compactMap {
             guard let kind = EntryKind(rawValue: $0.string("kind") ?? "") else { return nil }
-            return ChannelEntry(kind: kind, refID: $0.int("ref_id")!)
+            return ChannelEntry(kind: kind, refID: $0.int("ref_id")!,
+                                rule: $0.string("rule").flatMap { try? decoder.decode(SmartRule.self, from: Data($0.utf8)) },
+                                ruleTypes: $0.string("rule_types").flatMap { try? decoder.decode([RuleItemType].self, from: Data($0.utf8)) })
         }
+    }
+
+    func followsCollectionOrder(channelID: Int) throws -> Bool {
+        try db.query("SELECT follow_collection_order FROM channels WHERE id = ?", channelID).first?.bool("follow_collection_order") ?? true
     }
 
     func detail(id: Int, seedDay: String?) throws -> ChannelDetail? {
@@ -116,15 +131,16 @@ struct ChannelStore {
         let channel = summary(row, groups: groups)
         return ChannelDetail(
             channel: channel, customLogoURL: row.string("logo_url"), hasUploadedLogo: row.string("logo_file") != nil,
-            entries: try entries(channelID: id).map(describe),
+            entries: try entries(channelID: id).map { try describe($0, follow: row.bool("follow_collection_order") ?? true) },
+            followCollectionOrder: row.bool("follow_collection_order") ?? true,
             randomSeed: channel.orderMode == .random ? seedDay.map { String(dailySeed(channelID: id, day: $0), radix: 16) } : nil)
     }
 
     /// Title, artwork and status for an entry, as the editor shows it.
-    func describe(_ entry: ChannelEntry) throws -> EntryInfo {
-        let playable = try ProgramList.expand([entry], db: db).count
+    func describe(_ entry: ChannelEntry, follow: Bool = true, context: ExpansionContext? = nil) throws -> EntryInfo {
+        let playable = try ProgramList.expand([entry], db: db, followCollectionOrder: follow, context: context).count
         func info(_ title: String, _ subtitle: String?, image: Int?, missing: Bool) -> EntryInfo {
-            EntryInfo(kind: entry.kind, refID: entry.refID, title: title, subtitle: subtitle,
+            EntryInfo(kind: entry.kind, refID: entry.refID, rule: entry.rule, ruleTypes: entry.ruleTypes, title: title, subtitle: subtitle,
                       imageURL: image.map { "/api/images/items/\($0)" }, playableCount: playable,
                       status: missing ? "missing" : playable == 0 ? "empty" : "ok")
         }
@@ -159,6 +175,13 @@ struct ChannelStore {
                 return info("Removed collection", nil, image: nil, missing: true)
             }
             return info(row.string("title") ?? "", "Jellyfin collection · \(playable) items", image: nil, missing: row.bool("missing") ?? false)
+        case .primeCollection:
+            guard let row = try db.query("SELECT title FROM collections WHERE id = ?", entry.refID).first else {
+                return info("Removed collection", nil, image: nil, missing: true)
+            }
+            return info(row.string("title") ?? "", "PrimeTime collection · \(playable) items", image: nil, missing: false)
+        case .rule:
+            return info("Smart Rule", RuleExpression.summary(for: entry.rule), image: nil, missing: false)
         }
     }
 
@@ -212,15 +235,25 @@ struct ChannelStore {
         }
         draft.groupIDs = Array(Set(draft.groupIDs)).sorted()
         guard draft.entries.count <= 5000 else { throw ChannelValidationError(description: "Too many entries.") }
+        for entry in draft.entries where entry.kind == .rule {
+            guard let rule = entry.rule else { throw ChannelValidationError(description: "A Smart Rule entry needs a rule.") }
+            do {
+                guard try RuleExpression.node(for: rule) != nil else {
+                    throw ChannelValidationError(description: "A Smart Rule needs at least one complete condition.")
+                }
+            } catch let error as RuleSyntaxError {
+                throw ChannelValidationError(description: "Smart Rule: \(error.message)")
+            }
+        }
         return draft
     }
 
     func create(_ draft: ChannelDraft, now: String) throws -> Int {
         let draft = try validate(draft, id: nil)
         try db.run("""
-            INSERT INTO channels (number, name, logo_url, order_mode, favorite, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, now, now)
+            INSERT INTO channels (number, name, logo_url, order_mode, favorite, follow_collection_order, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now, now)
         let id = Int(db.lastInsertRowID)
         try writeRelations(id: id, draft: draft)
         return id
@@ -229,21 +262,30 @@ struct ChannelStore {
     func update(id: Int, _ draft: ChannelDraft, now: String) throws {
         let draft = try validate(draft, id: id)
         let changed = try db.run("""
-            UPDATE channels SET number = ?, name = ?, logo_url = ?, order_mode = ?, favorite = ?, updated_at = ? WHERE id = ?
-            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, now, id)
+            UPDATE channels SET number = ?, name = ?, logo_url = ?, order_mode = ?, favorite = ?, follow_collection_order = ?,
+              updated_at = ? WHERE id = ?
+            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now, id)
         guard changed == 1 else { throw HTTPError(.notFound) }
         try writeRelations(id: id, draft: draft)
     }
 
     private func writeRelations(id: Int, draft: ChannelDraft) throws {
-        try db.run("DELETE FROM channel_entries WHERE channel_id = ?", id)
-        for (position, entry) in draft.entries.enumerated() {
-            try db.run("INSERT INTO channel_entries (channel_id, position, kind, ref_id) VALUES (?, ?, ?, ?)",
-                       id, position, entry.kind.rawValue, entry.refID)
-        }
+        try replaceEntries(channelID: id, draft.entries)
         try db.run("DELETE FROM channel_group_members WHERE channel_id = ?", id)
         for group in draft.groupIDs {
             try db.run("INSERT INTO channel_group_members (channel_id, group_id) VALUES (?, ?)", id, group)
+        }
+    }
+
+    func replaceEntries(channelID id: Int, _ entries: [ChannelEntry]) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        try db.run("DELETE FROM channel_entries WHERE channel_id = ?", id)
+        for (position, entry) in entries.enumerated() {
+            let rule = try entry.rule.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
+            let types = try entry.ruleTypes.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
+            try db.run("INSERT INTO channel_entries (channel_id, position, kind, ref_id, rule, rule_types) VALUES (?, ?, ?, ?, ?, ?)",
+                       id, position, entry.kind.rawValue, entry.refID, rule, types)
         }
     }
 
@@ -253,7 +295,8 @@ struct ChannelStore {
         return ChannelDraft(name: row.string("name")!, number: row.int("number"), logoURL: row.string("logo_url"),
                             favorite: row.bool("favorite") ?? false,
                             orderMode: OrderMode(rawValue: row.string("order_mode") ?? "") ?? .custom,
-                            groupIDs: groups, entries: try entries(channelID: id))
+                            groupIDs: groups, entries: try entries(channelID: id),
+                            followCollectionOrder: row.bool("follow_collection_order") ?? true)
     }
 
     func setFavorite(id: Int, _ favorite: Bool, now: String) throws -> Bool {

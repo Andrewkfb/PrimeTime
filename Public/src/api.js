@@ -58,4 +58,29 @@ export const api = {
   playout: () => request("GET", "/api/playout"),
   appleTV: () => request("GET", "/api/settings/appletv"),
   saveAppleTV: (settings) => request("PUT", "/api/settings/appletv", settings),
+  logoSuggestions: (id) => request("GET", `/api/channels/${id}/logo-suggestions`),
+
+  ruleFields: () => request("GET", "/api/rules/fields"),
+  ruleSuggestions: (field) => request("GET", "/api/rules/suggestions?" + new URLSearchParams({ field })),
+  rulePreview: (rule, types, limit) => request("POST", "/api/rules/preview", { rule, types, limit }),
+
+  collections: () => request("GET", "/api/collections"),
+  collection: (id) => request("GET", `/api/collections/${id}`),
+  createCollection: (draft) => request("POST", "/api/collections", draft),
+  saveCollection: (id, draft) => request("PUT", `/api/collections/${id}`, draft),
+  previewCollection: (id, draft) => request("POST", "/api/collections/preview", { id, draft }),
+  deleteCollection: (id) => request("DELETE", `/api/collections/${id}`),
+  duplicateCollection: (id) => request("POST", `/api/collections/${id}/duplicate`),
+  copyJellyfinCollection: (id) => request("POST", `/api/collections/from-jellyfin/${id}`),
+  jellyfinCollection: (id) => request("GET", `/api/jellyfin-collections/${id}`),
+  channelFromCollection: (id, kind) => request("POST", `/api/collections/${id}/channel`, { kind }),
+  uploadCollectionImage: async (id, file) => {
+    const response = await fetch(`/api/collections/${id}/image`, { method: "PUT", headers: { "Content-Type": file.type }, body: file });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) throw new APIError(response.status, data?.error?.message || "Upload failed");
+    return data;
+  },
+  removeCollectionImage: (id) => request("DELETE", `/api/collections/${id}/image`),
+
+  batch: (itemIDs, edits, apply) => request("POST", "/api/library/batch", { itemIDs, edits, apply }),
 };

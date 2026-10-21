@@ -3,6 +3,7 @@ import { renderLibrary, closeDrawer } from "./library.js";
 import { renderSettings } from "./settings.js";
 import { renderChannels, hasUnsavedChannels } from "./channels.js";
 import { renderGuide } from "./guide.js";
+import { renderCollections, hasUnsavedCollections } from "./collections.js";
 
 const view = document.getElementById("view");
 let cleanup = null;
@@ -60,6 +61,8 @@ function route() {
     cleanup = renderSettings(view);
   } else if (section === "channels") {
     cleanup = renderChannels(view, path.slice(1), query);
+  } else if (section === "collections") {
+    cleanup = renderCollections(view, path.slice(1), query);
   } else if (section === "guide") {
     cleanup = renderGuide(view, query);
   } else {
@@ -74,6 +77,6 @@ export function formatTime(iso) {
 
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
 document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
-window.addEventListener("beforeunload", (event) => { if (hasUnsavedChannels()) event.preventDefault(); });
+window.addEventListener("beforeunload", (event) => { if (hasUnsavedChannels() || hasUnsavedCollections()) event.preventDefault(); });
 window.addEventListener("hashchange", route);
 route();

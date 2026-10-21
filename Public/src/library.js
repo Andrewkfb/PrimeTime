@@ -1,6 +1,7 @@
 // Library page: Jellyfin connection and sync, library grids and tables, item drawer, flagged items.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatRuntime, formatDate, formatDateTime } from "./main.js";
+import { openModal, closeModal } from "./picker.js";
 
 const TABS = [
   { id: "movies", label: "Movies", count: (c) => c.movies },
@@ -27,6 +28,8 @@ export function renderLibrary(view, sub, query) {
     pollTimer: null,
     searchTimer: null,
     disposed: false,
+    selecting: false,
+    picked: new Set(),
   };
 
   view.innerHTML = `
@@ -35,7 +38,8 @@ export function renderLibrary(view, sub, query) {
     <div id="callout"></div>
     <nav class="tabs" id="tabs" aria-label="Library sections"></nav>
     <div class="toolbar" id="toolbar"></div>
-    <div id="results"></div>`;
+    <div id="results"></div>
+    <div id="batch-bar" class="batch-bar" hidden></div>`;
 
   renderToolbar();
   loadOverview();
@@ -190,6 +194,7 @@ export function renderLibrary(view, sub, query) {
       ${state.tab !== "flagged" ? `<div class="segmented" role="group" aria-label="Layout">
         <button type="button" data-layout="grid" aria-pressed="${state.layout === "grid"}">Grid</button>
         <button type="button" data-layout="table" aria-pressed="${state.layout === "table"}">Table</button></div>` : ""}
+      ${showsFilters ? `<button type="button" class="btn" id="select-mode" aria-pressed="${state.selecting}">${state.selecting ? "Done selecting" : "Select"}</button>` : ""}
       ${state.tab === "flagged" ? `<span class="spacer" style="flex:1"></span><button type="button" class="btn" id="recheck">Recheck all</button>` : ""}`;
     el.querySelector("#search").addEventListener("input", (event) => {
       clearTimeout(state.searchTimer);
@@ -207,6 +212,12 @@ export function renderLibrary(view, sub, query) {
       setQuery({});
       renderResults();
     }));
+    el.querySelector("#select-mode")?.addEventListener("click", () => {
+      state.selecting = !state.selecting;
+      if (!state.selecting) state.picked.clear();
+      renderToolbar();
+      renderResults();
+    });
     el.querySelector("#recheck")?.addEventListener("click", async () => {
       try {
         await api.recheck();
@@ -256,10 +267,22 @@ export function renderLibrary(view, sub, query) {
     const more = state.entries.length < state.total
       ? `<div class="more"><button type="button" class="btn" id="load-more">Show more (${state.total - state.entries.length} left)</button></div>` : "";
     el.innerHTML = body + more;
+    el.classList.toggle("selecting", state.selecting);
     el.querySelectorAll("[data-open]").forEach((node) => node.addEventListener("click", (event) => {
       if (event.target.closest("[data-copy]")) return;
+      if (state.selecting && (node.dataset.kind === "movie" || node.dataset.kind === "series")) {
+        const id = Number(node.dataset.open);
+        if (state.picked.has(id)) state.picked.delete(id); else state.picked.add(id);
+        node.classList.toggle("picked", state.picked.has(id));
+        node.querySelector("input[type=checkbox]")?.toggleAttribute("checked", state.picked.has(id));
+        const box = node.querySelector("input[type=checkbox]");
+        if (box) box.checked = state.picked.has(id);
+        renderBatchBar();
+        return;
+      }
       openDrawer(node.dataset.kind, Number(node.dataset.open));
     }));
+    renderBatchBar();
     el.querySelectorAll("[data-copy]").forEach((button) => button.addEventListener("click", () => copy(button.dataset.copy)));
     el.querySelector("#load-more")?.addEventListener("click", () => loadEntries(true));
   }
@@ -277,8 +300,9 @@ export function renderLibrary(view, sub, query) {
       : entry.kind === "series" ? entry.subtitle
       : [entry.year, formatRuntime(entry.runtimeTicks)].filter(Boolean).join(" · ");
     const badge = ["slow", "flagged", "missing"].includes(entry.status) ? `<span class="badge ${entry.status}">${STATUS_LABEL[entry.status]}</span>` : "";
-    return `<button type="button" class="card" data-open="${entry.id}" data-kind="${entry.kind}">
-      <div class="art">${entry.imageURL ? `<img src="${h(entry.imageURL)}?h=${state.tab === "videos" ? 240 : 360}" alt="" loading="lazy">` : h(entry.title)}${badge}</div>
+    const picked = state.picked.has(entry.id);
+    return `<button type="button" class="card ${picked ? "picked" : ""}" data-open="${entry.id}" data-kind="${entry.kind}" ${state.selecting ? `aria-pressed="${picked}"` : ""}>
+      <div class="art">${state.selecting ? `<input type="checkbox" class="pick-box" tabindex="-1" aria-hidden="true" ${picked ? "checked" : ""}>` : ""}${entry.imageURL ? `<img src="${h(entry.imageURL)}?h=${state.tab === "videos" ? 240 : 360}" alt="" loading="lazy">` : h(entry.title)}${badge}</div>
       <div class="title" title="${h(entry.title)}">${h(entry.title)}</div>
       <div class="sub">${h(sub || "")}</div></button>`;
   }
@@ -286,13 +310,14 @@ export function renderLibrary(view, sub, query) {
   function tableHTML() {
     if (state.tab === "videos") {
       return `<div class="table-wrap"><table><thead><tr><th>Group</th><th>Library</th><th class="num">Videos</th><th class="num">Runtime</th><th>Latest added</th><th>Status</th></tr></thead><tbody>
-        ${state.entries.map((e) => `<tr data-open="${e.id}" data-kind="${e.kind}"><td class="title-cell">${h(e.title)}</td><td>${h(e.subtitle)}</td>
+        ${state.entries.map((e) => `<tr data-open="${e.id}" data-kind="${e.kind}" class="${state.picked.has(e.id) ? "picked" : ""}">${box(e)}<td class="title-cell">${h(e.title)}</td><td>${h(e.subtitle)}</td>
           <td class="num">${e.count}</td><td class="num">${formatRuntime(e.runtimeTicks)}</td><td>${formatDate(e.dateAdded)}</td><td>${statusBadge(e.status)}</td></tr>`).join("")}
         </tbody></table></div>`;
     }
-    return `<div class="table-wrap"><table><thead><tr><th>Title</th><th>Year</th><th class="num">Runtime</th><th>Rating</th><th>Genres</th>
+    const box = (e) => state.selecting ? `<td><input type="checkbox" tabindex="-1" aria-label="Select ${h(e.title)}" ${state.picked.has(e.id) ? "checked" : ""}></td>` : "";
+    return `<div class="table-wrap"><table><thead><tr>${state.selecting ? "<th></th>" : ""}<th>Title</th><th>Year</th><th class="num">Runtime</th><th>Rating</th><th>Genres</th>
       <th>Container</th><th>Video</th><th>Audio</th><th>Added</th><th>Status</th></tr></thead><tbody>
-      ${state.entries.map((e) => `<tr data-open="${e.id}" data-kind="${e.kind}"><td class="title-cell">${h(e.title)}${e.kind === "series" ? ` <span class="meta">${h(e.subtitle)}</span>` : ""}</td>
+      ${state.entries.map((e) => `<tr data-open="${e.id}" data-kind="${e.kind}" class="${state.picked.has(e.id) ? "picked" : ""}">${box(e)}<td class="title-cell">${h(e.title)}${e.kind === "series" ? ` <span class="meta">${h(e.subtitle)}</span>` : ""}</td>
         <td>${e.year ?? ""}</td><td class="num">${formatRuntime(e.runtimeTicks)}</td>
         <td>${[e.officialRating, e.communityRating ? "★ " + e.communityRating.toFixed(1) : ""].filter(Boolean).map(h).join(" · ")}</td>
         <td>${h(e.genres.slice(0, 3).join(", "))}</td><td>${h(e.container || "")}</td><td>${h(e.video || "")}</td><td>${h(e.audio || "")}</td>
@@ -315,6 +340,32 @@ export function renderLibrary(view, sub, query) {
         ${e.fixCommand ? `<div class="command"><code>${h(e.fixCommand)}</code><button type="button" class="btn small" data-copy="${h(e.fixCommand)}">Copy</button></div>` : ""}
         <p class="meta">${e.usedBy?.length ? `On channels: ${e.usedBy.map(h).join(", ")}` : "Not on any channel."}</p>
       </article>`).join("")}</div>`;
+  }
+
+  // MARK: Batch Edit
+
+  function renderBatchBar() {
+    const bar = document.getElementById("batch-bar");
+    if (!bar) return;
+    bar.hidden = !state.selecting;
+    if (!state.selecting) return;
+    const n = state.picked.size;
+    bar.innerHTML = `<span><b>${n}</b> selected</span>
+      <button type="button" class="btn small" id="batch-all">Select all shown</button>
+      <button type="button" class="btn small" id="batch-clear" ${n ? "" : "disabled"}>Clear</button>
+      <span class="spacer"></span>
+      <span class="meta">Changes are saved in Jellyfin, then synced back.</span>
+      <button type="button" class="btn primary" id="batch-edit" ${n ? "" : "disabled"}>Edit metadata…</button>`;
+    bar.querySelector("#batch-all").addEventListener("click", () => {
+      state.entries.filter((e) => e.kind === "movie" || e.kind === "series").forEach((e) => state.picked.add(e.id));
+      renderResults();
+    });
+    bar.querySelector("#batch-clear").addEventListener("click", () => { state.picked.clear(); renderResults(); });
+    bar.querySelector("#batch-edit").addEventListener("click", () => openBatchEditor([...state.picked], () => {
+      state.picked.clear();
+      loadOverview();
+      loadEntries(false);
+    }));
   }
 
   return () => {
@@ -483,4 +534,91 @@ async function copy(text) {
     area.remove();
   }
   toast("Copied");
+}
+
+// MARK: Batch Edit dialog
+
+const BATCH_FIELDS = [["genres", "Genres", "genre"], ["tags", "Tags", "label"], ["studios", "Studios", "studio"], ["officialRating", "Content rating", "contentRating"]];
+
+/// Set, add or remove genres, tags and studios, or set or clear the content rating, on many items through Jellyfin.
+function openBatchEditor(itemIDs, onDone) {
+  const rows = [{ field: "genres", op: "add", values: "" }];
+  const modal = openModal(`
+    <div class="modal-head"><h2>Edit ${itemIDs.length} ${itemIDs.length === 1 ? "item" : "items"}</h2><span class="spacer"></span>
+      <button type="button" class="btn" data-cancel>Cancel</button></div>
+    <p class="meta">PrimeTime sends the change to Jellyfin, which saves it (and writes NFO files if its saver is on). Locked fields in Jellyfin only stop
+      metadata refreshes; they don't block this.</p>
+    <ol class="batch-rows" id="batch-rows"></ol>
+    <div class="field-row"><button type="button" class="btn small" id="batch-add">Add change</button><span class="spacer"></span>
+      <button type="button" class="btn" id="batch-preview">Preview</button><button type="button" class="btn primary" id="batch-apply" disabled>Apply</button></div>
+    <div id="batch-result"></div>`, { wide: true });
+  modal.querySelector("[data-cancel]").addEventListener("click", closeModal);
+  modal.querySelector("#batch-add").addEventListener("click", () => { rows.push({ field: "tags", op: "add", values: "" }); renderRows(); invalidate(); });
+  modal.querySelector("#batch-preview").addEventListener("click", () => run(false));
+  modal.querySelector("#batch-apply").addEventListener("click", () => run(true));
+  renderRows();
+
+  function ops(field) {
+    return field === "officialRating" ? [["set", "Set to"], ["clear", "Clear"]] : [["add", "Add"], ["remove", "Remove"], ["set", "Replace with"], ["clear", "Clear all"]];
+  }
+
+  function renderRows() {
+    const el = modal.querySelector("#batch-rows");
+    el.innerHTML = rows.map((r, i) => `<li class="batch-row" data-row="${i}">
+      <select data-role="field" aria-label="Field">${BATCH_FIELDS.map(([v, l]) => `<option value="${v}" ${v === r.field ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <select data-role="op" aria-label="Action">${ops(r.field).map(([v, l]) => `<option value="${v}" ${v === r.op ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <input data-role="values" list="batch-dl-${i}" value="${h(r.values)}" ${r.op === "clear" ? "disabled" : ""}
+        placeholder="${r.field === "officialRating" ? "e.g. PG-13" : "Comma-separated, e.g. Holiday, Family"}" aria-label="Values" autocomplete="off">
+      <datalist id="batch-dl-${i}"></datalist>
+      <button type="button" class="icon-btn" data-role="remove" aria-label="Remove change" ${rows.length < 2 ? "disabled" : ""}>✕</button></li>`).join("");
+    rows.forEach((r, i) => {
+      const li = el.querySelector(`[data-row="${i}"]`);
+      li.querySelector('[data-role="field"]').addEventListener("change", (e) => { r.field = e.target.value; r.op = ops(r.field)[0][0]; renderRows(); invalidate(); });
+      li.querySelector('[data-role="op"]').addEventListener("change", (e) => { r.op = e.target.value; renderRows(); invalidate(); });
+      li.querySelector('[data-role="values"]').addEventListener("input", (e) => { r.values = e.target.value; invalidate(); });
+      li.querySelector('[data-role="remove"]').addEventListener("click", () => { rows.splice(i, 1); renderRows(); invalidate(); });
+      const key = BATCH_FIELDS.find(([v]) => v === r.field)[2];
+      api.ruleSuggestions(key).then((result) => {
+        li.querySelector("datalist").innerHTML = result.values.slice(0, 300).map((v) => `<option value="${h(v)}"></option>`).join("");
+      }).catch(() => {});
+    });
+  }
+
+  function edits() {
+    return rows.map((r) => ({ field: r.field, op: r.op, values: r.op === "clear" ? [] : r.field === "officialRating" ? [r.values.trim()].filter(Boolean)
+      : r.values.split(",").map((v) => v.trim()).filter(Boolean) }));
+  }
+
+  function invalidate() {
+    modal.querySelector("#batch-apply").disabled = true;
+    modal.querySelector("#batch-result").innerHTML = "";
+  }
+
+  async function run(apply) {
+    const out = modal.querySelector("#batch-result");
+    const applyButton = modal.querySelector("#batch-apply");
+    applyButton.disabled = true;
+    out.innerHTML = `<p class="meta">${apply ? "Saving in Jellyfin…" : "Previewing…"}</p>`;
+    try {
+      const result = await api.batch(itemIDs, edits(), apply);
+      const labels = Object.fromEntries(BATCH_FIELDS.map(([v, l]) => [v, l]));
+      const show = (list) => list?.length ? list.map(h).join(", ") : `<span class="meta">none</span>`;
+      out.innerHTML = `<p>${apply ? `<b>Saved ${result.changed} ${result.changed === 1 ? "item" : "items"} in Jellyfin.</b>${result.failed ? ` <span class="badge flagged">${result.failed} failed</span>` : ""}`
+          : `${result.changed} of ${result.items.length} ${result.items.length === 1 ? "item changes" : "items change"}.`}</p>
+        <div class="table-wrap batch-table"><table><thead><tr><th>Item</th>${Object.keys(result.items[0]?.after || {}).map((k) => `<th>${labels[k]}</th>`).join("")}<th></th></tr></thead><tbody>
+          ${result.items.map((item) => `<tr class="${item.changed ? "" : "unchanged"}"><td class="title-cell">${h(item.title)}</td>
+            ${Object.keys(item.after).map((k) => `<td>${JSON.stringify(item.before[k]) === JSON.stringify(item.after[k]) ? show(item.after[k])
+              : `<s class="meta">${show(item.before[k])}</s><br>${show(item.after[k])}`}</td>`).join("")}
+            <td>${item.error ? `<span class="badge flagged">${h(item.error)}</span>` : item.changed ? "" : `<span class="meta">No change</span>`}</td></tr>`).join("")}
+        </tbody></table></div>`;
+      if (apply) {
+        toast(`Saved ${result.changed} ${result.changed === 1 ? "item" : "items"} in Jellyfin`);
+        onDone();
+      } else {
+        applyButton.disabled = result.changed === 0;
+      }
+    } catch (error) {
+      out.innerHTML = `<p class="badge flagged">${h(error.message)}</p>`;
+    }
+  }
 }

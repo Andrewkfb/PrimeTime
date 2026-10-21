@@ -48,7 +48,7 @@ struct JellyfinClient: LibraryProvider {
     typealias Transport = @Sendable (URLRequest) async throws -> HTTPResult
     static let pageSize = 200
     static let fields = "Path,Genres,Tags,People,Overview,ProviderIds,MediaStreams,MediaSources,DateCreated,"
-        + "SortName,ParentId,OfficialRating,PremiereDate"
+        + "SortName,ParentId,OfficialRating,PremiereDate,Studios"
 
     let configuration: JellyfinConfiguration
     let transport: Transport
@@ -200,6 +200,23 @@ struct JellyfinClient: LibraryProvider {
         guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
     }
 
+    /// Fetches the full item, changes only the edited fields and posts it back, as Jellyfin's own editor does, so
+    /// every field PrimeTime doesn't know about is kept.
+    func editItem(itemID: String, edits: [MetadataEdit]) async throws {
+        let fetched = try await transport(request(url("Items/\(itemID)", query: ["userId": try await userID()])))
+        guard fetched.status == 200 else { throw JellyfinError.httpStatus(fetched.status) }
+        guard var item = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any] else {
+            throw JellyfinError.invalidResponse
+        }
+        MetadataEdit.apply(edits, to: &item)
+        var update = request(url("Items/\(itemID)"))
+        update.httpMethod = "POST"
+        update.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        update.httpBody = try JSONSerialization.data(withJSONObject: item)
+        let result = try await transport(update)
+        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
+    }
+
     func webURL(itemID: String) -> URL {
         let base = configuration.baseURL.absoluteString.hasSuffix("/")
             ? configuration.baseURL.absoluteString : configuration.baseURL.absoluteString + "/"
@@ -253,6 +270,7 @@ struct JellyfinItem: Decodable {
     let people: [Person]?
     let genres: [String]?
     let tags: [String]?
+    let studios: [NameOnly]?
     let providerIDs: [String: String]?
     let imageTags: [String: String]?
     let dateCreated: String?
@@ -264,7 +282,7 @@ struct JellyfinItem: Decodable {
         case communityRating = "CommunityRating", criticRating = "CriticRating", seriesID = "SeriesId"
         case seasonID = "SeasonId", indexNumber = "IndexNumber", parentIndexNumber = "ParentIndexNumber"
         case runTimeTicks = "RunTimeTicks", container = "Container", mediaStreams = "MediaStreams"
-        case mediaSources = "MediaSources", people = "People", genres = "Genres", tags = "Tags"
+        case mediaSources = "MediaSources", people = "People", genres = "Genres", tags = "Tags", studios = "Studios"
         case providerIDs = "ProviderIds", imageTags = "ImageTags", dateCreated = "DateCreated", userData = "UserData"
     }
 
@@ -293,6 +311,11 @@ struct JellyfinItem: Decodable {
         let size: Int64?
         let container: String?
         enum CodingKeys: String, CodingKey { case size = "Size", container = "Container" }
+    }
+
+    struct NameOnly: Decodable {
+        let name: String
+        enum CodingKeys: String, CodingKey { case name = "Name" }
     }
 
     struct Person: Decodable {
@@ -342,7 +365,7 @@ struct JellyfinItem: Decodable {
                                channelLayout: $0.channelLayout, bitRate: $0.bitRate, isDefault: $0.isDefault ?? false)
             },
             people: (people ?? []).map { ProviderPerson(name: $0.name, role: $0.role, type: $0.type ?? "Unknown") },
-            genres: genres ?? [], tags: tags ?? [], providerIDs: providerIDs ?? [:],
+            genres: genres ?? [], tags: tags ?? [], studios: (studios ?? []).map(\.name), providerIDs: providerIDs ?? [:],
             imageTag: imageTags?["Primary"], dateAdded: dateCreated,
             userData: ProviderUserData(
                 played: userData?.played ?? false, favorite: userData?.isFavorite ?? false,

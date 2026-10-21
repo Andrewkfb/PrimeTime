@@ -22,6 +22,8 @@ struct AppServices: Sendable {
     var sync: LibrarySync
     var playout: PlayoutService
     var webhookSecret: String?
+    /// fanart.tv logo suggestions; nil without FANART_API_KEY.
+    var fanart: FanartClient?
     var publicDirectory: String?
     /// Where uploaded logos live; `logos/` under the config directory.
     var configDirectory: String
@@ -45,6 +47,11 @@ struct AppServices: Sendable {
     func logoPath(_ file: String) -> String {
         ((configDirectory as NSString).appendingPathComponent("logos") as NSString).appendingPathComponent(file)
     }
+
+    /// Uploaded collection images, under `images/` in the config directory.
+    func imagePath(_ file: String) -> String {
+        ((configDirectory as NSString).appendingPathComponent("images") as NSString).appendingPathComponent(file)
+    }
 }
 
 func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
@@ -54,7 +61,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M3", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "M4", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in
@@ -64,6 +71,10 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     addLibraryRoutes(router.group("api"), services: services)
     addChannelRoutes(router.group("api"), services: services)
     addPlaybackRoutes(router.group("api"), services: services)
+    addRuleRoutes(router.group("api"), services: services)
+    addBatchRoutes(router.group("api"), services: services)
+    addLogoSuggestionRoutes(router.group("api"), services: services)
+    addCollectionRoutes(router.group("api"), services: services)
     return router
 }
 
@@ -106,9 +117,10 @@ enum PrimeTimeServer {
         var isDirectory: ObjCBool = false
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
-        let services = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
+        var services = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
                                    publicDirectory: hasPublic ? configuration.publicDirectory : nil,
                                    configDirectory: configuration.configDirectory, databasePath: configuration.databasePath)
+        services.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
 
         // Catch the playout up at startup, then sync daily at 3:00 AM local time (TZ) and extend every
         // channel's 7-day playout. A startup sync also runs if the last one is over a day old.
