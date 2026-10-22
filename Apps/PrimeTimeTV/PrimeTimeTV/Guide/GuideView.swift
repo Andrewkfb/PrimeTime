@@ -68,7 +68,9 @@ struct GuideView: View {
         return HStack(spacing: 6) {
             TabPill(title: "Guide", symbol: nil, selected: true, focused: focused && guide.tabFocus == 0)
             Rectangle().fill(.white.opacity(0.14)).frame(width: 1.5, height: 34).padding(.horizontal, 4)
-            TabPill(title: nil, symbol: "gearshape.fill", selected: false, focused: focused && guide.tabFocus == 1)
+            TabPill(title: "Library", symbol: nil, selected: false, focused: focused && guide.tabFocus == 1)
+            Rectangle().fill(.white.opacity(0.14)).frame(width: 1.5, height: 34).padding(.horizontal, 4)
+            TabPill(title: nil, symbol: "gearshape.fill", selected: false, focused: focused && guide.tabFocus == 2)
         }
         .padding(8)
         .glass(cornerRadius: 40)

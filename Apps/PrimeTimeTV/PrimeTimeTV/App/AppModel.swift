@@ -1,3 +1,4 @@
+import AVFoundation
 import Observation
 import PrimeTimeCore
 import SwiftUI
@@ -32,7 +33,7 @@ struct KeypadState: Equatable {
 /// the settings and server screens use native focus.
 @MainActor @Observable
 final class AppModel {
-    enum Screen: Equatable { case connecting, setup, player, guide, settings }
+    enum Screen: Equatable { case connecting, setup, player, guide, library, onDemand, settings }
 
     private static let serverKey = "server"
     private static let lastChannelKey = "lastChannel"
@@ -50,6 +51,8 @@ final class AppModel {
 
     let live = LivePlayer()
     let guide = GuideModel()
+    let onDemand = OnDemandModel()
+    let transitionPlayer = AVPlayer()
     @ObservationIgnored private(set) lazy var input = InputRouter(model: self)
 
     // Overlays
@@ -62,6 +65,7 @@ final class AppModel {
     private(set) var numberError: String?
     private(set) var toast: Toast?
     private(set) var transitionVisible = false
+    private(set) var transitionClipReady = false
     /// Per device: on, or follow the system setting.
     var reduceMotionAlways: Bool {
         didSet { UserDefaults.standard.set(reduceMotionAlways, forKey: Self.reduceMotionKey) }
@@ -79,6 +83,7 @@ final class AppModel {
     @ObservationIgnored private var numberTask: Task<Void, Never>?
     @ObservationIgnored private var keypadTask: Task<Void, Never>?
     @ObservationIgnored private var transitionTask: Task<Void, Never>?
+    @ObservationIgnored private var cachedTransitionURL: URL?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var lineupLoaded = Date.distantPast
 
@@ -88,6 +93,7 @@ final class AppModel {
         live.onAiringChanged = { [weak self] _ in self?.airingChanged() }
         live.onWatched = { [weak self] airing in self?.reportWatched(airing) }
         live.onProblem = { [weak self] airing, message in self?.reportProblem(airing, message: message) }
+        onDemand.onFinished = { [weak self] in self?.backToLibrary() }
     }
 
     // MARK: Connecting
@@ -124,6 +130,7 @@ final class AppModel {
                 UserDefaults.standard.set(url.absoluteString, forKey: Self.serverKey)
                 apply(list)
                 self.settings = loaded
+                prepareTransitionClip()
                 if boot { bootChannel() } else { screen = live.channel == nil ? .guide : .player }
             } catch {
                 let address = [url.host(), url.port.map(String.init)].compactMap { $0 }.joined(separator: ":")
@@ -158,7 +165,7 @@ final class AppModel {
         Task {
             guard let list = try? await api.channels() else { return }
             apply(list)
-            if let loaded = try? await api.settings() { settings = loaded }
+            if let loaded = try? await api.settings() { settings = loaded; prepareTransitionClip() }
             guide.invalidate()
             if screen == .guide { reloadGuideRows() }
         }
@@ -191,13 +198,14 @@ final class AppModel {
 
     func tune(_ channel: ChannelSummary, transition: Bool = true) {
         guard let api else { return }
+        if screen == .onDemand { Task { await onDemand.stop(ended: false) } }
         if let current = live.channel, current.id != channel.id {
             previousChannelNumber = current.number
             UserDefaults.standard.set(current.number, forKey: Self.previousChannelKey)
         }
         UserDefaults.standard.set(channel.number, forKey: Self.lastChannelKey)
         closeOverlays()
-        if transition, settings.transition == .static, !reduceMotion { showTransition() }
+        if transition, settings.transition != .none, !reduceMotion { showTransition() }
         live.tune(channel, api: api)
         screen = .player
         showBanner()
@@ -323,18 +331,54 @@ final class AppModel {
 
     private func showTransition() {
         transitionVisible = true
+        transitionClipReady = settings.transition == .clip && cachedTransitionURL != nil
+        if transitionClipReady, let cachedTransitionURL {
+            transitionPlayer.isMuted = !settings.transitionSound
+            transitionPlayer.replaceCurrentItem(with: AVPlayerItem(url: cachedTransitionURL))
+            transitionPlayer.play()
+        }
         transitionTask?.cancel()
         transitionTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
-            // Wait for the picture (a server setting), but never longer than four seconds.
+            // A clip can cover at most three seconds of buffering; static keeps its four-second cap.
             var waited = 0
-            while let self, !Task.isCancelled, self.settings.transitionWaitForReady, !self.live.hasPicture,
-                  self.live.status == .tuning || self.live.status == .playing, waited < 36 {
+            while let self, !Task.isCancelled, self.settings.transitionWaitForReady,
+                  waited < (self.settings.transition == .clip ? 26 : 36) {
+                let ready = self.screen == .onDemand
+                    ? self.onDemand.player.currentItem?.status == .readyToPlay : self.live.hasPicture
+                if ready { break }
                 try? await Task.sleep(for: .milliseconds(100))
                 waited += 1
             }
             guard !Task.isCancelled else { return }
             self?.transitionVisible = false
+            self?.transitionPlayer.pause()
+            self?.transitionPlayer.replaceCurrentItem(with: nil)
+        }
+    }
+
+    private func prepareTransitionClip() {
+        cachedTransitionURL = nil
+        guard settings.transition == .clip, let id = settings.transitionClipItemID, let api else { return }
+        Task {
+            do {
+                let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("PrimeTimeTransitions", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let local = folder.appendingPathComponent("\(id).mp4")
+                if !FileManager.default.fileExists(atPath: local.path) {
+                    let item = OnDemandItem(id: id, kind: "video", title: "Transition")
+                    guard let address = try await api.onDemandDetail(item).streamURL,
+                          let remote = URL(string: address) else { return }
+                    let (downloaded, response) = try await URLSession.shared.download(from: remote)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+                    try FileManager.default.moveItem(at: downloaded, to: local)
+                }
+                guard settings.transitionClipItemID == id else { return }
+                cachedTransitionURL = local
+            } catch {
+                show(Toast(text: "Couldn't cache the transition clip", icon: .warning))
+            }
         }
     }
 
@@ -448,6 +492,7 @@ final class AppModel {
 
     func openGuide() {
         guard let api else { return }
+        if screen == .library || screen == .settings { live.player.play() }
         hideBanner()
         closeOverlays()
         screen = .guide
@@ -470,6 +515,38 @@ final class AppModel {
         closeOverlays()
         hideBanner()
         screen = .settings
+    }
+
+    func openLibrary() {
+        guard let api else { return }
+        onDemand.clearDetail()
+        closeOverlays()
+        hideBanner()
+        live.player.pause()
+        screen = .library
+        Task { await onDemand.load(api: api) }
+    }
+
+    func openOnDemand(_ item: OnDemandItem, fromBeginning: Bool = false, shuffled: Bool = false) {
+        Task {
+            if await onDemand.start(item, fromBeginning: fromBeginning, shuffled: shuffled, settings: settings) {
+                if !reduceMotion, settings.transition != .none { showTransition() }
+                screen = .onDemand
+            } else {
+                show(Toast(text: onDemand.error ?? "Nothing playable in this item", icon: .warning))
+            }
+        }
+    }
+
+    func backToLibrary() {
+        Task { await onDemand.stop(ended: false) }
+        screen = .library
+        if let api { Task { await onDemand.load(api: api) } }
+    }
+
+    func leaveLibrary() {
+        if let channel = live.channel { tune(channel, transition: false) }
+        else { openGuide() }
     }
 
     func setFilter(_ newFilter: ChannelFilter) {
@@ -501,6 +578,7 @@ final class AppModel {
         Task {
             do {
                 settings = try await api.save(changed)
+                prepareTransitionClip()
                 show(Toast(text: "\(change) · saved for every Apple TV", icon: .check))
             } catch {
                 settings = previous
@@ -534,18 +612,35 @@ final class AppModel {
             }
         }
         switch key {
-        case .guide: screen == .guide ? backToLive() : openGuide()
+        case .guide:
+            if screen == .onDemand { backToLibrary() }
+            else if screen == .guide { backToLive() }
+            else { openGuide() }
         case .lastChannel: tuneLastChannel()
         case .favorite:
-            if screen == .guide, let channel = guide.focusedChannel { toggleFavorite(channel) } else if let channel = live.channel { toggleFavorite(channel) }
+            if screen == .onDemand { Task { await onDemand.favorite() } }
+            else if screen == .guide, let channel = guide.focusedChannel { toggleFavorite(channel) }
+            else if let channel = live.channel { toggleFavorite(channel) }
         case .startOver:
             if screen == .player { run(live.isBehindLive ? .returnToLive : .startOver) }
+            else if screen == .onDemand { onDemand.restart() }
         default:
             switch screen {
             case .player: playerKey(key)
             case .guide: guideKey(key)
+            case .onDemand: onDemandKey(key)
             default: break
             }
+        }
+    }
+
+    private func onDemandKey(_ key: RemoteKey) {
+        switch key {
+        case .menu: backToLibrary()
+        case .playPause: onDemand.togglePause()
+        case .left: onDemand.skip(-10)
+        case .right: onDemand.skip(30)
+        default: break
         }
     }
 
@@ -621,10 +716,13 @@ final class AppModel {
         switch guide.cursor.zone {
         case .tabs:
             switch key {
-            case .left: guide.tabFocus = 0
-            case .right: guide.tabFocus = 1
+            case .right: guide.tabFocus = min(2, guide.tabFocus + 1)
+            case .left: guide.tabFocus = max(0, guide.tabFocus - 1)
             case .down: guide.cursor.zone = .filters
-            case .select: if guide.tabFocus == 1 { openSettings() } else { guide.cursor.zone = .filters }
+            case .select:
+                if guide.tabFocus == 1 { openLibrary() }
+                else if guide.tabFocus == 2 { openSettings() }
+                else { guide.cursor.zone = .filters }
             default: break
             }
         case .filters:

@@ -175,6 +175,13 @@ let migrations: [String] = [
     ALTER TABLE items ADD COLUMN studios TEXT;
     ALTER TABLE items ADD COLUMN favorited_at TEXT;
     """,
+    // 4: An on-demand display preference for folder-based video courses (M5).
+    """
+    ALTER TABLE video_groups ADD COLUMN numbered_course INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE video_groups ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE video_groups ADD COLUMN provider_id TEXT;
+    ALTER TABLE collections ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 extension Database {

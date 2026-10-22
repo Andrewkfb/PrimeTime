@@ -118,8 +118,9 @@ export function renderSettings(view) {
 
   async function loadAppleTV() {
     const el = document.getElementById("appletv-panel");
-    let settings;
-    try { settings = await api.appleTV(); } catch (error) { el.innerHTML = `<h2>Apple TV</h2><p class="meta">${h(error.message)}</p>`; return; }
+    let settings, clips;
+    try { [settings, clips] = await Promise.all([api.appleTV(), api.transitionClips()]); }
+    catch (error) { el.innerHTML = `<h2>Apple TV</h2><p class="meta">${h(error.message)}</p>`; return; }
     if (state.disposed) return;
     const select = (id, value, options) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${String(v) === String(value) ? "selected" : ""}>${h(l)}</option>`).join("")}</select>`;
     el.innerHTML = `<h2>Apple TV</h2>
@@ -129,10 +130,13 @@ export function renderSettings(view) {
         <span>Info banner hides after</span>${select("tv-banner", settings.bannerSeconds, [[3, "3 seconds"], [5, "5 seconds"], [8, "8 seconds"]])}
         <span>Guide window</span>${select("tv-window", settings.guideWindowMinutes, [[120, "2 hours"], [150, "2½ hours"], [180, "3 hours"]])}
         <span>Hold up or down to jump to the top or bottom</span>${select("tv-hold", settings.holdToJumpSeconds, [[2, "2 seconds"], [3, "3 seconds"], [0, "Off"]])}
-        <span>Channel-change transition</span>${select("tv-transition", settings.transition, [["static", "Built-in static"], ["none", "None"]])}
+        <span>Channel-change transition</span>${select("tv-transition", settings.transition, [["static", "Built-in static"], ["clip", "Video clip"], ["none", "None"]])}
+        <span>Transition clip (up to 3 seconds)</span>${select("tv-clip", settings.transitionClipItemID ?? "", [["", "Choose a clip…"], ...clips.clips.map(c => [c.id, c.path || c.title])])}
+        <label><input type="checkbox" id="tv-wait" ${settings.transitionWaitForReady ? "checked" : ""}> Keep transition until video is ready (up to 4 seconds)</label><span></span>
+        <label><input type="checkbox" id="tv-sound" ${settings.transitionSound ? "checked" : ""}> Play transition clip sound</label><span></span>
         <span>Auto Play (on-demand, Milestone 5)</span>${select("tv-autoplay", settings.autoPlay, [["next", "Play next item"], ["prompt", "Prompt"], ["off", "Off"]])}
       </div>
-      <p class="meta">A custom transition clip arrives with on-demand in Milestone 5.</p>
+      <p class="meta">Choose a short playable video from your Jellyfin Videos library. Each Apple TV downloads and caches it.</p>
       <button type="button" class="btn primary" id="tv-save">Save Apple TV settings</button>`;
     el.querySelector("#tv-save").addEventListener("click", async () => {
       const body = {
@@ -142,6 +146,9 @@ export function renderSettings(view) {
         guideWindowMinutes: Number(el.querySelector("#tv-window").value),
         holdToJumpSeconds: Number(el.querySelector("#tv-hold").value),
         transition: el.querySelector("#tv-transition").value,
+        transitionClipItemID: Number(el.querySelector("#tv-clip").value) || null,
+        transitionWaitForReady: el.querySelector("#tv-wait").checked,
+        transitionSound: el.querySelector("#tv-sound").checked,
         autoPlay: el.querySelector("#tv-autoplay").value,
       };
       try { settings = await api.saveAppleTV(body); toast("Apple TV settings saved"); } catch (error) { toast(error.message); }

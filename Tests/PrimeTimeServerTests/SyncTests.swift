@@ -1,6 +1,7 @@
 import Foundation
 import Hummingbird
 import HummingbirdTesting
+import PrimeTimeCore
 import Testing
 @testable import PrimeTimeServer
 
@@ -14,6 +15,10 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     private(set) var rangeReads = 0
     private var _played: [String] = []
     var played: [String] { lock.withLock { _played } }
+    private var _favorites: [(String, Bool)] = []
+    var favorites: [(String, Bool)] { lock.withLock { _favorites } }
+    private var _playback: [(String, OnDemandPlaybackEvent)] = []
+    var playback: [(String, OnDemandPlaybackEvent)] { lock.withLock { _playback } }
 
     func set(libraries: [ProviderLibrary], items: [String: [ProviderItem]], collections: [ProviderCollection] = [],
              files: [String: [UInt8]] = [:]) {
@@ -35,9 +40,12 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
         lock.withLock { _items.values.flatMap { $0 }.filter { ids.contains($0.id) } }
     }
     func collections() async throws -> [ProviderCollection] { lock.withLock { _collections } }
+    func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder] { [] }
     func streamURL(itemID: String) -> URL { URL(string: "http://fake/Videos/\(itemID)")! }
     func webURL(itemID: String) -> URL { URL(string: "http://fake/web/#/details?id=\(itemID)")! }
     func markPlayed(itemID: String) async throws { lock.withLock { _played.append(itemID) } }
+    func setFavorite(itemID: String, favorite: Bool) async throws { lock.withLock { _favorites.append((itemID, favorite)) } }
+    func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws { lock.withLock { _playback.append((itemID, event)) } }
     /// Edits change the in-memory items, as Jellyfin would.
     func editItem(itemID: String, edits: [MetadataEdit]) async throws {
         lock.withLock {

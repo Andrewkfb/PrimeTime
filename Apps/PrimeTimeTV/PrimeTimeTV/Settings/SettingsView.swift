@@ -18,7 +18,7 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     BrandMark(size: 300).shadow(color: Color(red: 1, green: 0.18, blue: 0.44).opacity(0.25), radius: 45, y: 40)
                     Text("PrimeTime").font(.system(size: 52, weight: .heavy)).padding(.top, 44)
-                    Text("Version \(Self.version) · Milestone 3").font(.system(size: 24)).foregroundStyle(Theme.ink3).padding(.top, 10)
+                    Text("Version \(Self.version) · Milestone 5").font(.system(size: 24)).foregroundStyle(Theme.ink3).padding(.top, 10)
                 }
                 .frame(width: 460)
                 if showCredits { credits } else { rows }
@@ -26,6 +26,7 @@ struct SettingsView: View {
             .padding(.horizontal, 160).padding(.top, 200).padding(.bottom, 80)
             HStack(spacing: 6) {
                 Button("Guide") { model.openGuide() }
+                Button("Library") { model.openLibrary() }
                 Button { focusedRow = "Server" } label: { Image(systemName: "gearshape.fill").foregroundStyle(Theme.ink) }
                     .background(Capsule().fill(.white.opacity(0.17)))
             }
@@ -63,11 +64,21 @@ struct SettingsView: View {
                     changed.bannerSeconds = next(after: settings.bannerSeconds, in: AppleTVSettings.bannerChoices)
                     model.save(changed, describing: "Info banner: \(changed.bannerSeconds) seconds")
                 }
-                row("Channel change transition", value: settings.transition == .none ? "None" : "Static", server: true,
-                    note: "Server setting · a custom clip arrives with on-demand") {
+                row("Channel change transition", value: settings.transition == .none ? "None" :
+                    settings.transition == .clip ? "Video clip" : "Static", server: true,
+                    note: "Choose the clip in the web admin") {
                     var changed = settings
-                    changed.transition = settings.transition == .none ? .static : .none
-                    model.save(changed, describing: "Transition: \(changed.transition == .none ? "None" : "Static")")
+                    switch settings.transition {
+                    case .static: changed.transition = settings.transitionClipItemID == nil ? .none : .clip
+                    case .clip: changed.transition = .none
+                    case .none: changed.transition = .static
+                    }
+                    model.save(changed, describing: "Transition: \(changed.transition.rawValue)")
+                }
+                row("Auto Play", value: settings.autoPlay == .next ? "Play Next Item" : settings.autoPlay == .prompt ? "Prompt" : "Off", server: true) {
+                    var changed = settings
+                    changed.autoPlay = settings.autoPlay == .next ? .prompt : settings.autoPlay == .prompt ? .off : .next
+                    model.save(changed, describing: "Auto Play: \(changed.autoPlay.rawValue)")
                 }
                 row("Hold ↑ ↓ in guide to jump", value: holdText(settings.holdToJumpSeconds), server: true) {
                     var changed = settings

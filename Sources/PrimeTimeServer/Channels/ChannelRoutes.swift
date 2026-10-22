@@ -3,6 +3,16 @@ import Hummingbird
 import NIOCore
 import PrimeTimeCore
 
+struct TransitionClipInfo: Codable, Sendable {
+    var id: Int
+    var title: String
+    var path: String?
+}
+
+struct TransitionClipList: ResponseCodable, Sendable {
+    var clips: [TransitionClipInfo]
+}
+
 struct AiringList: ResponseCodable {
     var airings: [Airing]
     var randomSeed: String?
@@ -282,10 +292,31 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
 
     api.get("settings/appletv") { _, _ in try settings.appleTV() }
 
+    api.get("settings/transition-clips") { _, _ -> TransitionClipList in
+        let rows = try services.db.query("""
+            SELECT id, title, relative_path, problems FROM items
+            WHERE kind = 'video' AND missing = 0 AND runtime_ticks > 0 AND runtime_ticks <= 30000000
+            ORDER BY relative_path, title LIMIT 200
+            """)
+        return TransitionClipList(clips: rows.filter {
+            !LibraryQueries.problems($0.string("problems")).contains(where: \.blocksPlayback)
+        }.map {
+            TransitionClipInfo(id: $0.int("id") ?? 0, title: $0.string("title") ?? "",
+                               path: $0.string("relative_path"))
+        })
+    }
+
     api.put("settings/appletv") { request, context -> AppleTVSettings in
         let body = try await request.decode(as: AppleTVSettings.self, context: context)
         guard body.isValid else {
             throw HTTPError(.badRequest, message: "Banner 3, 5 or 8 s; guide window 120, 150 or 180 min; hold 0, 2 or 3 s; a clip needs a video.")
+        }
+        if body.transition == .clip {
+            guard let id = body.transitionClipItemID,
+                  let row = try services.db.query("SELECT runtime_ticks, problems FROM items WHERE id = ? AND kind = 'video' AND missing = 0", id).first,
+                  let ticks = row.int64("runtime_ticks"), ticks > 0, ticks <= 30_000_000,
+                  !LibraryQueries.problems(row.string("problems")).contains(where: \.blocksPlayback)
+            else { throw HTTPError(.badRequest, message: "Choose a playable video clip no longer than 3 seconds.") }
         }
         try settings.setAppleTV(body)
         return body

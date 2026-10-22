@@ -81,6 +81,32 @@ struct APIClient: Sendable {
         _ = try await data("POST", "api/items/\(itemID)/played", body: nil)
     }
 
+    func onDemandHome() async throws -> OnDemandHome { try await get("api/ondemand") }
+
+    func onDemandDetail(_ item: OnDemandItem) async throws -> OnDemandDetail {
+        try await get("api/ondemand/\(item.kind)/\(item.id)")
+    }
+
+    func onDemandFavorite(itemID: Int, favorite: Bool) async throws -> OnDemandItem {
+        try await send("PUT", "api/ondemand/items/\(itemID)/favorite", body: FavoriteRequest(favorite: favorite))
+    }
+
+    func onDemandFavorite(container: OnDemandItem, favorite: Bool) async throws -> OnDemandItem {
+        try await send("PUT", "api/ondemand/\(container.kind)/\(container.id)/favorite",
+                       body: FavoriteRequest(favorite: favorite))
+    }
+
+    func onDemandPlayback(itemID: Int, event: OnDemandPlaybackEvent) async throws {
+        _ = try await data("POST", "api/ondemand/items/\(itemID)/playback", body: try JSONEncoder().encode(event))
+    }
+
+    func setNumberedCourse(groupID: Int, numbered: Bool) async throws {
+        _ = try await data("PUT", "api/ondemand/groups/\(groupID)/course",
+                           body: try JSONEncoder().encode(NumberedCourse(numbered: numbered)))
+    }
+
+    private struct NumberedCourse: Encodable { var numbered: Bool }
+
     func report(_ problem: PlaybackProblemReport) async throws -> PlaybackProblemResult {
         try await send("POST", "api/playback/problems", body: problem)
     }

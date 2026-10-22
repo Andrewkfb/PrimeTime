@@ -8,9 +8,15 @@ struct RootView: View {
         ZStack {
             Color.black
             PlayerLayerView(player: model.live.player)
-            if model.transitionVisible { StaticNoiseView().transition(.opacity) }
+            if model.screen == .onDemand { PlayerLayerView(player: model.onDemand.player) }
+            if model.transitionVisible {
+                if model.transitionClipReady { PlayerLayerView(player: model.transitionPlayer).transition(.opacity) }
+                else { StaticNoiseView().transition(.opacity) }
+            }
             if model.screen == .player || model.screen == .guide { LiveOverlay(model: model).opacity(model.screen == .player ? 1 : 0) }
             if model.screen == .guide { GuideView(model: model).transition(.opacity) }
+            if model.screen == .library { LibraryView(model: model).transition(.opacity) }
+            if model.screen == .onDemand { OnDemandPlaybackView(model: model).transition(.opacity) }
             if model.screen == .settings { SettingsView(model: model).transition(.opacity) }
             if model.screen == .setup { ServerSetupView(model: model) }
             if model.screen == .connecting { ConnectingView(model: model) }

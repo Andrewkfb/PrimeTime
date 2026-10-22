@@ -170,6 +170,14 @@ struct JellyfinClient: LibraryProvider {
         return collections
     }
 
+    func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder] {
+        guard library.isVideoLibrary else { return [] }
+        return try await allItems(["parentId": library.id, "recursive": "true", "includeItemTypes": "Folder"])
+            .compactMap { item in
+                item.path.map { ProviderVideoFolder(id: item.id, path: $0, favorite: item.userData?.isFavorite ?? false) }
+            }
+    }
+
     func streamURL(itemID: String) -> URL {
         url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": configuration.apiKey])
     }
@@ -198,6 +206,61 @@ struct JellyfinClient: LibraryProvider {
         request.httpMethod = "POST"
         let result = try await transport(request)
         guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
+    }
+
+    func setFavorite(itemID: String, favorite: Bool) async throws {
+        var change = request(url("Users/\(try await userID())/FavoriteItems/\(itemID)"))
+        change.httpMethod = favorite ? "POST" : "DELETE"
+        let result = try await transport(change)
+        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
+    }
+
+    func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws {
+        let path: String
+        switch event.kind {
+        case .started: path = "Sessions/Playing"
+        case .progress: path = "Sessions/Playing/Progress"
+        case .stopped: path = "Sessions/Playing/Stopped"
+        }
+        var report = request(url(path))
+        report.httpMethod = "POST"
+        report.setValue("MediaBrowser Client=\"PrimeTime\", Device=\"PrimeTime Server\", DeviceId=\"primetime-server\", Version=\"0.5\", Token=\"\(configuration.apiKey)\"",
+                        forHTTPHeaderField: "Authorization")
+        report.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = [
+            "ItemId": itemID, "MediaSourceId": itemID, "PlayMethod": "DirectPlay",
+            "CanSeek": true, "PositionTicks": max(0, event.positionTicks), "IsPaused": event.paused,
+            "PlayedToCompletion": event.ended,
+        ]
+        if let sessionID = event.sessionID { body["PlaySessionId"] = sessionID }
+        report.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let result = try await transport(report)
+        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
+
+        // Jellyfin accepts session reports made with an API key but does not always project their
+        // position onto the selected user's UserData. Update that user explicitly so Resume is durable.
+        guard event.kind != .started else { return }
+        let user = try await userID()
+        let userDataURL = url("Users/\(user)/Items/\(itemID)/UserData")
+        let fetched = try await transport(request(userDataURL))
+        guard fetched.status == 200,
+              var userData = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any]
+        else { throw JellyfinError.httpStatus(fetched.status) }
+        if event.ended, userData["Played"] as? Bool != true {
+            try await markPlayed(itemID: itemID)
+            let refreshed = try await transport(request(userDataURL))
+            guard refreshed.status == 200,
+                  let latest = try JSONSerialization.jsonObject(with: refreshed.data) as? [String: Any]
+            else { throw JellyfinError.httpStatus(refreshed.status) }
+            userData = latest
+        }
+        userData["PlaybackPositionTicks"] = event.ended ? 0 : max(0, event.positionTicks)
+        var save = request(userDataURL)
+        save.httpMethod = "POST"
+        save.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        save.httpBody = try JSONSerialization.data(withJSONObject: userData)
+        let saved = try await transport(save)
+        guard saved.status == 200 || saved.status == 204 else { throw JellyfinError.httpStatus(saved.status) }
     }
 
     /// Fetches the full item, changes only the edited fields and posts it back, as Jellyfin's own editor does, so

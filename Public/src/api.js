@@ -58,6 +58,7 @@ export const api = {
   playout: () => request("GET", "/api/playout"),
   appleTV: () => request("GET", "/api/settings/appletv"),
   saveAppleTV: (settings) => request("PUT", "/api/settings/appletv", settings),
+  transitionClips: () => request("GET", "/api/settings/transition-clips"),
   logoSuggestions: (id) => request("GET", `/api/channels/${id}/logo-suggestions`),
 
   ruleFields: () => request("GET", "/api/rules/fields"),

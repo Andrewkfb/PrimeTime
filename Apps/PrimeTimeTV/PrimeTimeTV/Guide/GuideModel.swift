@@ -13,7 +13,7 @@ final class GuideModel {
     static let maxAge: TimeInterval = 300
 
     var cursor = GuideCursor(now: Date(), windowMinutes: 150)
-    /// 0 is Guide, 1 is Settings.
+    /// 0 is Guide, 1 is Library, 2 is Settings.
     var tabFocus = 0
     private(set) var rows: [ChannelSummary] = []
     private(set) var timelines: [Int: ChannelTimeline] = [:]

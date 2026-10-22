@@ -168,6 +168,7 @@ actor LibrarySync {
                 try writer.writeFull(fetched, collections: collections)
                 return writer.summary
             }
+            try await refreshVideoFolders(provider: provider, libraries: libraries)
             step(4)
             try await probe(provider: provider, writer: writer, summary: &summary)
             summary = try writer.counts(summary)
@@ -197,6 +198,8 @@ actor LibrarySync {
                 await performFull(trigger: "webhook", recheck: false)
                 return
             }
+            let libraries = try await provider.libraries()
+            try await refreshVideoFolders(provider: provider, libraries: libraries)
             step(4)
             var summary = writer.summary
             try await probe(provider: provider, writer: writer, summary: &summary)
@@ -205,6 +208,19 @@ actor LibrarySync {
             await afterSync?()
         } catch {
             finish(runID: runID, summary: nil, error: error)
+        }
+    }
+
+    private func refreshVideoFolders(provider: any LibraryProvider, libraries: [ProviderLibrary]) async throws {
+        for library in libraries where library.isVideoLibrary {
+            let folders = try await provider.videoFolders(in: library)
+            try db.transaction {
+                for folder in folders {
+                    let path = folder.path.hasSuffix("/") ? String(folder.path.dropLast()) : folder.path
+                    try db.run("UPDATE video_groups SET provider_id = ?, favorite = ? WHERE path = ? AND missing = 0",
+                               folder.id, folder.favorite, path)
+                }
+            }
         }
     }
 

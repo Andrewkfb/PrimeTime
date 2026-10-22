@@ -86,6 +86,12 @@ struct ProviderCollection: Sendable, Equatable {
     var itemIDs: [String]
 }
 
+struct ProviderVideoFolder: Sendable, Equatable {
+    var id: String
+    var path: String
+    var favorite: Bool
+}
+
 /// Backend-neutral library access. Jellyfin is the only implementation; Plex or a native scanner
 /// can be added later.
 protocol LibraryProvider: Sendable {
@@ -95,6 +101,8 @@ protocol LibraryProvider: Sendable {
     /// Items by provider ID, for incremental updates.
     func items(ids: [String]) async throws -> [ProviderItem]
     func collections() async throws -> [ProviderCollection]
+    /// The backing Jellyfin folders for PrimeTime's path-derived video groups.
+    func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder]
     /// The direct-play URL for an item, with the credential in the query for clients that
     /// can't send headers (AVPlayer, Media3).
     func streamURL(itemID: String) -> URL
@@ -105,9 +113,12 @@ protocol LibraryProvider: Sendable {
     func webURL(itemID: String) -> URL
     /// Marks the item played for the provider's user (watched reporting from the TV clients).
     func markPlayed(itemID: String) async throws
+    func setFavorite(itemID: String, favorite: Bool) async throws
+    func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws
     /// Changes an item's genres, tags, studios or content rating in the provider (Batch Edit).
     func editItem(itemID: String, edits: [MetadataEdit]) async throws
 }
+
 
 struct RangeRead: Sendable {
     var data: Data
