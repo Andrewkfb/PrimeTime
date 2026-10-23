@@ -4,6 +4,7 @@ import { api } from "./api.js";
 import { escapeHTML as h, toast, formatRuntime, formatTime, navigate } from "./main.js";
 import { openPicker, openModal, closeModal, KIND_LABELS } from "./picker.js";
 import { openRuleEditor } from "./rules.js";
+import { defaultProgramming, renderProgramming } from "./programming.js";
 
 const ORDER_MODES = [
   ["custom", "Custom", "Plays your entries in the order you arrange them."],
@@ -35,6 +36,7 @@ function draftBody(d) {
   return {
     name: d.name, number: d.number === "" ? null : Number(d.number), logoURL: d.logoURL || null, favorite: d.favorite,
     orderMode: d.orderMode, groupIDs: d.groupIDs, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder,
+    programming: d.programming,
   };
 }
 
@@ -44,6 +46,7 @@ function fromDetail(detail) {
     id: c.id, name: c.name, number: String(c.number), logoURL: detail.customLogoURL || "", favorite: c.favorite,
     orderMode: c.orderMode, groupIDs: [...c.groupIDs], entries: detail.entries.map((e) => ({ ...e })),
     followCollectionOrder: detail.followCollectionOrder !== false,
+    programming: detail.programming || defaultProgramming(),
     hasUploadedLogo: detail.hasUploadedLogo, logo: c.logoURL, randomSeed: detail.randomSeed, dirty: false,
     saved: null,
   };
@@ -53,7 +56,7 @@ export function renderChannels(view, sub, query) {
   const state = {
     channels: [], groups: [], filter: query.get("group") || "all", search: "",
     selected: sub[0] === "new" ? "new" : sub[0] ? Number(sub[0]) : null,
-    previewTimer: null, disposed: false, confirmDelete: false, dragIndex: null,
+    previewTimer: null, disposed: false, confirmDelete: false, dragIndex: null, previewDate: "", previewRun: 0,
   };
 
   view.innerHTML = `
@@ -135,7 +138,7 @@ export function renderChannels(view, sub, query) {
         const highest = Math.max(100, ...state.channels.map((c) => c.number));
         drafts.set("new", { id: null, name: "", number: String(Math.min(999, highest + 1)), logoURL: "", favorite: false,
           orderMode: "custom", groupIDs: state.filter !== "all" && state.filter !== "favorites" ? [Number(state.filter)] : [],
-          entries: [], followCollectionOrder: true, hasUploadedLogo: false, logo: null, dirty: true, saved: null });
+          entries: [], followCollectionOrder: true, programming: defaultProgramming(), hasUploadedLogo: false, logo: null, dirty: true, saved: null });
       }
       renderEditor();
       return;
@@ -202,14 +205,16 @@ export function renderChannels(view, sub, query) {
         <section class="panel">
           <h2>Content</h2>
           <div class="field-row">
-            <label class="field"><span>Order</span><select id="f-order">${ORDER_MODES.map(([v, l]) => `<option value="${v}" ${v === d.orderMode ? "selected" : ""}>${h(l)}</option>`).join("")}</select></label>
-            <p class="meta grow" id="order-help">${h(ORDER_MODES.find(([v]) => v === d.orderMode)?.[2] || "")}</p>
+            <label class="field" id="simple-order" ${d.programming.mode === "programmed" ? "hidden" : ""}><span>Order</span><select id="f-order">${ORDER_MODES.map(([v, l]) => `<option value="${v}" ${v === d.orderMode ? "selected" : ""}>${h(l)}</option>`).join("")}</select></label>
+            <p class="meta grow" id="order-help">${d.programming.mode === "programmed" ? "Slot sources come from this content. Each slot has its own order." : h(ORDER_MODES.find(([v]) => v === d.orderMode)?.[2] || "")}</p>
             <button type="button" class="btn" id="add-rule">Add Smart Rule</button>
             <button type="button" class="btn" id="add-content">Add content</button>
           </div>
           <div id="follow"></div>
           <ol class="entry-list" id="entries"></ol>
         </section>
+
+        <div id="programming"></div>
 
         <section class="panel">
           <h2>Groups</h2>
@@ -235,8 +240,9 @@ export function renderChannels(view, sub, query) {
       </div>
       <aside class="upnext panel">
         <h2>Up next</h2>
+        <label class="field"><span>Preview date (blank = now)</span><input type="date" id="preview-date" value="${h(state.previewDate)}"></label>
         <div id="upnext"><p class="meta">Loading…</p></div>
-        <p class="meta">Saving rebuilds the schedule from the end of the current program, so what's on now keeps playing.</p>
+        <p class="meta">Saving rebuilds after the current program and its filler break. What's on now keeps playing.</p>
       </aside>`;
 
     const bind = (id, event, fn) => editor.querySelector(id)?.addEventListener(event, fn);
@@ -263,16 +269,28 @@ export function renderChannels(view, sub, query) {
     bind("#discard", "click", () => { drafts.delete("new"); navigate(["channels"]); state.selected = null; load(); });
     bind("#duplicate", "click", duplicate);
     bind("#add-content", "click", () => openPicker({ title: `Add to ${d.name || "channel"}`, owner: d, tabs: PICKER_TABS,
-      onChange: () => { renderEntries(); markDirty(); } }));
+      onChange: () => { renderEntries(); mountProgramming(); markDirty(); } }));
     bind("#add-rule", "click", () => editRule(null));
     bind("#logo-suggest", "click", suggestLogos);
     bind("#add-group", "click", addGroup);
     bind("#new-group", "keydown", (e) => { if (e.key === "Enter") addGroup(); });
+    bind("#preview-date", "input", (e) => { state.previewDate = e.target.value; loadUpNext(); });
     renderDelete();
     renderGroups();
     renderEntries();
     renderStatus();
+    mountProgramming();
     loadUpNext();
+  }
+
+  function mountProgramming() {
+    const d = current();
+    const refreshContent = () => {
+      document.getElementById("simple-order").hidden = d.programming.mode === "programmed";
+      document.getElementById("order-help").textContent = d.programming.mode === "programmed" ? "Slot sources come from this content. Each slot has its own order." : ORDER_MODES.find(([v]) => v === d.orderMode)?.[2] || "";
+      renderEntries();
+    };
+    renderProgramming(document.getElementById("programming"), d, markDirty, refreshContent);
   }
 
   function renderStatus() {
@@ -351,8 +369,14 @@ export function renderChannels(view, sub, query) {
       title: `Smart Rule for ${d.name || "this channel"}`,
       onSave: ({ rule, types, summary }) => {
         const updated = { kind: "rule", refID: 0, rule, ruleTypes: types, title: "Smart Rule", subtitle: summary, status: "ok" };
-        if (index == null) d.entries.push(updated); else d.entries[index] = updated;
+        if (index == null) d.entries.push(updated); else {
+          for (const t of d.programming.templates) for (const s of t.slots) {
+            if (s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(entry))) s.entry = entryBody(updated);
+          }
+          d.entries[index] = updated;
+        }
         renderEntries();
+        mountProgramming();
         markDirty();
         toast(index == null ? "Smart Rule added. Save the channel to keep it." : "Smart Rule updated. Save the channel to keep it.");
       },
@@ -362,7 +386,7 @@ export function renderChannels(view, sub, query) {
   function renderEntries() {
     const d = current();
     const el = document.getElementById("entries");
-    const custom = d.orderMode === "custom";
+    const custom = d.orderMode === "custom" || d.programming.mode === "programmed";
     renderFollow();
     if (!d.entries.length) {
       el.innerHTML = `<li class="empty">No content yet. Add movies, shows, episodes, video groups, collections or a Smart Rule.</li>`;
@@ -383,7 +407,12 @@ export function renderChannels(view, sub, query) {
     if (!custom) el.insertAdjacentHTML("beforeend", `<li class="meta note">Switch the order to Custom to arrange entries by hand.</li>`);
     el.querySelectorAll("li[data-index]").forEach((li) => {
       const index = Number(li.dataset.index);
-      li.querySelector("[data-remove]").addEventListener("click", () => { d.entries.splice(index, 1); renderEntries(); markDirty(); });
+      li.querySelector("[data-remove]").addEventListener("click", () => {
+        if (d.programming.templates.some((t) => t.slots.some((s) => s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(d.entries[index]))))) {
+          toast("A schedule slot uses this entry. Change its source before removing it."); return;
+        }
+        d.entries.splice(index, 1); renderEntries(); mountProgramming(); markDirty();
+      });
       li.querySelector("[data-edit-rule]")?.addEventListener("click", () => editRule(index));
       li.querySelectorAll("[data-move]").forEach((b) => b.addEventListener("click", () => move(index, index + Number(b.dataset.move))));
       li.addEventListener("dragstart", (event) => { state.dragIndex = index; event.dataTransfer.effectAllowed = "move"; li.classList.add("dragging"); });
@@ -400,6 +429,7 @@ export function renderChannels(view, sub, query) {
     const [entry] = d.entries.splice(from, 1);
     d.entries.splice(to, 0, entry);
     renderEntries();
+    mountProgramming();
     markDirty();
   }
 
@@ -414,22 +444,23 @@ export function renderChannels(view, sub, query) {
     const d = current();
     const el = document.getElementById("upnext");
     if (!el || !d) return;
+    const run = ++state.previewRun;
     try {
-      const result = d.dirty || d.id == null
-        ? await api.preview({ id: d.id, orderMode: d.orderMode, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder })
+      const result = d.dirty || d.id == null || state.previewDate
+        ? await api.preview({ id: d.id, orderMode: d.orderMode, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder, programming: d.programming, date: state.previewDate || null })
         : await api.upNext(d.id);
-      if (state.disposed || current() !== d) return;
+      if (state.disposed || current() !== d || run !== state.previewRun) return;
       const now = Date.now();
       el.innerHTML = `${d.dirty ? `<p class="badge slow">Preview of unsaved changes</p>` : ""}
-        ${result.randomSeed ? `<p class="meta">Today's shuffle seed <code>${h(result.randomSeed)}</code></p>` : ""}
+        ${d.programming.mode === "simple" && result.randomSeed ? `<p class="meta">Today's shuffle seed <code>${h(result.randomSeed)}</code></p>` : ""}
         ${result.airings.length ? `<ol class="upnext-list">${result.airings.map((a) => {
           const live = new Date(a.start).getTime() <= now && new Date(a.end).getTime() > now;
           return `<li class="${live ? "live" : ""}"><span class="time">${live ? "Now" : formatTime(a.start)}</span>
-            <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}</span>
+            <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}${a.airingKind && a.airingKind !== "program" ? `<span class="badge">${h(a.airingKind)}</span>` : ""}${a.outPoint != null && !a.loop ? `<span class="meta">Trimmed to ${a.outPoint}s</span>` : ""}${a.loop ? `<span class="meta">Looped to fill the gap</span>` : ""}</span>
             <span class="meta">${formatRuntime((new Date(a.end) - new Date(a.start)) * 10_000)}</span></li>`;
         }).join("")}</ol>` : `<p class="meta">Nothing to schedule. Add content that can play.</p>`}`;
     } catch (error) {
-      el.innerHTML = `<p class="meta">${h(error.message)}</p>`;
+      if (run === state.previewRun) el.innerHTML = `<p class="meta">${h(error.message)}</p>`;
     }
   }
 

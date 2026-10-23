@@ -13,9 +13,11 @@ struct ChannelDraft: Codable, Sendable, Equatable {
     var entries: [ChannelEntry] = []
     /// Each collection plays in its own order as one block (on by default).
     var followCollectionOrder = true
+    var programming = ChannelProgramming()
 
     init(name: String, number: Int? = nil, logoURL: String? = nil, favorite: Bool = false, orderMode: OrderMode = .custom,
-         groupIDs: [Int] = [], entries: [ChannelEntry] = [], followCollectionOrder: Bool = true) {
+         groupIDs: [Int] = [], entries: [ChannelEntry] = [], followCollectionOrder: Bool = true,
+         programming: ChannelProgramming = ChannelProgramming()) {
         self.name = name
         self.number = number
         self.logoURL = logoURL
@@ -24,6 +26,7 @@ struct ChannelDraft: Codable, Sendable, Equatable {
         self.groupIDs = groupIDs
         self.entries = entries
         self.followCollectionOrder = followCollectionOrder
+        self.programming = programming
     }
 
     // Only the name is required; everything else has a default.
@@ -36,7 +39,8 @@ struct ChannelDraft: Codable, Sendable, Equatable {
                   orderMode: try container.decodeIfPresent(OrderMode.self, forKey: .orderMode) ?? .custom,
                   groupIDs: try container.decodeIfPresent([Int].self, forKey: .groupIDs) ?? [],
                   entries: try container.decodeIfPresent([ChannelEntry].self, forKey: .entries) ?? [],
-                  followCollectionOrder: try container.decodeIfPresent(Bool.self, forKey: .followCollectionOrder) ?? true)
+                  followCollectionOrder: try container.decodeIfPresent(Bool.self, forKey: .followCollectionOrder) ?? true,
+                  programming: try container.decodeIfPresent(ChannelProgramming.self, forKey: .programming) ?? ChannelProgramming())
     }
 }
 
@@ -63,6 +67,7 @@ struct ChannelDetail: ResponseCodable, Sendable {
     var followCollectionOrder: Bool
     /// Today's shuffle seed, for Random channels.
     var randomSeed: String?
+    var programming: ChannelProgramming
 }
 
 struct ChannelValidationError: Error, CustomStringConvertible {
@@ -133,7 +138,12 @@ struct ChannelStore {
             channel: channel, customLogoURL: row.string("logo_url"), hasUploadedLogo: row.string("logo_file") != nil,
             entries: try entries(channelID: id).map { try describe($0, follow: row.bool("follow_collection_order") ?? true) },
             followCollectionOrder: row.bool("follow_collection_order") ?? true,
-            randomSeed: channel.orderMode == .random ? seedDay.map { String(dailySeed(channelID: id, day: $0), radix: 16) } : nil)
+            randomSeed: channel.orderMode == .random ? seedDay.map { String(dailySeed(channelID: id, day: $0), radix: 16) } : nil,
+            programming: try programming(row))
+    }
+
+    private func programming(_ row: Row) throws -> ChannelProgramming {
+        try JSONDecoder().decode(ChannelProgramming.self, from: Data((row.string("programming") ?? "{}").utf8))
     }
 
     /// Title, artwork and status for an entry, as the editor shows it.
@@ -245,15 +255,17 @@ struct ChannelStore {
                 throw ChannelValidationError(description: "Smart Rule: \(error.message)")
             }
         }
+        try draft.programming.validate(entries: draft.entries, simpleOrder: draft.orderMode)
         return draft
     }
 
     func create(_ draft: ChannelDraft, now: String) throws -> Int {
         let draft = try validate(draft, id: nil)
         try db.run("""
-            INSERT INTO channels (number, name, logo_url, order_mode, favorite, follow_collection_order, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now, now)
+            INSERT INTO channels (number, name, logo_url, order_mode, favorite, follow_collection_order, created_at, updated_at, programming)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now, now,
+            String(decoding: try JSONEncoder().encode(draft.programming), as: UTF8.self))
         let id = Int(db.lastInsertRowID)
         try writeRelations(id: id, draft: draft)
         return id
@@ -263,8 +275,9 @@ struct ChannelStore {
         let draft = try validate(draft, id: id)
         let changed = try db.run("""
             UPDATE channels SET number = ?, name = ?, logo_url = ?, order_mode = ?, favorite = ?, follow_collection_order = ?,
-              updated_at = ? WHERE id = ?
-            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now, id)
+              updated_at = ?, programming = ? WHERE id = ?
+            """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now,
+            String(decoding: try JSONEncoder().encode(draft.programming), as: UTF8.self), id)
         guard changed == 1 else { throw HTTPError(.notFound) }
         try writeRelations(id: id, draft: draft)
     }
@@ -296,7 +309,7 @@ struct ChannelStore {
                             favorite: row.bool("favorite") ?? false,
                             orderMode: OrderMode(rawValue: row.string("order_mode") ?? "") ?? .custom,
                             groupIDs: groups, entries: try entries(channelID: id),
-                            followCollectionOrder: row.bool("follow_collection_order") ?? true)
+                            followCollectionOrder: row.bool("follow_collection_order") ?? true, programming: try programming(row))
     }
 
     func setFavorite(id: Int, _ favorite: Bool, now: String) throws -> Bool {

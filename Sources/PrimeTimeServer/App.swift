@@ -57,11 +57,11 @@ struct AppServices: Sendable {
 func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     let router = Router()
     if let publicDirectory = services.publicDirectory {
-        router.add(middleware: FileMiddleware(publicDirectory, searchForIndexHtml: true))
+        router.add(middleware: FileMiddleware(publicDirectory, cacheControl: .init([(.text, [.noCache])]), searchForIndexHtml: true))
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M5", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "M6", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in

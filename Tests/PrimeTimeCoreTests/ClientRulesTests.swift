@@ -14,6 +14,28 @@ private func channel(_ number: Int, _ name: String = "") -> ChannelSummary {
                    groupIDs: [], orderMode: .custom, entryCount: 1)
 }
 
+@Test func airingCutsAndLoopsMapScheduleTimeToMediaTime() throws {
+    var item = airing(10, 0, 10)
+    item.inPoint = 12; item.outPoint = 42
+    #expect(item.mediaOffset(at: t0.addingTimeInterval(5)) == 17)
+    item.loop = true; item.airingKind = "fallback"
+    #expect(item.mediaOffset(at: t0.addingTimeInterval(65)) == 17)
+    var tracker = WatchedTracker()
+    tracker.began(item, at: t0); tracker.startedOver(item)
+    let fallbackWatched = tracker.finished(item)
+    #expect(!fallbackWatched)
+    item.loop = false; item.airingKind = "program"
+    tracker.began(item, at: t0)
+    let trimmedWatched = tracker.finished(item)
+    #expect(!trimmedWatched) // a trimmed program must not mark the full movie watched
+    item.inPoint = 0; item.outPoint = nil
+    tracker.began(item, at: t0)
+    let fullWatched = tracker.finished(item)
+    #expect(fullWatched)
+    let data = try JSONEncoder().encode(item)
+    #expect(try JSONDecoder().decode(Airing.self, from: data) == item)
+}
+
 @Test func channelUpAndDownWrapWithinTheFilter() {
     let numbers = [105, 101, 120]
     #expect(ChannelNavigation.step(from: 101, direction: 1, in: numbers) == 105)

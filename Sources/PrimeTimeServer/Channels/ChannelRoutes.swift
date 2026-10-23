@@ -23,6 +23,8 @@ struct PreviewRequest: Codable {
     var orderMode: OrderMode
     var entries: [ChannelEntry]
     var followCollectionOrder: Bool?
+    var programming: ChannelProgramming?
+    var date: String?
 }
 
 struct GroupList: ResponseCodable { var groups: [ChannelGroupInfo] }
@@ -150,8 +152,21 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     // What an unsaved draft would schedule, from where a save would rebuild.
     api.post("channels/preview") { request, context -> AiringList in
         let body = try await request.decode(as: PreviewRequest.self, context: context)
-        let drafts = try await playout.preview(channelID: body.id, mode: body.orderMode, entries: body.entries,
-                                               follow: body.followCollectionOrder ?? true)
+        var date: Date?
+        if let selected = body.date, !selected.isEmpty {
+            let formatter = DateFormatter(); formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = .current; formatter.dateFormat = "yyyy-MM-dd"
+            guard let parsed = formatter.date(from: selected), formatter.string(from: parsed) == selected else {
+                throw HTTPError(.badRequest, message: "Preview dates use YYYY-MM-DD.")
+            }
+            date = parsed
+        }
+        let drafts: [AiringDraft]
+        do {
+            drafts = try await playout.preview(channelID: body.id, mode: body.orderMode, entries: body.entries,
+                follow: body.followCollectionOrder ?? true, programming: body.programming ?? ChannelProgramming(), date: date,
+                count: date != nil || body.programming?.mode == .programmed ? 30 : 10)
+        } catch { throw channelError(error) }
         let day = await playout.today()
         return AiringList(airings: try guide.previewAirings(drafts, channelID: body.id ?? 0),
                           randomSeed: body.orderMode == .random && body.id != nil
@@ -265,7 +280,7 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let limit = min(500, max(1, query["limit"].flatMap { Int(String($0)) } ?? 500))
         channels = Array(channels.dropFirst(offset).prefix(limit))
         let airings = try guide.airings(channelIDs: channels.map(\.id), from: Int(from.timeIntervalSince1970),
-                                        to: Int(to.timeIntervalSince1970))
+                                        to: Int(to.timeIntervalSince1970), merged: query["raw"] != "1")
         return GuideResponse(from: from, to: to, totalChannels: total,
                              channels: channels.map { GuideChannel(channel: $0, airings: airings[$0.id] ?? []) })
     }
@@ -335,6 +350,33 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
 
     // MARK: Content picker
 
+    api.get("library/filler-folders") { _, _ -> FillerFolderList in
+        let rows = try services.db.query("SELECT i.path, l.locations FROM items i JOIN libraries l ON l.id = i.library_id WHERE i.path IS NOT NULL AND i.missing = 0 AND i.kind IN ('movie','episode','video')")
+        var paths = Set<String>()
+        for row in rows {
+            let roots = (row.string("locations").flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) }) ?? []
+            var path = (row.string("path")! as NSString).deletingLastPathComponent
+            while path != "/" && !path.isEmpty {
+                paths.insert(path)
+                if roots.contains(path) { break }
+                let parent = (path as NSString).deletingLastPathComponent
+                if parent == path || !roots.contains(where: { path.hasPrefix($0 + "/") }) { break }
+                path = parent
+            }
+        }
+        return FillerFolderList(folders: paths.sorted())
+    }
+
+    api.get("library/filler-clips") { request, _ -> FillerClipList in
+        let folder = request.uri.queryParameters["folder"].map(String.init) ?? ""
+        let query = request.uri.queryParameters["q"].map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rows = try services.db.query("SELECT id, title, path, runtime_ticks FROM items WHERE \(ProgramList.playable) ORDER BY path COLLATE NOCASE")
+        return FillerClipList(clips: rows.filter { (folder.isEmpty || ($0.string("path") ?? "").hasPrefix(folder + (folder.hasSuffix("/") ? "" : "/")))
+            && (query.isEmpty || ($0.string("title") ?? "").localizedCaseInsensitiveContains(query)) }.prefix(500).map {
+            FillerClip(id: $0.int("id")!, title: $0.string("title") ?? "", seconds: Int(($0.int64("runtime_ticks") ?? 0) / 10_000_000))
+        })
+    }
+
     api.get("library/search") { request, _ -> PickerPage in
         let query = request.uri.queryParameters
         guard let kind = query["kind"].flatMap({ EntryKind(rawValue: String($0)) }) else {
@@ -345,6 +387,10 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         return PickerPage(results: try pickerSearch(db: services.db, kind: kind, text: text, limit: limit))
     }
 }
+
+struct FillerFolderList: ResponseCodable { var folders: [String] }
+struct FillerClip: Codable, Sendable { var id: Int; var title: String; var seconds: Int }
+struct FillerClipList: ResponseCodable { var clips: [FillerClip] }
 
 func parseTime(_ text: String) -> Date? {
     if let seconds = Double(text) { return Date(timeIntervalSince1970: seconds) }

@@ -59,6 +59,8 @@ export const api = {
   appleTV: () => request("GET", "/api/settings/appletv"),
   saveAppleTV: (settings) => request("PUT", "/api/settings/appletv", settings),
   transitionClips: () => request("GET", "/api/settings/transition-clips"),
+  fillerFolders: () => request("GET", "/api/library/filler-folders"),
+  fillerClips: (folder = "", q = "") => request("GET", "/api/library/filler-clips?" + new URLSearchParams({ folder, q })),
   logoSuggestions: (id) => request("GET", `/api/channels/${id}/logo-suggestions`),
 
   ruleFields: () => request("GET", "/api/rules/fields"),

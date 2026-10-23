@@ -182,6 +182,34 @@ let migrations: [String] = [
     ALTER TABLE video_groups ADD COLUMN provider_id TEXT;
     ALTER TABLE collections ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
     """,
+    // 5: Programmed schedules, filler and playout cuts (M6). Existing channels stay Simple.
+    """
+    ALTER TABLE channels ADD COLUMN programming TEXT NOT NULL DEFAULT '{}';
+    CREATE TABLE airings_m6 (
+        id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        start INTEGER NOT NULL,
+        end INTEGER NOT NULL,
+        item_id INTEGER REFERENCES items(id),
+        seq_index INTEGER NOT NULL,
+        seq_day TEXT,
+        airing_kind TEXT NOT NULL DEFAULT 'program',
+        in_point REAL NOT NULL DEFAULT 0,
+        out_point REAL,
+        guide_group TEXT,
+        guide_title TEXT,
+        guide_hidden INTEGER NOT NULL DEFAULT 0,
+        loop INTEGER NOT NULL DEFAULT 0,
+        cursor TEXT
+    );
+    INSERT INTO airings_m6 (id, channel_id, start, end, item_id, seq_index, seq_day)
+      SELECT id, channel_id, start, end, item_id, seq_index, seq_day FROM airings;
+    DROP TABLE airings;
+    ALTER TABLE airings_m6 RENAME TO airings;
+    CREATE INDEX airings_channel_start ON airings(channel_id, start);
+    CREATE INDEX airings_window ON airings(end, start);
+    CREATE INDEX airings_guide_group ON airings(channel_id, guide_group);
+    """,
 ]
 
 extension Database {

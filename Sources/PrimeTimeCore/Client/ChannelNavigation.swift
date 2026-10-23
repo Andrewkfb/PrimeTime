@@ -75,10 +75,10 @@ public struct WatchedTracker: Sendable, Equatable {
 
     /// Playback of `airing` began at `position` (a wall-clock time on the channel's schedule).
     public mutating func began(_ airing: Airing, at position: Date) {
-        if position.timeIntervalSince(airing.start) <= Self.startWindow { fromStart.insert(airing.id) }
+        if airing.isCompleteProgram && position.timeIntervalSince(airing.start) <= Self.startWindow { fromStart.insert(airing.id) }
     }
 
-    public mutating func startedOver(_ airing: Airing) { fromStart.insert(airing.id) }
+    public mutating func startedOver(_ airing: Airing) { if airing.isCompleteProgram { fromStart.insert(airing.id) } }
 
     public func isWatchingFromStart(_ airing: Airing) -> Bool { fromStart.contains(airing.id) }
 

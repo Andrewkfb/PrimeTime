@@ -94,11 +94,21 @@ public struct Airing: Codable, Sendable, Equatable {
     public var imageURL: String?
     /// The Jellyfin direct-play URL; play it from `now - start`.
     public var streamURL: String?
+    /// program, filler, fallback, live or offAir. nil is a program from an older server.
+    public var airingKind: String?
+    /// Seconds within the source file. nil inPoint is zero; nil outPoint is the natural end.
+    public var inPoint: Double?
+    public var outPoint: Double?
+    public var loop: Bool?
+    public var guideGroup: String?
+    public var guideTitle: String?
+    public var guideHidden: Bool?
 
     public init(id: Int, channelID: Int, start: Date, end: Date, itemID: Int, kind: String, title: String,
                 subtitle: String? = nil, seriesTitle: String? = nil, seasonNumber: Int? = nil, episodeNumber: Int? = nil,
                 year: Int? = nil, officialRating: String? = nil, overview: String? = nil, imageURL: String? = nil,
-                streamURL: String? = nil) {
+                streamURL: String? = nil, airingKind: String? = nil, inPoint: Double? = nil, outPoint: Double? = nil,
+                loop: Bool? = nil, guideGroup: String? = nil, guideTitle: String? = nil, guideHidden: Bool? = nil) {
         self.id = id
         self.channelID = channelID
         self.start = start
@@ -115,7 +125,18 @@ public struct Airing: Codable, Sendable, Equatable {
         self.overview = overview
         self.imageURL = imageURL
         self.streamURL = streamURL
+        self.airingKind = airingKind; self.inPoint = inPoint; self.outPoint = outPoint; self.loop = loop
+        self.guideGroup = guideGroup; self.guideTitle = guideTitle; self.guideHidden = guideHidden
     }
+
+    public func mediaOffset(at date: Date) -> Double {
+        let offset = max(0, date.timeIntervalSince(start))
+        let point = inPoint ?? 0
+        if loop == true, let end = outPoint, end > point { return point + offset.truncatingRemainder(dividingBy: end - point) }
+        return point + offset
+    }
+
+    public var isCompleteProgram: Bool { (airingKind ?? "program") == "program" && (inPoint ?? 0) == 0 && outPoint == nil }
 }
 
 public struct GuideChannel: Codable, Sendable, Equatable {

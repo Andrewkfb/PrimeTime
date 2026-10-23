@@ -66,10 +66,11 @@ struct APIClient: Sendable {
     }
 
     /// Airings between two times for channel numbers `numbers` (inclusive).
-    func guide(from: Date, to: Date, numbers: ClosedRange<Int>) async throws -> GuideResponse {
+    func guide(from: Date, to: Date, numbers: ClosedRange<Int>, raw: Bool = false) async throws -> GuideResponse {
         try await get("api/guide", query: [
             "from": String(Int(from.timeIntervalSince1970)), "to": String(Int(to.timeIntervalSince1970)),
             "numbers": "\(numbers.lowerBound)-\(numbers.upperBound)",
+            "raw": raw ? "1" : "0",
         ])
     }
 

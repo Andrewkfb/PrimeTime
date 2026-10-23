@@ -59,8 +59,11 @@ final class LivePlayer {
     private var watched = WatchedTracker()
     private var generation = 0
     private var pausedAt: Date?
+    private var loopPosition: Date?
+    private var loopClock: Date?
     private var retry: Task<Void, Never>?
     private var extending = false
+    private var preparingNext: ObjectIdentifier?
     /// An airing is loading and seeking; the clock leaves the queue alone until it's done.
     private var loading = false
     @ObservationIgnored private var observers: [Any] = []
@@ -138,7 +141,7 @@ final class LivePlayer {
             let now = Date()
             // From local midnight: rewinding reaches back into today's playout.
             let guide = try await api.guide(from: Calendar.current.startOfDay(for: now), to: now.addingTimeInterval(4 * 3600),
-                                            numbers: channel.number...channel.number)
+                                            numbers: channel.number...channel.number, raw: true)
             guard run == generation else { return }
             timeline = ChannelTimeline(guide.channels.first { $0.channel.id == channel.id }?.airings ?? [])
             await play(at: target, run: run)
@@ -164,6 +167,12 @@ final class LivePlayer {
             return
         }
         clearQueue()
+        if airing.airingKind == "offAir" {
+            current = airing
+            status = .offAir(next: timeline.next(after: airing))
+            schedule(after: max(1, airing.end.timeIntervalSince(aim)), run: run) { $0.restart(at: target == nil ? nil : airing.end, status: .tuning) }
+            return
+        }
         guard let item = makeItem(airing) else {
             failed(airing, message: "The airing has no stream URL.", run: run)
             return
@@ -180,11 +189,12 @@ final class LivePlayer {
         guard run == generation else { return }
         // Live is measured after loading, so the time it took isn't lost.
         let start = target ?? Date()
-        let offset = max(0, start.timeIntervalSince(airing.start))
+        let offset = airing.mediaOffset(at: start)
         let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
         _ = await player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
         guard run == generation else { return }
         current = airing
+        configureLoop(airing, at: start)
         position = start
         pausedAt = isPaused ? start : nil
         watched.began(airing, at: start)
@@ -202,6 +212,7 @@ final class LivePlayer {
         if isPaused {
             isPaused = false
             pausedAt = nil
+            if let current, current.loop == true { configureLoop(current, at: position ?? current.start) }
             player.play()
         } else {
             isPaused = true
@@ -246,9 +257,10 @@ final class LivePlayer {
         if live { target = now }
         if target >= current.start, target < current.end {
             let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
-            player.seek(to: CMTime(seconds: target.timeIntervalSince(current.start), preferredTimescale: 600),
+            player.seek(to: CMTime(seconds: current.mediaOffset(at: target), preferredTimescale: 600),
                         toleranceBefore: tolerance, toleranceAfter: tolerance)
             position = target
+            if current.loop == true { configureLoop(current, at: target) }
             if isPaused { pausedAt = target } else { player.play() }
             if live, isPaused { togglePause() }
             tick()
@@ -267,6 +279,7 @@ final class LivePlayer {
         guard let text = airing.streamURL, let url = URL(string: text) else { return nil }
         let item = AVPlayerItem(asset: AVURLAsset(url: url))
         item.preferredForwardBufferDuration = 8
+        if let outPoint = airing.outPoint { item.forwardPlaybackEndTime = CMTime(seconds: outPoint, preferredTimescale: 600) }
         airings[ObjectIdentifier(item)] = airing
         return item
     }
@@ -275,15 +288,29 @@ final class LivePlayer {
         player.pause()
         player.removeAllItems()
         airings = [:]
+        preparingNext = nil
         hasPicture = false
+        loopPosition = nil; loopClock = nil
+        player.actionAtItemEnd = .advance
     }
 
     /// Keeps the next airing queued so the handoff is seamless, fetching more of the schedule when needed.
     private func topUpQueue() {
         let items = player.items()
-        guard items.count < 2, let last = items.last, let airing = airings[ObjectIdentifier(last)] else { return }
+        guard preparingNext == nil, items.count < 2, let last = items.last, let airing = airings[ObjectIdentifier(last)] else { return }
         if let next = timeline.next(after: airing) {
-            if let item = makeItem(next) { player.insert(item, after: last) }
+            if let item = makeItem(next) {
+                if let point = next.inPoint, point > 0 {
+                    let run = generation, id = ObjectIdentifier(item)
+                    preparingNext = id
+                    Task {
+                        defer { if preparingNext == id { preparingNext = nil } }
+                        _ = await item.seek(to: CMTime(seconds: point, preferredTimescale: 600))
+                        guard run == generation, player.items().last === last, player.canInsert(item, after: last) else { return }
+                        player.insert(item, after: last)
+                    }
+                } else { player.insert(item, after: last) }
+            }
         } else {
             extendTimeline()
         }
@@ -296,7 +323,7 @@ final class LivePlayer {
         Task {
             defer { extending = false }
             guard let guide = try? await api.guide(from: last.start, to: max(last.end, Date()).addingTimeInterval(4 * 3600),
-                                                   numbers: channel.number...channel.number),
+                                                   numbers: channel.number...channel.number, raw: true),
                   run == generation else { return }
             timeline.merge(guide.channels.first { $0.channel.id == channel.id }?.airings ?? [])
             topUpQueue()
@@ -318,9 +345,17 @@ final class LivePlayer {
         if airing.id != current?.id { advanced(to: airing) }
         if let pausedAt {
             position = pausedAt
+        } else if airing.loop == true, let loopPosition, let loopClock {
+            position = loopPosition.addingTimeInterval(clock.timeIntervalSince(loopClock))
+            if position! >= airing.end {
+                player.actionAtItemEnd = .advance
+                if player.items().count > 1 { player.advanceToNextItem(); if let next = player.currentItem.flatMap({ airings[ObjectIdentifier($0)] }) { advanced(to: next) } }
+                else { restart(at: isBehindLive ? airing.end : nil, status: .tuning) }
+                return
+            }
         } else {
             let seconds = item.currentTime().seconds
-            if seconds.isFinite { position = airing.start.addingTimeInterval(seconds) }
+            if seconds.isFinite { position = airing.start.addingTimeInterval(seconds - (airing.inPoint ?? 0)) }
         }
         hasPicture = player.timeControlStatus == .playing || (isPaused && item.status == .readyToPlay)
     }
@@ -328,20 +363,34 @@ final class LivePlayer {
     /// The queue moved on to the next airing.
     private func advanced(to airing: Airing) {
         current = airing
+        configureLoop(airing, at: airing.start)
         watched.began(airing, at: airing.start)
         topUpQueue()
         onAiringChanged?(airing)
         updateNowPlaying()
         // Back-to-back files drift from the clock only if a runtime was wrong; correct big drifts at live.
         if !isBehindLive, let seconds = player.currentItem?.currentTime().seconds, seconds.isFinite {
-            let drift = Date().timeIntervalSince(airing.start) - seconds
+            let drift = Date().timeIntervalSince(airing.start) - (seconds - (airing.inPoint ?? 0))
             if abs(drift) > 10 { seek(to: Date()) }
         }
     }
 
     private func itemEnded(_ id: ObjectIdentifier?) {
         guard let id, let airing = airings[id] else { return }
+        if airing.loop == true, current?.id == airing.id {
+            if (position ?? Date()) < airing.end {
+                player.seek(to: CMTime(seconds: airing.inPoint ?? 0, preferredTimescale: 600))
+                if !isPaused { player.play() }
+            }
+            return
+        }
         if watched.finished(airing) { onWatched?(airing) }
+    }
+
+    private func configureLoop(_ airing: Airing, at position: Date) {
+        player.actionAtItemEnd = airing.loop == true ? .none : .advance
+        loopPosition = airing.loop == true ? position : nil
+        loopClock = airing.loop == true ? Date() : nil
     }
 
     private func itemFailed(_ id: ObjectIdentifier?, message: String) {

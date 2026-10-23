@@ -197,7 +197,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .spacer { flex: 1; }
 .page-head .meta { margin: 0; }
 .page-head select { border: 1px solid var(--border); background: var(--surface); border-radius: 6px; padding: 6px 10px; }
-.channels-layout { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
+.channels-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; align-items: start; }
 .channel-sidebar { display: flex; flex-direction: column; gap: 8px; position: sticky; top: 16px; max-height: calc(100vh - 32px); }
 .channel-sidebar input, .channel-sidebar select, .field input, .field select, .field-row > input, .settings-list input, .settings-grid select {
   border: 1px solid var(--border); background: var(--surface); border-radius: 6px; padding: 6px 10px; min-width: 0; }
@@ -292,7 +292,7 @@ button.chip { border: 0; cursor: pointer; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: center; margin: 10px 0; max-width: 560px; }
 
 @media (max-width: 1100px) {
-  .channel-editor { grid-template-columns: 1fr; }
+  .channel-editor { grid-template-columns: minmax(0, 1fr); }
   .upnext { position: static; }
 }
 @media (max-width: 760px) {
@@ -430,4 +430,25 @@ tbody tr.picked { background: var(--surface-2); }
   .rule-value { grid-column: 1 / -1; grid-row: 3; }
   .batch-row { grid-template-columns: 1fr 1fr 32px; }
   .batch-row input { grid-column: 1 / -1; grid-row: 2; }
+}
+/* Programmed schedules keep their summaries visible and their editing fields inline. */
+.template-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
+.template-editor { border-top: 1px solid var(--line, #363640); padding-top: 16px; }
+.slot-list { padding-left: 25px; margin: 16px 0; }
+.slot-list > li { margin-bottom: 12px; }
+.slot-list details, #filler-settings { border: 1px solid var(--line, #363640); border-radius: 10px; }
+.slot-list summary, #filler-settings > summary { padding: 14px; cursor: pointer; line-height: 1.55; }
+.slot-fields { padding: 0 14px 14px; display: grid; gap: 12px; }
+.slot-fields .field-row { flex-wrap: wrap; align-items: end; }
+.slot-fields .field { min-width: 155px; flex: 1; }
+.slot-fields select { max-width: 100%; }
+#filler-settings { margin-top: 22px; }
+[hidden] { display: none !important; }
+
+.template-editor > .field-row > .field { min-width: 160px; }
+
+@media (max-width: 1000px) {
+  .channels-layout { grid-template-columns: minmax(0, 1fr); }
+  .channel-sidebar { position: static; max-height: none; }
+  .channel-list { max-height: 180px; }
 }

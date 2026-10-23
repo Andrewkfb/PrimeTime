@@ -38,8 +38,11 @@ struct ProgramCandidate: Sendable, Equatable {
     var release: String
     /// A collection followed in its own order: its items stay together as one unit (Random shuffles units).
     var block: String?
+    var partKey: String?
+    var partNumber: Int?
 
-    init(itemID: Int, duration: Int, showKey: String, season: Int?, episode: Int?, release: String, block: String? = nil) {
+    init(itemID: Int, duration: Int, showKey: String, season: Int?, episode: Int?, release: String, block: String? = nil,
+         partKey: String? = nil, partNumber: Int? = nil) {
         self.itemID = itemID
         self.duration = duration
         self.showKey = showKey
@@ -47,6 +50,8 @@ struct ProgramCandidate: Sendable, Equatable {
         self.episode = episode
         self.release = release
         self.block = block
+        self.partKey = partKey
+        self.partNumber = partNumber
     }
 }
 
@@ -55,6 +60,7 @@ struct ProgramCandidate: Sendable, Equatable {
 final class ExpansionContext {
     let db: Database
     private var cached: RuleIndex?
+    private var cachedPlayable: [Row]?
 
     init(db: Database) { self.db = db }
 
@@ -63,6 +69,13 @@ final class ExpansionContext {
         let index = try RuleIndex.load(db)
         cached = index
         return index
+    }
+
+    func playableRows() throws -> [Row] {
+        if let cachedPlayable { return cachedPlayable }
+        let rows = try db.query("SELECT * FROM items WHERE kind IN ('video','movie','episode') AND \(ProgramList.playable) ORDER BY path COLLATE NOCASE, id")
+        cachedPlayable = rows
+        return rows
     }
 }
 
@@ -148,7 +161,7 @@ enum ProgramList {
             """, series)
     }
 
-    private static func candidate(_ row: Row) -> ProgramCandidate? {
+    static func candidate(_ row: Row) -> ProgramCandidate? {
         guard let id = row.int("id"), let ticks = row.int64("runtime_ticks"), ticks > 0 else { return nil }
         let kind = row.string("kind")
         let showKey: String
@@ -163,13 +176,42 @@ enum ProgramList {
         }
         let release = row.string("premiere_date") ?? row.int("year").map { String(format: "%04d-01-01", $0) }
             ?? row.string("date_added") ?? "~"
+        let part = kind == "episode" ? multipart(row.string("title") ?? "") : nil
         return ProgramCandidate(itemID: id, duration: Int((ticks + 5_000_000) / 10_000_000), showKey: showKey,
-                                season: kind == "episode" ? row.int("season_number") : nil, episode: episode, release: release)
+                                season: kind == "episode" ? row.int("season_number") : nil, episode: episode, release: release,
+                                partKey: part.map { "\(showKey):\(row.int("season_number") ?? 0):\($0.0)" }, partNumber: part?.1)
+    }
+
+    static func multipart(_ title: String) -> (String, Int)? {
+        let pattern = #"(?i)\s*[\(\[\-:]?\s*part\s+(\d+)\s*[\)\]]?\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+              let numberRange = Range(match.range(at: 1), in: title), let number = Int(title[numberRange]),
+              let suffix = Range(match.range, in: title) else { return nil }
+        let base = title[..<suffix.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return base.isEmpty ? nil : (base, number)
+    }
+
+    /// Collections remain units; related episode parts form units even when the source is shuffled.
+    static func playUnits(_ candidates: [ProgramCandidate], keepParts: Bool) -> [[ProgramCandidate]] {
+        guard keepParts else { return units(candidates) }
+        var result: [[ProgramCandidate]] = []
+        var seen = Set<Int>()
+        for unit in units(candidates) {
+            guard let first = unit.first, !seen.contains(first.itemID) else { continue }
+            let group: [ProgramCandidate]
+            if first.block == nil, let key = first.partKey {
+                group = candidates.filter { $0.block == nil && $0.partKey == key }
+                    .sorted { ($0.partNumber ?? 0, $0.itemID) < ($1.partNumber ?? 0, $1.itemID) }
+            } else { group = unit }
+            result.append(group)
+            seen.formUnion(group.map(\.itemID))
+        }
+        return result
     }
 
     /// Orders candidates for a mode. Random returns the natural order; the builder shuffles it per day.
     static func order(_ candidates: [ProgramCandidate], mode: OrderMode) -> [ProgramCandidate] {
-        let indexed = Array(candidates.enumerated())
         switch mode {
         case .custom, .random:
             return candidates

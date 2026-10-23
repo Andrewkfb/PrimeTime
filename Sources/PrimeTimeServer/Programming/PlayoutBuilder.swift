@@ -10,6 +10,14 @@ struct AiringDraft: Sendable, Equatable {
     var seqIndex: Int
     /// The local day whose shuffle it came from (Random only).
     var seqDay: String?
+    var airingKind = "program"
+    var inPoint = 0.0
+    var outPoint: Double?
+    var guideGroup: String?
+    var guideTitle: String?
+    var guideHidden = false
+    var loop = false
+    var cursor: String?
 }
 
 /// Lays programs back to back. Sequential modes cycle through one list; Random takes a fresh
@@ -20,6 +28,8 @@ struct PlayoutBuilder {
     /// Already ordered for the mode (natural order for Random).
     var programs: [ProgramCandidate]
     var calendar: Calendar
+    var keepPartsTogether = true
+    var randomStart = false
 
     static let horizon = 7 * 86_400
 
@@ -29,10 +39,10 @@ struct PlayoutBuilder {
     }
 
     func sequence(day: String?) -> [ProgramCandidate] {
-        guard mode == .random, let day else { return programs }
+        guard mode == .random, let day else { return ProgramList.playUnits(programs, keepParts: keepPartsTogether).flatMap { $0 } }
         // Shuffle units, so a collection followed in its own order moves as one block. Without blocks every
         // unit is one program and the shuffle is the same as shuffling the programs.
-        return seededShuffle(ProgramList.units(programs), seed: dailySeed(channelID: channelID, day: day)).flatMap { $0 }
+        return seededShuffle(ProgramList.playUnits(programs, keepParts: keepPartsTogether), seed: dailySeed(channelID: channelID, day: day)).flatMap { $0 }
     }
 
     /// Builds from `start` until an airing ends at or after `until`, continuing after `resume`
@@ -43,7 +53,11 @@ struct PlayoutBuilder {
         var currentDay = mode == .random ? day(of: time) : nil
         var list = sequence(day: currentDay)
         var index = 0
-        if let resume {
+        if randomStart, resume == nil {
+            let units = ProgramList.playUnits(list, keepParts: keepPartsTogether)
+            var rng = SplitMix64(seed: dailySeed(channelID: channelID, day: day(of: start)) ^ UInt64(max(0, start)))
+            index = units.prefix(rng.next(below: units.count)).reduce(0) { $0 + $1.count }
+        } else if let resume {
             if mode != .random || resume.seqDay == currentDay {
                 // Continue after the same item if it's still in the list; otherwise after the same position.
                 if let position = list.firstIndex(where: { $0.itemID == resume.itemID }) {

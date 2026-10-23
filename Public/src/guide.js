@@ -131,13 +131,13 @@ export function renderGuide(view, query) {
           ${formatRuntime((new Date(airing.end) - new Date(airing.start)) * 10_000)}</div></div></div>
       ${airing.overview ? `<p class="clamp">${h(airing.overview)}</p>` : ""}
       <div class="actions"><a class="btn" href="#/channels/${channelID}">Edit channel</a>
-        <button type="button" class="btn" id="item-details">Item details</button></div>`;
+        ${airing.itemID > 0 ? `<button type="button" class="btn" id="item-details">Item details</button>` : ""}</div>`;
     popover.hidden = false;
     const top = Math.min(window.innerHeight - popover.offsetHeight - 12, rect.bottom + 6);
     const left = Math.min(window.innerWidth - popover.offsetWidth - 12, Math.max(12, rect.left));
     popover.style.top = `${Math.max(12, top)}px`;
     popover.style.left = `${left}px`;
-    popover.querySelector("#item-details").addEventListener("click", () => {
+    popover.querySelector("#item-details")?.addEventListener("click", () => {
       popover.hidden = true;
       openDrawer(airing.kind, airing.itemID);
     });
