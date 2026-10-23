@@ -276,6 +276,7 @@ button.chip { border: 0; cursor: pointer; }
 .airing b, .airing span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .airing span { color: var(--muted); }
 .airing.live { border-color: var(--accent); }
+.airing.creator-live { border-color: #ef5757; background: rgba(190, 35, 45, 0.22); }
 .airing:hover { background: var(--border); }
 .airing.off-air { cursor: default; color: var(--muted); font-style: italic; }
 .now-line { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); z-index: 1; pointer-events: none; }

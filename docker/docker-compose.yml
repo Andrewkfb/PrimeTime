@@ -13,8 +13,23 @@ services:
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
       JELLYFIN_USER_ID: ${JELLYFIN_USER_ID:-}
       PRIMETIME_WEBHOOK_SECRET: ${PRIMETIME_WEBHOOK_SECRET:-}
+      TWITCH_CLIENT_ID: ${TWITCH_CLIENT_ID:-}
+      TWITCH_CLIENT_SECRET: ${TWITCH_CLIENT_SECRET:-}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      STREAMLINK_URL: http://streamlink:8080
     volumes:
       - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+  streamlink:
+    build: ./streamlink
+    image: primetime-streamlink:local
+    restart: unless-stopped
     security_opt:
       - no-new-privileges:true
     cap_drop:

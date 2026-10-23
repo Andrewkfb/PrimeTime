@@ -210,6 +210,12 @@ let migrations: [String] = [
     CREATE INDEX airings_window ON airings(end, start);
     CREATE INDEX airings_guide_group ON airings(channel_id, guide_group);
     """,
+    // 6: Live creator configuration. The regular airings remain the offline fallback.
+    """
+    ALTER TABLE channels ADD COLUMN live_url TEXT;
+    ALTER TABLE channels ADD COLUMN live_platform TEXT;
+    ALTER TABLE channels ADD COLUMN live_quality TEXT NOT NULL DEFAULT 'best';
+    """,
 ]
 
 extension Database {

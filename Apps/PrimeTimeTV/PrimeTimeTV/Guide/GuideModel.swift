@@ -10,7 +10,7 @@ final class GuideModel {
     static let chunkSize = 10
     static let blockLength: TimeInterval = 6 * 3600
     /// Airings are refetched after this long, so playout rebuilds show up.
-    static let maxAge: TimeInterval = 300
+    static let maxAge: TimeInterval = 60
 
     var cursor = GuideCursor(now: Date(), windowMinutes: 150)
     /// 0 is Guide, 1 is Library, 2 is Settings.

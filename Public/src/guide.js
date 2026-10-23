@@ -99,8 +99,8 @@ export function renderGuide(view, query) {
     const left = ((s - start.getTime()) / 60_000) * PX_PER_MINUTE;
     const width = Math.max(2, ((e - s) / 60_000) * PX_PER_MINUTE - 2);
     const live = new Date(a.start).getTime() <= Date.now() && new Date(a.end).getTime() > Date.now();
-    return `<button type="button" class="airing ${live ? "live" : ""}" style="left:${left}px;width:${width}px" data-airing="${a.id}" data-channel="${a.channelID}"
-      title="${h(a.title)}"><b>${h(a.title)}</b><span>${formatTime(a.start)}${a.subtitle ? " · " + h(a.subtitle) : ""}</span></button>`;
+    return `<button type="button" class="airing ${live ? "live" : ""} ${a.airingKind === "live" ? "creator-live" : ""}" style="left:${left}px;width:${width}px" data-airing="${a.id}" data-channel="${a.channelID}"
+      title="${h(a.title)}"><b>${h(a.title)}</b><span>${a.airingKind === "live" ? "Live now" : formatTime(a.start)}${a.subtitle && a.airingKind !== "live" ? " · " + h(a.subtitle) : ""}</span></button>`;
   }
 
   function placeNowLine() {
@@ -127,8 +127,7 @@ export function renderGuide(view, query) {
     popover.innerHTML = `
       <div class="popover-head">${airing.imageURL ? `<img src="${h(airing.imageURL)}?h=160" alt="">` : ""}
         <div><b>${h(airing.title)}</b>${airing.subtitle ? `<div class="meta">${h(airing.subtitle)}</div>` : ""}
-        <div class="meta">${row.channel.number} ${h(row.channel.name)} · ${formatTime(airing.start)}–${formatTime(airing.end)} ·
-          ${formatRuntime((new Date(airing.end) - new Date(airing.start)) * 10_000)}</div></div></div>
+        <div class="meta">${row.channel.number} ${h(row.channel.name)} · ${airing.airingKind === "live" ? "Live now" : `${formatTime(airing.start)}–${formatTime(airing.end)} · ${formatRuntime((new Date(airing.end) - new Date(airing.start)) * 10_000)}`}</div></div></div>
       ${airing.overview ? `<p class="clamp">${h(airing.overview)}</p>` : ""}
       <div class="actions"><a class="btn" href="#/channels/${channelID}">Edit channel</a>
         ${airing.itemID > 0 ? `<button type="button" class="btn" id="item-details">Item details</button>` : ""}</div>`;

@@ -264,6 +264,7 @@ final class AppModel {
     }
 
     private func reportProblem(_ airing: Airing, message: String) {
+        guard airing.itemID > 0 else { return }
         guard let api else { return }
         let report = PlaybackProblemReport(itemID: airing.itemID, channelID: airing.channelID, airingID: airing.id, message: message)
         Task { _ = try? await api.report(report) }
@@ -274,7 +275,9 @@ final class AppModel {
 
     var bannerActions: [BannerAction] {
         var actions: [BannerAction] = []
-        if live.status == .playing { actions.append(live.isBehindLive ? .returnToLive : .startOver) }
+        if live.status == .playing, live.current?.airingKind == "live" {
+            if live.isBehindLive { actions.append(.returnToLive) }
+        } else if live.status == .playing { actions.append(live.isBehindLive ? .returnToLive : .startOver) }
         actions += [.favorite, .guide, .keypad]
         if previousChannelNumber != nil { actions.append(.lastChannel) }
         return actions

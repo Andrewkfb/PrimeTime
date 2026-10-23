@@ -59,6 +59,13 @@ struct APIClient: Sendable {
     func health() async throws -> Health { try await get("health") }
     func jellyfinStatus() async throws -> ConnectionTest { try await get("api/library/test") }
     func channels() async throws -> ChannelList { try await get("api/channels") }
+    func now(channelID: Int) async throws -> NowResponse { try await get("api/now", query: ["id": String(channelID)]) }
+    func liveStream(channelID: Int) async throws -> URL {
+        struct Stream: Decodable { var url: String }
+        let stream: Stream = try await get("api/channels/\(channelID)/live/stream")
+        guard let url = URL(string: stream.url) else { throw APIError.invalidAddress }
+        return url
+    }
     func settings() async throws -> AppleTVSettings { try await get("api/settings/appletv") }
 
     func save(_ settings: AppleTVSettings) async throws -> AppleTVSettings {
@@ -130,6 +137,7 @@ struct APIClient: Sendable {
         guard let url = components.url else { throw APIError.invalidAddress }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if path.hasSuffix("/live/stream") { request.timeoutInterval = 25 }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
             request.httpBody = body

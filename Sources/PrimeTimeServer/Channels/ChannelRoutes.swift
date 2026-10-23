@@ -68,6 +68,10 @@ struct PickerPage: ResponseCodable {
     var results: [PickerResult]
 }
 
+extension LiveChannelStatus: ResponseEncodable {}
+
+struct LiveStreamResponse: ResponseCodable { var url: String }
+
 func channelError(_ error: Error) -> Error {
     if let error = error as? ChannelValidationError { return HTTPError(.badRequest, message: error.description) }
     return error
@@ -82,7 +86,8 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     let settings = SettingsStore(db: services.db)
 
     @Sendable func detail(_ id: Int) async throws -> ChannelDetail {
-        guard let detail = try store.detail(id: id, seedDay: await playout.today()) else { throw HTTPError(.notFound) }
+        guard var detail = try store.detail(id: id, seedDay: await playout.today()) else { throw HTTPError(.notFound) }
+        if let creator = detail.liveCreator { detail.liveStatus = await services.live?.status(channelID: id, creator: creator) ?? .checking }
         return detail
     }
 
@@ -96,6 +101,9 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
             do { return try store.create(draft, now: isoNow()) } catch { throw channelError(error) }
         }
         try await playout.rebuild(channelID: id)
+        if let creator = try store.liveCreator(channelID: id), let live = services.live {
+            Task { await live.refresh(channelID: id, creator: creator) }
+        }
         return try await detail(id).response(from: request, context: context)
     }
 
@@ -110,7 +118,23 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
             do { try store.update(id: id, draft, now: isoNow()) } catch { throw channelError(error) }
         }
         try await playout.rebuild(channelID: id)
+        if let creator = try store.liveCreator(channelID: id), let live = services.live {
+            Task { await live.refresh(channelID: id, creator: creator) }
+        }
         return try await detail(id)
+    }
+
+    api.get("channels/:id/live") { _, context -> LiveChannelStatus in
+        let id = try context.parameters.require("id", as: Int.self)
+        guard let creator = try store.liveCreator(channelID: id) else { throw HTTPError(.notFound) }
+        return LiveChannelStatus(creator: creator, status: await services.live?.status(channelID: id, creator: creator) ?? .checking)
+    }
+
+    api.get("channels/:id/live/stream") { _, context -> LiveStreamResponse in
+        let id = try context.parameters.require("id", as: Int.self)
+        guard let creator = try store.liveCreator(channelID: id), let live = services.live else { throw HTTPError(.notFound) }
+        do { return LiveStreamResponse(url: try await live.resolve(channelID: id, creator: creator).absoluteString) }
+        catch { throw HTTPError(.serviceUnavailable, message: "Live stream is unavailable. Try again shortly.") }
     }
 
     api.delete("channels/:id") { _, context -> Response in
@@ -145,7 +169,13 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let id = try context.parameters.require("id", as: Int.self)
         let count = min(50, max(1, request.uri.queryParameters["count"].flatMap { Int(String($0)) } ?? 10))
         let detail = try await detail(id)
-        return AiringList(airings: try guide.upcoming(channelID: id, after: Int(Date().timeIntervalSince1970), count: count),
+        let now = Date()
+        var airings = try guide.upcoming(channelID: id, after: Int(now.timeIntervalSince1970), count: count)
+        if let creator = detail.liveCreator, let status = await services.live?.status(channelID: id, creator: creator) {
+            airings = LiveOverlay.apply(airings, channelID: id, status: status, from: now,
+                                        to: now.addingTimeInterval(86_400), now: now)
+        }
+        return AiringList(airings: airings,
                           randomSeed: detail.randomSeed)
     }
 
@@ -281,8 +311,18 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         channels = Array(channels.dropFirst(offset).prefix(limit))
         let airings = try guide.airings(channelIDs: channels.map(\.id), from: Int(from.timeIntervalSince1970),
                                         to: Int(to.timeIntervalSince1970), merged: query["raw"] != "1")
+        var shown = airings
+        if let live = services.live {
+            for channel in channels {
+                if let creator = try store.liveCreator(channelID: channel.id) {
+                    let status = await live.status(channelID: channel.id, creator: creator)
+                    shown[channel.id] = LiveOverlay.apply(airings[channel.id] ?? [], channelID: channel.id,
+                                                          status: status, from: from, to: to, now: now)
+                }
+            }
+        }
         return GuideResponse(from: from, to: to, totalChannels: total,
-                             channels: channels.map { GuideChannel(channel: $0, airings: airings[$0.id] ?? []) })
+                             channels: channels.map { GuideChannel(channel: $0, airings: shown[$0.id] ?? []) })
     }
 
     api.get("now") { request, _ -> NowResponse in
@@ -298,6 +338,14 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         }
         guard let channel else { throw HTTPError(.notFound) }
         let now = Int(Date().timeIntervalSince1970)
+        if let creator = try store.liveCreator(channelID: channel.id),
+           let status = await services.live?.status(channelID: channel.id, creator: creator), status.state == "live" {
+            let liveAiring = LiveOverlay.apply([], channelID: channel.id, status: status,
+                                               from: Date(timeIntervalSince1970: Double(now)),
+                                               to: Date(timeIntervalSince1970: Double(now + 14_400)),
+                                               now: Date(timeIntervalSince1970: Double(now))).first
+            return NowResponse(channel: channel, current: liveAiring, next: nil)
+        }
         let upcoming = try guide.upcoming(channelID: channel.id, after: now, count: 2)
         let current = upcoming.first.flatMap { $0.start.timeIntervalSince1970 <= Double(now) ? $0 : nil }
         return NowResponse(channel: channel, current: current, next: current == nil ? upcoming.first : upcoming.dropFirst().first)

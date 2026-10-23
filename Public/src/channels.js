@@ -36,8 +36,14 @@ function draftBody(d) {
   return {
     name: d.name, number: d.number === "" ? null : Number(d.number), logoURL: d.logoURL || null, favorite: d.favorite,
     orderMode: d.orderMode, groupIDs: d.groupIDs, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder,
-    programming: d.programming,
+    programming: d.programming, liveCreator: d.source === "live" ? {
+      url: d.liveURL.trim(), platform: livePlatform(d.liveURL), quality: d.liveQuality,
+    } : null,
   };
+}
+
+function livePlatform(url) {
+  return /^@|^UC|youtube\.com/i.test(url.trim()) || /youtube\.com/i.test(url) ? "youtube" : "twitch";
 }
 
 function fromDetail(detail) {
@@ -47,6 +53,8 @@ function fromDetail(detail) {
     orderMode: c.orderMode, groupIDs: [...c.groupIDs], entries: detail.entries.map((e) => ({ ...e })),
     followCollectionOrder: detail.followCollectionOrder !== false,
     programming: detail.programming || defaultProgramming(),
+    source: detail.liveCreator ? "live" : "library", liveURL: detail.liveCreator?.url || "",
+    liveQuality: detail.liveCreator?.quality || "best", liveStatus: detail.liveStatus || null,
     hasUploadedLogo: detail.hasUploadedLogo, logo: c.logoURL, randomSeed: detail.randomSeed, dirty: false,
     saved: null,
   };
@@ -56,7 +64,7 @@ export function renderChannels(view, sub, query) {
   const state = {
     channels: [], groups: [], filter: query.get("group") || "all", search: "",
     selected: sub[0] === "new" ? "new" : sub[0] ? Number(sub[0]) : null,
-    previewTimer: null, disposed: false, confirmDelete: false, dragIndex: null, previewDate: "", previewRun: 0,
+    previewTimer: null, liveTimer: null, disposed: false, confirmDelete: false, dragIndex: null, previewDate: "", previewRun: 0,
   };
 
   view.innerHTML = `
@@ -138,7 +146,8 @@ export function renderChannels(view, sub, query) {
         const highest = Math.max(100, ...state.channels.map((c) => c.number));
         drafts.set("new", { id: null, name: "", number: String(Math.min(999, highest + 1)), logoURL: "", favorite: false,
           orderMode: "custom", groupIDs: state.filter !== "all" && state.filter !== "favorites" ? [Number(state.filter)] : [],
-          entries: [], followCollectionOrder: true, programming: defaultProgramming(), hasUploadedLogo: false, logo: null, dirty: true, saved: null });
+          entries: [], followCollectionOrder: true, programming: defaultProgramming(), source: "library", liveURL: "", liveQuality: "best",
+          liveStatus: null, hasUploadedLogo: false, logo: null, dirty: true, saved: null });
       }
       renderEditor();
       return;
@@ -165,6 +174,7 @@ export function renderChannels(view, sub, query) {
     const d = current();
     d.dirty = d.id == null || JSON.stringify(draftBody(d)) !== d.saved;
     renderStatus();
+    renderLiveStatus();
     renderList();
     schedulePreview();
   }
@@ -175,6 +185,7 @@ export function renderChannels(view, sub, query) {
     if (!Number.isInteger(number) || number < 1 || number > 999) return "Channel numbers run from 1 to 999.";
     const clash = state.channels.find((c) => c.number === number && c.id !== d.id);
     if (clash) return `Channel ${number} is already ${clash.name}.`;
+    if (d.source === "live" && !d.liveURL.trim()) return "Enter the creator's Twitch or YouTube URL or @handle.";
     return null;
   }
 
@@ -203,7 +214,23 @@ export function renderChannels(view, sub, query) {
         </div>
 
         <section class="panel">
-          <h2>Content</h2>
+          <h2>Source</h2>
+          <div class="field-row">
+            <label class="field"><span>Channel source</span><select id="f-source"><option value="library" ${d.source === "library" ? "selected" : ""}>Library</option><option value="live" ${d.source === "live" ? "selected" : ""}>Live creator</option></select></label>
+          </div>
+          <div id="live-fields" ${d.source === "live" ? "" : "hidden"}>
+            <div class="field-row">
+              <label class="field grow"><span>Creator URL or @handle</span><input id="f-live-url" value="${h(d.liveURL)}" placeholder="https://www.twitch.tv/name or @youtubehandle"></label>
+              <label class="field"><span>Stream quality</span><select id="f-live-quality"><option value="best" ${d.liveQuality === "best" ? "selected" : ""}>Best</option><option value="1080p" ${d.liveQuality === "1080p" ? "selected" : ""}>1080p</option><option value="720p" ${d.liveQuality === "720p" ? "selected" : ""}>720p</option></select></label>
+            </div>
+            <p class="meta" id="live-platform">${d.liveURL.trim() ? `Platform: ${livePlatform(d.liveURL) === "youtube" ? "YouTube" : "Twitch"}` : "Paste a creator URL to detect its platform."}</p>
+            <p class="meta" id="live-status"></p>
+            <p class="meta">The schedule below plays whenever this creator is offline.</p>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>${d.source === "live" ? "Fallback content" : "Content"}</h2>
           <div class="field-row">
             <label class="field" id="simple-order" ${d.programming.mode === "programmed" ? "hidden" : ""}><span>Order</span><select id="f-order">${ORDER_MODES.map(([v, l]) => `<option value="${v}" ${v === d.orderMode ? "selected" : ""}>${h(l)}</option>`).join("")}</select></label>
             <p class="meta grow" id="order-help">${d.programming.mode === "programmed" ? "Slot sources come from this content. Each slot has its own order." : h(ORDER_MODES.find(([v]) => v === d.orderMode)?.[2] || "")}</p>
@@ -262,6 +289,14 @@ export function renderChannels(view, sub, query) {
       markDirty();
     });
     bind("#f-logo", "input", (e) => { d.logoURL = e.target.value.trim(); markDirty(); });
+    bind("#f-source", "change", (e) => { d.source = e.target.value; d.liveStatus = null; renderEditor(); markDirty(); });
+    bind("#f-live-url", "input", (e) => {
+      d.liveURL = e.target.value; d.liveStatus = null;
+      editor.querySelector("#live-platform").textContent = d.liveURL.trim()
+        ? `Platform: ${livePlatform(d.liveURL) === "youtube" ? "YouTube" : "Twitch"}` : "Paste a creator URL to detect its platform.";
+      markDirty();
+    });
+    bind("#f-live-quality", "change", (e) => { d.liveQuality = e.target.value; markDirty(); });
     bind("#f-upload", "change", uploadLogo);
     bind("#remove-logo", "click", removeLogo);
     bind("#save", "click", save);
@@ -279,8 +314,29 @@ export function renderChannels(view, sub, query) {
     renderGroups();
     renderEntries();
     renderStatus();
+    renderLiveStatus();
+    clearInterval(state.liveTimer);
+    if (d.id && d.source === "live") state.liveTimer = setInterval(refreshLiveStatus, 30_000);
     mountProgramming();
     loadUpNext();
+  }
+
+  function renderLiveStatus() {
+    const d = current();
+    const el = document.getElementById("live-status");
+    if (!el) return;
+    const s = d.liveStatus;
+    if (!d.id || d.dirty) { el.textContent = "Save to check live status."; return; }
+    el.textContent = s ? `${s.state === "live" ? "🔴 Live now" : s.state === "offline" ? "Offline" : s.state === "checking" ? "Checking…" : "Status unavailable"}${s.title ? ` · ${s.title}` : ""}${s.checkedAt ? ` · checked ${formatTime(s.checkedAt)}` : ""}${s.message ? ` · ${s.message}` : ""}` : "Checking…";
+  }
+
+  async function refreshLiveStatus() {
+    const d = current();
+    if (!d?.id || d.source !== "live" || d.dirty) return;
+    try {
+      const result = await api.liveStatus(d.id);
+      if (current() === d && !d.dirty) { d.liveStatus = result.status; renderLiveStatus(); }
+    } catch { /* the next poll will retry */ }
   }
 
   function mountProgramming() {
@@ -457,7 +513,7 @@ export function renderChannels(view, sub, query) {
           const live = new Date(a.start).getTime() <= now && new Date(a.end).getTime() > now;
           return `<li class="${live ? "live" : ""}"><span class="time">${live ? "Now" : formatTime(a.start)}</span>
             <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}${a.airingKind && a.airingKind !== "program" ? `<span class="badge">${h(a.airingKind)}</span>` : ""}${a.outPoint != null && !a.loop ? `<span class="meta">Trimmed to ${a.outPoint}s</span>` : ""}${a.loop ? `<span class="meta">Looped to fill the gap</span>` : ""}</span>
-            <span class="meta">${formatRuntime((new Date(a.end) - new Date(a.start)) * 10_000)}</span></li>`;
+            <span class="meta">${a.airingKind === "live" ? "Live now" : formatRuntime((new Date(a.end) - new Date(a.start)) * 10_000)}</span></li>`;
         }).join("")}</ol>` : `<p class="meta">Nothing to schedule. Add content that can play.</p>`}`;
     } catch (error) {
       if (run === state.previewRun) el.innerHTML = `<p class="meta">${h(error.message)}</p>`;
@@ -485,6 +541,7 @@ export function renderChannels(view, sub, query) {
       renderFilter();
       renderList();
       renderEditor();
+      setTimeout(refreshLiveStatus, 2000);
     } catch (error) {
       toast(error.message);
       renderStatus();
@@ -597,6 +654,7 @@ export function renderChannels(view, sub, query) {
   return () => {
     state.disposed = true;
     clearTimeout(state.previewTimer);
+    clearInterval(state.liveTimer);
     closeModal();
   };
 }

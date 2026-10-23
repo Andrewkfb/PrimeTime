@@ -14,10 +14,11 @@ struct ChannelDraft: Codable, Sendable, Equatable {
     /// Each collection plays in its own order as one block (on by default).
     var followCollectionOrder = true
     var programming = ChannelProgramming()
+    var liveCreator: LiveCreator?
 
     init(name: String, number: Int? = nil, logoURL: String? = nil, favorite: Bool = false, orderMode: OrderMode = .custom,
          groupIDs: [Int] = [], entries: [ChannelEntry] = [], followCollectionOrder: Bool = true,
-         programming: ChannelProgramming = ChannelProgramming()) {
+         programming: ChannelProgramming = ChannelProgramming(), liveCreator: LiveCreator? = nil) {
         self.name = name
         self.number = number
         self.logoURL = logoURL
@@ -27,6 +28,7 @@ struct ChannelDraft: Codable, Sendable, Equatable {
         self.entries = entries
         self.followCollectionOrder = followCollectionOrder
         self.programming = programming
+        self.liveCreator = liveCreator
     }
 
     // Only the name is required; everything else has a default.
@@ -40,7 +42,8 @@ struct ChannelDraft: Codable, Sendable, Equatable {
                   groupIDs: try container.decodeIfPresent([Int].self, forKey: .groupIDs) ?? [],
                   entries: try container.decodeIfPresent([ChannelEntry].self, forKey: .entries) ?? [],
                   followCollectionOrder: try container.decodeIfPresent(Bool.self, forKey: .followCollectionOrder) ?? true,
-                  programming: try container.decodeIfPresent(ChannelProgramming.self, forKey: .programming) ?? ChannelProgramming())
+                  programming: try container.decodeIfPresent(ChannelProgramming.self, forKey: .programming) ?? ChannelProgramming(),
+                  liveCreator: try container.decodeIfPresent(LiveCreator.self, forKey: .liveCreator))
     }
 }
 
@@ -68,6 +71,8 @@ struct ChannelDetail: ResponseCodable, Sendable {
     /// Today's shuffle seed, for Random channels.
     var randomSeed: String?
     var programming: ChannelProgramming
+    var liveCreator: LiveCreator?
+    var liveStatus: LiveStatus?
 }
 
 struct ChannelValidationError: Error, CustomStringConvertible {
@@ -139,7 +144,22 @@ struct ChannelStore {
             entries: try entries(channelID: id).map { try describe($0, follow: row.bool("follow_collection_order") ?? true) },
             followCollectionOrder: row.bool("follow_collection_order") ?? true,
             randomSeed: channel.orderMode == .random ? seedDay.map { String(dailySeed(channelID: id, day: $0), radix: 16) } : nil,
-            programming: try programming(row))
+            programming: try programming(row), liveCreator: liveCreator(row), liveStatus: nil)
+    }
+
+    func liveCreator(channelID: Int) throws -> LiveCreator? {
+        try db.query("SELECT live_url, live_quality FROM channels WHERE id = ?", channelID).first.flatMap(liveCreator)
+    }
+
+    private func liveCreator(_ row: Row) -> LiveCreator? {
+        guard let url = row.string("live_url"), !url.isEmpty else { return nil }
+        return try? LiveCreator(url: url, quality: LiveQuality(rawValue: row.string("live_quality") ?? "best") ?? .best)
+    }
+
+    func liveChannels() throws -> [(Int, LiveCreator)] {
+        try db.query("SELECT id, live_url, live_quality FROM channels WHERE live_url IS NOT NULL").compactMap { row in
+            liveCreator(row).map { (row.int("id")!, $0) }
+        }
     }
 
     private func programming(_ row: Row) throws -> ChannelProgramming {
@@ -255,6 +275,12 @@ struct ChannelStore {
                 throw ChannelValidationError(description: "Smart Rule: \(error.message)")
             }
         }
+        if let creator = draft.liveCreator {
+            draft.liveCreator = try LiveCreator(url: creator.url, quality: creator.quality)
+            guard draft.liveCreator?.platform == creator.platform else {
+                throw ChannelValidationError(description: "The creator URL and platform do not match.")
+            }
+        }
         try draft.programming.validate(entries: draft.entries, simpleOrder: draft.orderMode)
         return draft
     }
@@ -262,10 +288,11 @@ struct ChannelStore {
     func create(_ draft: ChannelDraft, now: String) throws -> Int {
         let draft = try validate(draft, id: nil)
         try db.run("""
-            INSERT INTO channels (number, name, logo_url, order_mode, favorite, follow_collection_order, created_at, updated_at, programming)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO channels (number, name, logo_url, order_mode, favorite, follow_collection_order, created_at, updated_at, programming, live_url, live_platform, live_quality)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now, now,
-            String(decoding: try JSONEncoder().encode(draft.programming), as: UTF8.self))
+            String(decoding: try JSONEncoder().encode(draft.programming), as: UTF8.self), draft.liveCreator?.url,
+            draft.liveCreator?.platform.rawValue, draft.liveCreator?.quality.rawValue ?? "best")
         let id = Int(db.lastInsertRowID)
         try writeRelations(id: id, draft: draft)
         return id
@@ -275,9 +302,10 @@ struct ChannelStore {
         let draft = try validate(draft, id: id)
         let changed = try db.run("""
             UPDATE channels SET number = ?, name = ?, logo_url = ?, order_mode = ?, favorite = ?, follow_collection_order = ?,
-              updated_at = ?, programming = ? WHERE id = ?
+              updated_at = ?, programming = ?, live_url = ?, live_platform = ?, live_quality = ? WHERE id = ?
             """, draft.number!, draft.name, draft.logoURL, draft.orderMode.rawValue, draft.favorite, draft.followCollectionOrder, now,
-            String(decoding: try JSONEncoder().encode(draft.programming), as: UTF8.self), id)
+            String(decoding: try JSONEncoder().encode(draft.programming), as: UTF8.self), draft.liveCreator?.url,
+            draft.liveCreator?.platform.rawValue, draft.liveCreator?.quality.rawValue ?? "best", id)
         guard changed == 1 else { throw HTTPError(.notFound) }
         try writeRelations(id: id, draft: draft)
     }
@@ -309,7 +337,8 @@ struct ChannelStore {
                             favorite: row.bool("favorite") ?? false,
                             orderMode: OrderMode(rawValue: row.string("order_mode") ?? "") ?? .custom,
                             groupIDs: groups, entries: try entries(channelID: id),
-                            followCollectionOrder: row.bool("follow_collection_order") ?? true, programming: try programming(row))
+                            followCollectionOrder: row.bool("follow_collection_order") ?? true, programming: try programming(row),
+                            liveCreator: liveCreator(row))
     }
 
     func setFavorite(id: Int, _ favorite: Bool, now: String) throws -> Bool {

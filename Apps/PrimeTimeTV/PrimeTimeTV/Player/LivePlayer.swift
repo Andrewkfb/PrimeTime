@@ -66,6 +66,8 @@ final class LivePlayer {
     private var preparingNext: ObjectIdentifier?
     /// An airing is loading and seeking; the clock leaves the queue alone until it's done.
     private var loading = false
+    private var lastLiveCheck = Date.distantPast
+    private var checkingLive = false
     @ObservationIgnored private var observers: [Any] = []
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var keyValueObservations: [NSKeyValueObservation] = []
@@ -173,6 +175,30 @@ final class LivePlayer {
             schedule(after: max(1, airing.end.timeIntervalSince(aim)), run: run) { $0.restart(at: target == nil ? nil : airing.end, status: .tuning) }
             return
         }
+        if airing.airingKind == "live" {
+            guard let api, let channel else { return }
+            do {
+                // Streamlink URLs expire, so resolve on each tune instead of storing one in the guide.
+                let url = try await api.liveStream(channelID: channel.id)
+                guard run == generation else { return }
+                let item = AVPlayerItem(asset: AVURLAsset(url: url))
+                item.preferredForwardBufferDuration = 8
+                airings[ObjectIdentifier(item)] = airing
+                player.insert(item, after: nil)
+                current = airing
+                position = Date()
+                pausedAt = nil
+                isPaused = false
+                status = .playing
+                player.play()
+                onAiringChanged?(airing)
+                updateNowPlaying()
+            } catch {
+                guard run == generation else { return }
+                failed(airing, message: "The live stream could not be opened.", run: run)
+            }
+            return
+        }
         guard let item = makeItem(airing) else {
             failed(airing, message: "The airing has no stream URL.", run: run)
             return
@@ -225,12 +251,22 @@ final class LivePlayer {
 
     /// Moves the play position by `seconds` (−10 or +30 from the remote), within today's playout and never past live.
     func skip(by seconds: TimeInterval) {
+        if current?.airingKind == "live" {
+            guard let range = player.currentItem?.seekableTimeRanges.last?.timeRangeValue else { return }
+            let current = player.currentTime().seconds
+            let target = min(range.end.seconds, max(range.start.seconds, current + seconds))
+            guard target.isFinite else { return }
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+            position = (position ?? Date()).addingTimeInterval(target - current)
+            return
+        }
         guard let position else { return }
         seek(to: position.addingTimeInterval(seconds))
     }
 
     func startOver() {
         guard let current else { return }
+        if current.airingKind == "live" { return }
         watched.startedOver(current)
         seek(to: current.start)
     }
@@ -238,6 +274,7 @@ final class LivePlayer {
     func returnToLive() {
         isPaused = false
         pausedAt = nil
+        if current?.airingKind == "live" { restart(at: nil, status: .tuning); return }
         seek(to: Date())
     }
 
@@ -250,6 +287,7 @@ final class LivePlayer {
 
     private func seek(to requested: Date) {
         guard status == .playing, let current else { return }
+        if current.airingKind == "live" { return }
         let now = Date()
         let earliest = timeline.airings.first?.start ?? current.start
         var target = min(max(requested, earliest), now)
@@ -298,6 +336,7 @@ final class LivePlayer {
     private func topUpQueue() {
         let items = player.items()
         guard preparingNext == nil, items.count < 2, let last = items.last, let airing = airings[ObjectIdentifier(last)] else { return }
+        if airing.airingKind == "live" { return }
         if let next = timeline.next(after: airing) {
             if let item = makeItem(next) {
                 if let point = next.inPoint, point > 0 {
@@ -332,6 +371,7 @@ final class LivePlayer {
 
     private func tick() {
         clock = Date()
+        checkLiveChange()
         guard status == .playing, !loading else { return }
         guard let item = player.currentItem, let airing = airings[ObjectIdentifier(item)] else {
             // The queue ran dry (the schedule ended or a fetch failed): tune back in at live.
@@ -353,6 +393,12 @@ final class LivePlayer {
                 else { restart(at: isBehindLive ? airing.end : nil, status: .tuning) }
                 return
             }
+        } else if airing.airingKind == "live" {
+            if let pausedAt { position = pausedAt }
+            else if let range = item.seekableTimeRanges.last?.timeRangeValue,
+                    range.end.seconds.isFinite, item.currentTime().seconds.isFinite {
+                position = clock.addingTimeInterval(-max(0, range.end.seconds - item.currentTime().seconds))
+            } else { position = clock }
         } else {
             let seconds = item.currentTime().seconds
             if seconds.isFinite { position = airing.start.addingTimeInterval(seconds - (airing.inPoint ?? 0)) }
@@ -407,7 +453,21 @@ final class LivePlayer {
         current = airing
         status = .unavailable(airing)
         onProblem?(airing, message)
-        schedule(after: max(1, airing.end.timeIntervalSinceNow), run: next) { $0.restart(at: nil, status: .tuning) }
+        schedule(after: airing.airingKind == "live" ? 10 : max(1, airing.end.timeIntervalSinceNow), run: next) { $0.restart(at: nil, status: .tuning) }
+    }
+
+    private func checkLiveChange() {
+        guard let api, let channel, status != .tuning, status != .idle,
+              !checkingLive, clock.timeIntervalSince(lastLiveCheck) >= 60 else { return }
+        lastLiveCheck = clock
+        checkingLive = true
+        Task {
+            defer { checkingLive = false }
+            guard let response = try? await api.now(channelID: channel.id), self.channel?.id == channel.id else { return }
+            let serverLive = response.current?.airingKind == "live"
+            let playerLive = current?.airingKind == "live"
+            if serverLive != playerLive { restart(at: nil, status: .tuning) }
+        }
     }
 
     private func schedule(after seconds: TimeInterval, run: Int, _ action: @escaping @MainActor (LivePlayer) -> Void) {
@@ -426,11 +486,13 @@ final class LivePlayer {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: current.title,
             MPMediaItemPropertyArtist: "\(channel.number) \(channel.name)",
-            MPMediaItemPropertyPlaybackDuration: current.end.timeIntervalSince(current.start),
             MPNowPlayingInfoPropertyPlaybackRate: isPaused ? 0.0 : 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
         ]
-        if let position { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position.timeIntervalSince(current.start) }
+        if current.airingKind != "live" {
+            info[MPMediaItemPropertyPlaybackDuration] = current.end.timeIntervalSince(current.start)
+            if let position { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position.timeIntervalSince(current.start) }
+        }
         if let subtitle = current.subtitle { info[MPMediaItemPropertyAlbumTitle] = subtitle }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }

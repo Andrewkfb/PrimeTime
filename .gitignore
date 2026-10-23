@@ -10,6 +10,7 @@ dev-config/
 !.env.example
 .tools/
 dist/
+__pycache__/
 
 data/
 .claude/worktrees/

@@ -38,6 +38,7 @@ export const api = {
   channel: (id) => request("GET", `/api/channels/${id}`),
   createChannel: (draft) => request("POST", "/api/channels", draft),
   saveChannel: (id, draft) => request("PUT", `/api/channels/${id}`, draft),
+  liveStatus: (id) => request("GET", `/api/channels/${id}/live`),
   deleteChannel: (id) => request("DELETE", `/api/channels/${id}`),
   duplicateChannel: (id) => request("POST", `/api/channels/${id}/duplicate`),
   upNext: (id) => request("GET", `/api/channels/${id}/upnext?count=10`),

@@ -21,6 +21,7 @@ struct AppServices: Sendable {
     var db: Database
     var sync: LibrarySync
     var playout: PlayoutService
+    var live: LiveMonitor?
     var webhookSecret: String?
     /// fanart.tv logo suggestions; nil without FANART_API_KEY.
     var fanart: FanartClient?
@@ -31,11 +32,12 @@ struct AppServices: Sendable {
 
     init(provider: (any LibraryProvider)?, db: Database, webhookSecret: String? = nil, publicDirectory: String? = nil,
          configDirectory: String = NSTemporaryDirectory(), databasePath: String = ":memory:",
-         playout: PlayoutService? = nil) {
+         playout: PlayoutService? = nil, live: LiveMonitor? = nil) {
         self.provider = provider
         self.db = db
         let playout = playout ?? PlayoutService(db: db)
         self.playout = playout
+        self.live = live
         // A sync can add, remove or fix items; rebuild only the channels whose program list changed.
         self.sync = LibrarySync(db: db, provider: provider, afterSync: { try? await playout.refreshAll() })
         self.webhookSecret = webhookSecret
@@ -61,7 +63,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M6", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "M7", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in
@@ -115,12 +117,13 @@ enum PrimeTimeServer {
         let db = try Database(path: configuration.databasePath)
         try db.migrate()
         let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0) }
+        let live = LiveMonitor(configuration: try LiveConfiguration())
         var isDirectory: ObjCBool = false
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
         var services = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
                                    publicDirectory: hasPublic ? configuration.publicDirectory : nil,
-                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath)
+                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, live: live)
         services.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
 
         // Catch the playout up at startup, then sync daily at 3:00 AM local time (TZ) and extend every
@@ -135,6 +138,14 @@ enum PrimeTimeServer {
                 try? await Task.sleep(for: .seconds(secondsUntilNextNightlyRun()))
                 await services.sync.runFull(trigger: "schedule")
                 try? await services.playout.refreshAll()
+            }
+        }
+
+        // The monitor owns transient status only; scheduled airings remain the offline fallback.
+        Task {
+            while !Task.isCancelled {
+                if let channels = try? ChannelStore(db: db).liveChannels() { await live.poll(channels) }
+                try? await Task.sleep(for: .seconds(10))
             }
         }
 

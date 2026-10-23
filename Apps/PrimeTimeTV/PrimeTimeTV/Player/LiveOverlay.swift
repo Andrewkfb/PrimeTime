@@ -56,7 +56,8 @@ struct LiveOverlay: View {
                 ?? "Nothing is scheduled on \(live.channel?.name ?? "this channel").")
         case .unavailable(let airing):
             SlateView(title: "Can't play “\(airing.title)”",
-                      message: "PrimeTime has been told. The channel returns at \(Format.time(airing.end)).")
+                      message: airing.airingKind == "live" ? "Trying the live stream again shortly."
+                        : "PrimeTime has been told. The channel returns at \(Format.time(airing.end)).")
         case .failed(let message):
             SlateView(title: "Can't reach PrimeTime", message: message)
         case .tuning where !model.transitionVisible:
@@ -177,11 +178,18 @@ struct InfoBanner: View {
     }
 
     private func progress(_ airing: Airing) -> some View {
+        if airing.airingKind == "live" {
+            return AnyView(HStack(spacing: 12) {
+                Circle().fill(Theme.live).frame(width: 16, height: 16)
+                Text("LIVE").fontWeight(.heavy)
+                Text("Live now").foregroundStyle(Theme.ink2)
+            }.font(.system(size: 26)).frame(maxWidth: .infinity, alignment: .leading))
+        }
         let duration = max(1, airing.end.timeIntervalSince(airing.start))
         let shown = live.position ?? live.clock
         let played = min(1, max(0, shown.timeIntervalSince(airing.start) / duration))
         let liveEdge = min(1, max(0, live.clock.timeIntervalSince(airing.start) / duration))
-        return HStack(spacing: 18) {
+        return AnyView(HStack(spacing: 18) {
             Text(Format.time(airing.start))
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
@@ -205,7 +213,7 @@ struct InfoBanner: View {
         }
         .font(.system(size: 24)).monospacedDigit()
         .foregroundStyle(Theme.ink2)
-        .lineLimit(1)
+        .lineLimit(1))
     }
 
     private var side: some View {

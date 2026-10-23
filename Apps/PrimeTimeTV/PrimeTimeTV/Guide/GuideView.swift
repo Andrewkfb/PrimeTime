@@ -35,6 +35,12 @@ struct GuideView: View {
             .foregroundStyle(Theme.ink)
         }
         .onAppear { guide.cursor.catchUp(now: Date()) }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                if !Task.isCancelled { guide.invalidate() }
+            }
+        }
     }
 
     // MARK: Chrome
@@ -233,7 +239,7 @@ private struct ProgramCell: View {
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(focused ? Theme.focus : (cell.isOnNow ? .white.opacity(0.095) : Theme.cell))
-                    if cell.isOnNow {
+                    if cell.isOnNow && airing.airingKind != "live" {
                         // What's already played of the program on now.
                         UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, style: .continuous)
                             .fill(focused ? Color(white: 0.85) : .white.opacity(0.075))
@@ -248,7 +254,7 @@ private struct ProgramCell: View {
                         Text(airing.title)
                     }
                     .font(.system(size: 25, weight: .bold))
-                    Text(airing.detailLine.isEmpty ? "\(Format.time(airing.start)) – \(Format.time(airing.end))" : airing.detailLine)
+                    Text(airing.airingKind == "live" ? "Live now" : airing.detailLine.isEmpty ? "\(Format.time(airing.start)) – \(Format.time(airing.end))" : airing.detailLine)
                         .font(.system(size: 20))
                         .foregroundStyle(focused ? Theme.focusInk.opacity(0.55) : Theme.ink3)
                 }
@@ -304,7 +310,9 @@ private struct GuidePreview: View {
         } else if let channel = guide.focusedChannel, let airing = guide.focusedAiring {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
-                    if airing.start <= now, airing.end > now {
+                    if airing.airingKind == "live" {
+                        Text("LIVE NOW").foregroundStyle(Theme.live)
+                    } else if airing.start <= now, airing.end > now {
                         Text("ON NOW").foregroundStyle(Theme.now)
                         Text("\(Format.span(airing.end.timeIntervalSince(now)).uppercased()) LEFT")
                     } else {
@@ -319,7 +327,7 @@ private struct GuidePreview: View {
                     Text(String(channel.number)).fontWeight(.bold).foregroundStyle(Theme.ink)
                     Text(channel.name)
                     Text("·").opacity(0.45)
-                    Text("\(Format.time(airing.start)) – \(Format.time(airing.end))")
+                    Text(airing.airingKind == "live" ? "Live now" : "\(Format.time(airing.start)) – \(Format.time(airing.end))")
                     if !airing.detailLine.isEmpty {
                         Text("·").opacity(0.45)
                         Text(airing.detailLine)
