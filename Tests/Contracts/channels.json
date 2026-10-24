@@ -1,0 +1,19 @@
+{
+  "channels" : [
+    {
+      "entryCount" : 0,
+      "favorite" : false,
+      "groupIDs" : [
+
+      ],
+      "id" : 1,
+      "logoURL" : "/api/channels/1/logo",
+      "name" : "Contract Channel",
+      "number" : 101,
+      "orderMode" : "custom"
+    }
+  ],
+  "groups" : [
+
+  ]
+}

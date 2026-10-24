@@ -53,6 +53,7 @@ struct JellyfinClient: LibraryProvider {
     let configuration: JellyfinConfiguration
     let transport: Transport
     private let userCache = UserCache()
+    private let playbackAccess = PlaybackAccess()
 
     init(configuration: JellyfinConfiguration, transport: Transport? = nil) {
         self.configuration = configuration
@@ -178,8 +179,37 @@ struct JellyfinClient: LibraryProvider {
             }
     }
 
-    func streamURL(itemID: String) -> URL {
-        url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": configuration.apiKey])
+    func streamURL(itemID: String) -> URL? {
+        guard playbackAccess.valid, let token = configuration.playbackToken else { return nil }
+        return url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": token])
+    }
+
+    func serverVersion() async throws -> String {
+        struct Info: Decodable { var Version: String }
+        return try await get(Info.self, "System/Info/Public").Version
+    }
+
+    /// Verify the token's own identity, not an admin-key lookup of another user's policy.
+    func validatePlaybackCredential() async {
+        guard let token = configuration.playbackToken, let expected = configuration.userID else {
+            playbackAccess.set(false); return
+        }
+        do {
+            var req = request(url("Users/Me"))
+            req.setValue("MediaBrowser Token=\"\(token)\"", forHTTPHeaderField: "Authorization")
+            let result = try await transport(req)
+            struct User: Decodable {
+                struct Policy: Decodable { var IsAdministrator: Bool; var EnableMediaPlayback: Bool }
+                var Id: String; var Policy: Policy
+            }
+            guard result.status == 200 else { throw JellyfinError.httpStatus(result.status) }
+            let user = try JSONDecoder().decode(User.self, from: result.data)
+            playbackAccess.set(user.Id == expected && !user.Policy.IsAdministrator && user.Policy.EnableMediaPlayback)
+        } catch { playbackAccess.set(false) }
+    }
+
+    func playbackCredentialState() -> String {
+        configuration.playbackToken == nil ? "missing" : playbackAccess.valid ? "verified non-admin" : "unverified or unavailable"
     }
 
     func readBytes(itemID: String, range: ClosedRange<Int64>) async throws -> RangeRead {
@@ -266,12 +296,21 @@ struct JellyfinClient: LibraryProvider {
     /// Fetches the full item, changes only the edited fields and posts it back, as Jellyfin's own editor does, so
     /// every field PrimeTime doesn't know about is kept.
     func editItem(itemID: String, edits: [MetadataEdit]) async throws {
+        try await editItemRecorded(itemID: itemID, edits: edits, expected: nil) { _, _ in }
+    }
+
+    func editItemRecorded(itemID: String, edits: [MetadataEdit], expected: MetadataValues?,
+                          record: @Sendable (MetadataValues, MetadataValues) throws -> Void) async throws {
         let fetched = try await transport(request(url("Items/\(itemID)", query: ["userId": try await userID()])))
         guard fetched.status == 200 else { throw JellyfinError.httpStatus(fetched.status) }
         guard var item = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any] else {
             throw JellyfinError.invalidResponse
         }
+        let before = MetadataEdit.values(item).filter { key, _ in edits.contains { $0.field.rawValue == key } }
+        if let expected, before != expected { throw BatchUndoError.conflict }
         MetadataEdit.apply(edits, to: &item)
+        let after = MetadataEdit.values(item).filter { before.keys.contains($0.key) }
+        try record(before, after)
         var update = request(url("Items/\(itemID)"))
         update.httpMethod = "POST"
         update.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -434,5 +473,15 @@ struct JellyfinItem: Decodable {
                 played: userData?.played ?? false, favorite: userData?.isFavorite ?? false,
                 playCount: userData?.playCount ?? 0, positionTicks: userData?.playbackPositionTicks ?? 0,
                 lastPlayed: userData?.lastPlayedDate))
+    }
+}
+
+private final class PlaybackAccess: @unchecked Sendable {
+    private let lock = NSLock()
+    private var until = Date.distantPast
+    var valid: Bool { lock.lock(); defer { lock.unlock() }; return until > Date() }
+    func set(_ valid: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        until = valid ? Date().addingTimeInterval(300) : .distantPast
     }
 }

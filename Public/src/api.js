@@ -24,6 +24,9 @@ async function request(method, path, body) {
 }
 
 export const api = {
+  systemStatus: () => request("GET", "/api/system/status"),
+  recentBatches: () => request("GET", "/api/library/batches"),
+  revertBatch: (id) => request("POST", `/api/library/batches/${encodeURIComponent(id)}/revert`),
   library: () => request("GET", "/api/library"),
   testConnection: () => request("GET", "/api/library/test"),
   syncStatus: () => request("GET", "/api/library/sync"),

@@ -1,0 +1,54 @@
+{
+  "shelves" : [
+    {
+      "items" : [
+        {
+          "favorite" : true,
+          "id" : 100,
+          "imageURL" : "/api/images/items/100",
+          "kind" : "movie",
+          "playable" : true,
+          "played" : false,
+          "positionTicks" : 300000000,
+          "runtimeTicks" : 36000000000,
+          "title" : "Contract Movie"
+        }
+      ],
+      "title" : "Continue Watching"
+    },
+    {
+      "items" : [
+        {
+          "favorite" : true,
+          "id" : 100,
+          "imageURL" : "/api/images/items/100",
+          "kind" : "movie",
+          "playable" : true,
+          "played" : false,
+          "positionTicks" : 300000000,
+          "runtimeTicks" : 36000000000,
+          "title" : "Contract Movie"
+        }
+      ],
+      "title" : "Movies"
+    },
+    {
+      "items" : [
+
+      ],
+      "title" : "TV Shows"
+    },
+    {
+      "items" : [
+
+      ],
+      "title" : "Videos"
+    },
+    {
+      "items" : [
+
+      ],
+      "title" : "Collections"
+    }
+  ]
+}

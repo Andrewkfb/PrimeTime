@@ -105,7 +105,7 @@ protocol LibraryProvider: Sendable {
     func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder]
     /// The direct-play URL for an item, with the credential in the query for clients that
     /// can't send headers (AVPlayer, Media3).
-    func streamURL(itemID: String) -> URL
+    func streamURL(itemID: String) -> URL?
     /// Reads `range` bytes of the item's file through the direct-play endpoint.
     func readBytes(itemID: String, range: ClosedRange<Int64>) async throws -> RangeRead
     func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)?
@@ -116,6 +116,8 @@ protocol LibraryProvider: Sendable {
     func setFavorite(itemID: String, favorite: Bool) async throws
     func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws
     /// Changes an item's genres, tags, studios or content rating in the provider (Batch Edit).
+    func editItemRecorded(itemID: String, edits: [MetadataEdit], expected: MetadataValues?,
+                          record: @Sendable (MetadataValues, MetadataValues) throws -> Void) async throws
     func editItem(itemID: String, edits: [MetadataEdit]) async throws
 }
 

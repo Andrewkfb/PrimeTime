@@ -32,8 +32,7 @@ func addPlaybackRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppSer
         let providerID = try providerID(item: report.itemID)
         let provider = try requireProvider(services.provider)
         let exists = try await upstream { try await provider.items(ids: [providerID]) }.contains { $0.id == providerID }
-        let channel = report.channelID.map { " on channel \($0)" } ?? ""
-        context.logger.warning("Playback problem with item \(report.itemID)\(channel): \(report.message.prefix(300))")
+        services.log?.record(.playback, outcome: .failed, id: report.itemID)
         if exists {
             await services.sync.enqueueChanges(changed: [providerID], removed: [], delay: .zero)
         } else {

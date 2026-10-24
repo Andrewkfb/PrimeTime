@@ -1,5 +1,5 @@
-FROM python:3-alpine
-RUN pip install --no-cache-dir streamlink
+FROM python:3.13.13-alpine3.22
+RUN pip install --no-cache-dir streamlink==8.6.2
 WORKDIR /app
 COPY resolve.py /app/resolve.py
 USER 65532:65532

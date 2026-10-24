@@ -18,15 +18,63 @@ export function renderSettings(view) {
   const state = { groups: [], disposed: false };
   view.innerHTML = `
     <div class="page-head"><h1>Settings</h1></div>
+    <section class="panel" id="system-panel"><h2>System Status</h2><p class="meta">Loading…</p></section>
+    <section class="panel"><h2>Backup</h2><p>Download your channels, collections, schedules, settings and uploaded artwork. Keep the backup somewhere private; it contains library metadata and paths.</p>
+      <a class="btn" href="/api/system/backup" download="primetime-backup.json">Download backup</a>
+      <p class="meta">Jellyfin, media and environment credentials are backed up separately. Restoring requires stopping PrimeTime.</p></section>
+    <section class="panel" id="batches-panel"><h2>Recent metadata batches</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="renumber-panel"></section>
     <section class="panel" id="appletv-panel"><h2>Apple TV</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="playout-panel"><h2>Playout</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="appearance-panel"></section>`;
+  loadSystem();
+  loadBatches();
+  const statusTimer = setInterval(loadSystem, 30000);
   loadGroups();
   loadAppleTV();
   loadPlayout();
   renderAppearance();
+
+  async function loadSystem() {
+    const el = view.querySelector("#system-panel");
+    try {
+      const p = await api.systemStatus();
+      if (state.disposed) return;
+      const run = (r) => r ? `${h(r.status)} · ${h(r.finishedAt || r.startedAt || "")}` : "Not run";
+      el.innerHTML = `<h2>System Status</h2><dl class="facts">
+        <dt>Full sync</dt><dd>${run(p.fullSync)}</dd><dt>Webhook sync</dt><dd>${run(p.webhookSync)}</dd>
+        <dt>Nightly extension</dt><dd>${h(p.nightly || "Not run")}</dd>
+        <dt>Jellyfin</dt><dd>${h(p.jellyfinVersion || "Unavailable")}</dd>
+        <dt>Playback credential</dt><dd>${h(p.playbackCredential)}</dd>
+        <dt>Streamlink</dt><dd>${h(p.live?.sidecar || "Not configured")}${p.live?.streamlinkVersion ? ` · ${h(p.live.streamlinkVersion)}` : ""}</dd>
+        <dt>Twitch token</dt><dd>${h(p.live?.twitchToken || "Not configured")}</dd>
+        <dt>YouTube quota</dt><dd>${p.live ? `${p.live.youtubeUsed} / ${p.live.youtubeBudget} units · ${h(p.live.youtubeDay)} (Pacific)` : "Not configured"}</dd>
+        <dt>Operation logs</dt><dd>${h(p.logging)}</dd></dl>
+        <h3>Schedule remaining</h3><ul class="settings-list">${p.channels.map((c) => `<li>${h(c.name)}<span class="spacer"></span><span class="${c.warning ? "badge flagged" : "meta"}">${(c.seconds / 86400).toFixed(1)} days${c.warning ? " · below 2 days" : ""}</span></li>`).join("") || '<li class="meta">No channels yet.</li>'}</ul>`;
+    } catch (error) { if (!state.disposed) el.innerHTML = `<h2>System Status</h2><p>${h(error.message)}</p>`; }
+  }
+
+  async function loadBatches() {
+    const el = view.querySelector("#batches-panel");
+    try {
+      const { batches } = await api.recentBatches();
+      if (state.disposed) return;
+      el.innerHTML = `<h2>Recent metadata batches</h2><p class="meta">Revert restores the fields changed by a batch in Jellyfin. Items edited again since that batch are skipped.</p>
+        <ul class="settings-list">${batches.map((b) => `<li>${h(b.createdAt)} · ${b.remaining} remaining<span class="spacer"></span><button class="btn small" data-revert="${h(b.id)}" ${b.remaining ? "" : "disabled"}>Revert</button></li>`).join("") || '<li class="meta">No recent batches.</li>'}</ul><div id="revert-result"></div>`;
+      el.querySelectorAll("[data-revert]").forEach((button) => button.addEventListener("click", async () => {
+        if (button.dataset.confirm !== "yes") { button.dataset.confirm = "yes"; button.textContent = "Confirm revert"; return; }
+        button.disabled = true;
+        try {
+          const result = await api.revertBatch(button.dataset.revert);
+          if (state.disposed) return;
+          toast(`Reverted ${result.changed} items; ${result.failed} skipped or failed`);
+          await loadBatches();
+          if (!state.disposed) el.querySelector("#revert-result").innerHTML = result.items.filter((i) => i.error).map((i) => `<p>${h(i.title)}: ${h(i.error)}</p>`).join("");
+        } catch (error) { toast(error.message); button.disabled = false; }
+      }));
+    } catch (error) { if (!state.disposed) el.innerHTML = `<h2>Recent metadata batches</h2><p>${h(error.message)}</p>`; }
+  }
 
   // MARK: Groups
 
@@ -191,5 +239,5 @@ export function renderSettings(view) {
     }));
   }
 
-  return () => { state.disposed = true; };
+  return () => { state.disposed = true; clearInterval(statusTimer); };
 }

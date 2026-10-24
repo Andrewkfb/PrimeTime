@@ -36,6 +36,7 @@ actor LibrarySync {
     static let steps = ["Connecting", "Reading libraries", "Reading collections", "Saving", "Checking files"]
     static let probeConcurrency = 4
 
+    let log: OperationLog?
     let db: Database
     let provider: (any LibraryProvider)?
     private(set) var status = SyncStatus()
@@ -47,7 +48,8 @@ actor LibrarySync {
     private var runCounter = 0
     private let afterSync: (@Sendable () async -> Void)?
 
-    init(db: Database, provider: (any LibraryProvider)?, afterSync: (@Sendable () async -> Void)? = nil) {
+    init(db: Database, provider: (any LibraryProvider)?, log: OperationLog? = nil, afterSync: (@Sendable () async -> Void)? = nil) {
+        self.log = log
         self.db = db
         self.provider = provider
         self.afterSync = afterSync
@@ -112,6 +114,7 @@ actor LibrarySync {
     // MARK: Runs
 
     private func begin(trigger: String) -> (stamp: String, runID: Int64) {
+        log?.record(trigger == "webhook" ? .webhook : .sync, outcome: .started)
         runCounter += 1
         let started = Date()
         status = SyncStatus(state: "running", trigger: trigger, step: Self.steps[0], stepIndex: 0,
@@ -128,6 +131,7 @@ actor LibrarySync {
     }
 
     private func finish(runID: Int64, summary: SyncSummary?, error: Error?) {
+        log?.record(status.trigger == "webhook" ? .webhook : .sync, outcome: error == nil ? .succeeded : .failed)
         let finished = Date()
         status.finishedAt = finished
         status.summary = summary

@@ -27,6 +27,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path)
+        if path.path == "/health":
+            self.reply(200, {"version": streamlink.__version__})
+            return
         if path.path != "/resolve":
             self.reply(404, {"error": "Not found"})
             return

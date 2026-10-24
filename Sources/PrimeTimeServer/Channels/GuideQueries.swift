@@ -44,7 +44,7 @@ struct GuideQueries {
             title: title, subtitle: subtitle, seriesTitle: row.string("series_title"), seasonNumber: season,
             episodeNumber: episode, year: row.int("year"), officialRating: row.string("official_rating"),
             overview: row.string("overview"), imageURL: row.int("item_id").map { "/api/images/items/\($0)" },
-            streamURL: row.string("provider_id").flatMap { provider?.streamURL(itemID: $0).absoluteString },
+            streamURL: row.string("provider_id").flatMap { provider?.streamURL(itemID: $0)?.absoluteString },
             airingKind: row.string("airing_kind") ?? "program", inPoint: row.double("in_point") ?? 0,
             outPoint: row.double("out_point"), loop: row.bool("loop") ?? false, guideGroup: row.string("guide_group"),
             guideTitle: row.string("guide_title"), guideHidden: row.bool("guide_hidden") ?? false)

@@ -41,7 +41,7 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     }
     func collections() async throws -> [ProviderCollection] { lock.withLock { _collections } }
     func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder] { [] }
-    func streamURL(itemID: String) -> URL { URL(string: "http://fake/Videos/\(itemID)")! }
+    func streamURL(itemID: String) -> URL? { URL(string: "http://fake/Videos/\(itemID)")! }
     func webURL(itemID: String) -> URL { URL(string: "http://fake/web/#/details?id=\(itemID)")! }
     func markPlayed(itemID: String) async throws { lock.withLock { _played.append(itemID) } }
     func setFavorite(itemID: String, favorite: Bool) async throws { lock.withLock { _favorites.append((itemID, favorite)) } }

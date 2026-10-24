@@ -1,0 +1,10 @@
+{
+  "autoPlay" : "next",
+  "bannerSeconds" : 5,
+  "bootToLastChannel" : true,
+  "guideWindowMinutes" : 150,
+  "holdToJumpSeconds" : 2,
+  "transition" : "static",
+  "transitionSound" : false,
+  "transitionWaitForReady" : true
+}

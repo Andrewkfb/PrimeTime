@@ -1,0 +1,28 @@
+{
+  "channels" : [
+    {
+      "current" : true,
+      "name" : "Contract Channel",
+      "number" : 101,
+      "starts" : "2000-01-01T00:00:00Z"
+    }
+  ],
+  "children" : [
+
+  ],
+  "item" : {
+    "favorite" : true,
+    "id" : 100,
+    "imageURL" : "/api/images/items/100",
+    "kind" : "movie",
+    "playable" : true,
+    "played" : false,
+    "positionTicks" : 300000000,
+    "runtimeTicks" : 36000000000,
+    "title" : "Contract Movie"
+  },
+  "numberedCourse" : false,
+  "similar" : [
+
+  ]
+}

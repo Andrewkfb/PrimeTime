@@ -216,6 +216,20 @@ let migrations: [String] = [
     ALTER TABLE channels ADD COLUMN live_platform TEXT;
     ALTER TABLE channels ADD COLUMN live_quality TEXT NOT NULL DEFAULT 'best';
     """,
+    // 7: Durable undo journal and daily API quota accounting (M7.5).
+    """
+    CREATE TABLE metadata_batches (id TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+    CREATE TABLE metadata_undo (
+        batch_id TEXT NOT NULL REFERENCES metadata_batches(id) ON DELETE CASCADE,
+        item_id INTEGER NOT NULL,
+        provider_id TEXT NOT NULL,
+        before_json TEXT NOT NULL,
+        after_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        PRIMARY KEY (batch_id, item_id)
+    );
+    CREATE TABLE youtube_quota (day TEXT PRIMARY KEY, used INTEGER NOT NULL);
+    """,
 ]
 
 extension Database {
@@ -223,6 +237,7 @@ extension Database {
     func migrate(_ migrations: [String] = migrations) throws {
         try execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
         let current = try query("SELECT MAX(version) AS version FROM schema_migrations").first?.int("version") ?? 0
+        guard current <= migrations.count else { throw ConfigurationError("Database schema is newer than this server. Use a compatible server or restore a backup.") }
         for (index, sql) in migrations.enumerated() where index + 1 > current {
             try transaction {
                 try execute(sql)

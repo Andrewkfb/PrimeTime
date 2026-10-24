@@ -74,9 +74,30 @@ class JellyfinFixture(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def hardening_smoke(binary, base):
+    status, body = get(base + "/api/system/status")
+    assert status == 200 and json.loads(body)["logging"] == "ok"
+    _, playout = get(base + "/api/playout")
+    active = str(Path(json.loads(playout)["databasePath"]).parent)
+    with tempfile.TemporaryDirectory(prefix="primetime-restore-smoke-") as folder:
+        archive = Path(folder) / "backup.json"
+        status, body = get(base + "/api/system/backup")
+        assert status == 200 and json.loads(body)["formatVersion"] == 1
+        archive.write_bytes(body)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("JELLYFIN_", "PRIMETIME_"))}
+        env["PRIMETIME_CONFIG_DIR"] = active
+        refused = subprocess.run([binary, "restore", str(archive)], env=env, capture_output=True)
+        assert refused.returncode != 0 and b"Stop it before restoring" in refused.stderr
+        env["PRIMETIME_CONFIG_DIR"] = str(Path(folder) / "fresh")
+        restored = subprocess.run([binary, "restore", str(archive)], env=env, capture_output=True)
+        assert restored.returncode == 0, "Fresh-install restore failed"
+        assert (Path(folder) / "fresh" / "primetime.sqlite").is_file()
+
+
 def main():
     binary = os.environ.get("PRIMETIME_BINARY", str(Path(__file__).resolve().parents[1] / ".build/debug/PrimeTimeServer"))
     with server(binary) as base:
+        hardening_smoke(binary, base)
         status, body = get(base + "/health")
         assert status == 200 and json.loads(body)["jellyfinConfigured"] is False
         assert get(base + "/jellyfin/ping")[0] == 503
@@ -101,7 +122,7 @@ def main():
         fixture.shutdown()
         fixture.server_close()
         thread.join()
-    print("PASS: live HTTP health, unconfigured state, 404, library decoding, base path/auth header, upstream failures, redirect refusal")
+    print("PASS: backup/restore and active-server lock, system status, live HTTP health, unconfigured state, 404, library decoding, base path/auth header, upstream failures, redirect refusal")
 
 
 if __name__ == "__main__":

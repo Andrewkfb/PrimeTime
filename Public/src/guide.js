@@ -7,9 +7,9 @@ const PX_PER_MINUTE = 4;
 const HOURS = 24;
 
 export function renderGuide(view, query) {
-  const state = { filter: query.get("filter") || "all", data: null, groups: [], disposed: false, timer: null };
-  const start = halfHour(new Date());
-  const end = new Date(start.getTime() + HOURS * 3600_000);
+  const state = { filter: query.get("filter") || "all", data: null, groups: [], disposed: false, timer: null, refreshTimer: null, loadRun: 0 };
+  let start = halfHour(new Date());
+  let end = new Date(start.getTime() + HOURS * 3600_000);
 
   view.innerHTML = `
     <div class="page-head"><h1>Guide</h1><span class="meta">Next 24 hours</span><span class="spacer"></span>
@@ -27,20 +27,29 @@ export function renderGuide(view, query) {
   load();
   // Keep the now line moving.
   state.timer = setInterval(placeNowLine, 30_000);
+  state.refreshTimer = setInterval(() => load(true), 60_000);
 
-  async function load() {
-    const params = { from: start.toISOString(), to: end.toISOString() };
+  async function load(preserveScroll = false) {
+    const run = ++state.loadRun;
+    const nextStart = halfHour(new Date());
+    const nextEnd = new Date(nextStart.getTime() + HOURS * 3600_000);
+    const params = { from: nextStart.toISOString(), to: nextEnd.toISOString() };
     if (state.filter === "favorites") params.favorites = "1";
     else if (state.filter !== "all") params.group = state.filter;
     try {
       const [guide, channels] = await Promise.all([api.guide(params), api.channels()]);
-      if (state.disposed) return;
+      if (state.disposed || run !== state.loadRun) return;
+      const shiftedMinutes = (nextStart.getTime() - start.getTime()) / 60_000;
+      start = nextStart;
+      end = nextEnd;
       state.data = guide;
       state.groups = channels.groups;
       renderFilter(channels);
-      renderGrid();
+      renderGrid(preserveScroll, shiftedMinutes);
     } catch (error) {
-      document.getElementById("guide").innerHTML = `<p class="empty">${h(error.message)}</p>`;
+      if (!state.disposed && run === state.loadRun && !state.data) {
+        document.getElementById("guide").innerHTML = `<p class="empty">${h(error.message)}</p>`;
+      }
     }
   }
 
@@ -52,8 +61,10 @@ export function renderGuide(view, query) {
       `<option value="${v}" ${v === state.filter ? "selected" : ""}>${h(l)}</option>`).join("");
   }
 
-  function renderGrid() {
+  function renderGrid(preserveScroll = false, shiftedMinutes = 0) {
     const el = document.getElementById("guide");
+    const scroll = preserveScroll ? el.querySelector("#guide-scroll") : null;
+    const previousScroll = scroll ? { left: scroll.scrollLeft, top: scroll.scrollTop } : null;
     const { channels } = state.data;
     if (!channels.length) {
       el.innerHTML = `<p class="empty">${state.filter === "favorites" ? "No favorite channels yet. Star a channel in its editor."
@@ -90,7 +101,12 @@ export function renderGuide(view, query) {
       showPopover(node, Number(node.dataset.channel), Number(node.dataset.airing));
     }));
     placeNowLine();
-    scrollToNow();
+    if (previousScroll == null) scrollToNow();
+    else {
+      const refreshed = el.querySelector("#guide-scroll");
+      refreshed.scrollLeft = previousScroll.left - shiftedMinutes * PX_PER_MINUTE;
+      refreshed.scrollTop = previousScroll.top;
+    }
   }
 
   function airingHTML(a) {
@@ -150,6 +166,7 @@ export function renderGuide(view, query) {
   return () => {
     state.disposed = true;
     clearInterval(state.timer);
+    clearInterval(state.refreshTimer);
     document.removeEventListener("click", closePopoverOutside);
   };
 }

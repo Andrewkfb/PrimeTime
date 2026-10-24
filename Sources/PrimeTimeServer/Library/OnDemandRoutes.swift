@@ -198,7 +198,7 @@ struct OnDemandQueries {
         let channelID = kind == "episode" ? row.int("series_id") ?? id : id
         return OnDemandDetail(item: selected, overview: row.string("overview"),
             streamURL: kind == "movie" || kind == "episode" || kind == "video"
-                ? row.string("provider_id").flatMap { provider?.streamURL(itemID: $0).absoluteString } : nil,
+                ? row.string("provider_id").flatMap { provider?.streamURL(itemID: $0)?.absoluteString } : nil,
             children: children, similar: similar, channels: try channels(kind: channelKind, id: channelID),
             nextItemID: next ?? (kind == "series" ? children.first(where: { $0.positionTicks > 0 && !$0.played && $0.playable })?.id
                 ?? children.first(where: { !$0.played && $0.playable })?.id ?? children.first?.id : nil),

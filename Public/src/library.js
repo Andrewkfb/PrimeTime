@@ -613,6 +613,7 @@ function openBatchEditor(itemIDs, onDone) {
         </tbody></table></div>`;
       if (apply) {
         toast(`Saved ${result.changed} ${result.changed === 1 ? "item" : "items"} in Jellyfin`);
+        out.insertAdjacentHTML("beforeend", '<p class="meta">Revert this batch in Settings → Recent metadata batches.</p>');
         onDone();
       } else {
         applyButton.disabled = result.changed === 0;

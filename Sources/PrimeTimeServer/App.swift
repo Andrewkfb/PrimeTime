@@ -17,6 +17,8 @@ struct PingResponse: ResponseCodable {
 
 /// Everything the routes need, built once at startup.
 struct AppServices: Sendable {
+    var batchEditor: BatchEditor
+    var log: OperationLog?
     var provider: (any LibraryProvider)?
     var db: Database
     var sync: LibrarySync
@@ -32,14 +34,16 @@ struct AppServices: Sendable {
 
     init(provider: (any LibraryProvider)?, db: Database, webhookSecret: String? = nil, publicDirectory: String? = nil,
          configDirectory: String = NSTemporaryDirectory(), databasePath: String = ":memory:",
-         playout: PlayoutService? = nil, live: LiveMonitor? = nil) {
+         playout: PlayoutService? = nil, live: LiveMonitor? = nil, log: OperationLog? = nil) {
+        self.batchEditor = BatchEditor(db: db)
+        self.log = log
         self.provider = provider
         self.db = db
         let playout = playout ?? PlayoutService(db: db)
         self.playout = playout
         self.live = live
         // A sync can add, remove or fix items; rebuild only the channels whose program list changed.
-        self.sync = LibrarySync(db: db, provider: provider, afterSync: { try? await playout.refreshAll() })
+        self.sync = LibrarySync(db: db, provider: provider, log: log, afterSync: { try? await playout.refreshAll() })
         self.webhookSecret = webhookSecret
         self.publicDirectory = publicDirectory
         self.configDirectory = configDirectory
@@ -63,13 +67,15 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M7", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "M7.5", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in
         let provider = try requireProvider(provider)
         return PingResponse(libraries: try await upstream { try await provider.libraries() }.map(\.mediaLibrary))
     }
+    addBackupRoutes(router.group("api"), services: services)
+    addSystemRoutes(router.group("api"), services: services)
     addLibraryRoutes(router.group("api"), services: services)
     addChannelRoutes(router.group("api"), services: services)
     addPlaybackRoutes(router.group("api"), services: services)
@@ -114,16 +120,33 @@ enum PrimeTimeServer {
     static func main() async throws {
         let configuration = try ServerConfiguration()
         try FileManager.default.createDirectory(atPath: configuration.configDirectory, withIntermediateDirectories: true)
+        let configLock = try ConfigLock(directory: configuration.configDirectory)
+        defer { withExtendedLifetime(configLock) {} }
+        try Backups.recoverInterruptedRestore(directory: configuration.configDirectory)
+        if CommandLine.arguments.count > 1 {
+            guard CommandLine.arguments.count == 3, CommandLine.arguments[1] == "restore" else {
+                throw ConfigurationError("Usage: PrimeTimeServer restore BACKUP.json (server must be stopped)")
+            }
+            let file = URL(fileURLWithPath: CommandLine.arguments[2])
+            guard (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= Backups.maxBytes * 2 else {
+                throw ConfigurationError("Backup archive is too large.")
+            }
+            let previous = try Backups.restore(Data(contentsOf: file), directory: configuration.configDirectory)
+            print("Restore complete. Previous state retained at \(previous)")
+            return
+        }
         let db = try Database(path: configuration.databasePath)
         try db.migrate()
         let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0) }
-        let live = LiveMonitor(configuration: try LiveConfiguration())
+        let log = OperationLog(directory: configuration.configDirectory)
+        log.record(.startup, outcome: .started)
+        let live = LiveMonitor(configuration: try LiveConfiguration(), db: db, log: log)
         var isDirectory: ObjCBool = false
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
         var services = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
                                    publicDirectory: hasPublic ? configuration.publicDirectory : nil,
-                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, live: live)
+                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, live: live, log: log)
         services.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
 
         // Catch the playout up at startup, then sync daily at 3:00 AM local time (TZ) and extend every
@@ -137,7 +160,23 @@ enum PrimeTimeServer {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(secondsUntilNextNightlyRun()))
                 await services.sync.runFull(trigger: "schedule")
-                try? await services.playout.refreshAll()
+                log.record(.nightly, outcome: .started)
+                do {
+                    try await services.playout.refreshAll()
+                    try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastNightly', ?)", isoNow())
+                    log.record(.nightly, outcome: .succeeded)
+                } catch { log.record(.nightly, outcome: .failed) }
+            }
+        }
+
+        Task {
+            while !Task.isCancelled {
+                await provider?.validatePlaybackCredential()
+                let status = await services.sync.status
+                if status.state == "failed", let finished = status.finishedAt, Date().timeIntervalSince(finished) >= 60 {
+                    await services.sync.startFull(trigger: "recovery")
+                }
+                try? await Task.sleep(for: .seconds(60))
             }
         }
 

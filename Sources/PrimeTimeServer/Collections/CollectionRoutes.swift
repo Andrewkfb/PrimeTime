@@ -84,7 +84,6 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
     api.delete("collections/:id") { _, context -> CollectionDeleted in
         let id = try context.parameters.require("id", as: Int.self)
         guard try store.draft(id: id) != nil else { throw HTTPError(.notFound) }
-        if let file = try store.imageFile(id: id) { try? FileManager.default.removeItem(atPath: services.imagePath(file)) }
         let affected = try db.transaction { try store.delete(id: id) }
         if !affected.isEmpty { try await playout.rebuild(channelIDs: affected) }
         return CollectionDeleted(channels: affected)
@@ -183,17 +182,17 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
         let body = try await request.body.collect(upTo: CollectionStore.maxImageBytes + 1)
         guard body.readableBytes <= CollectionStore.maxImageBytes else { throw HTTPError(.contentTooLarge, message: "Images can be up to 4 MB.") }
         guard body.readableBytes > 0 else { throw HTTPError(.badRequest, message: "The image is empty.") }
+        return try db.withLock {
         try FileManager.default.createDirectory(atPath: services.imagePath(""), withIntermediateDirectories: true)
-        if let old = try store.imageFile(id: id) { try? FileManager.default.removeItem(atPath: services.imagePath(old)) }
         let file = "collection-\(id)-\(UUID().uuidString.prefix(8).lowercased()).\(ext)"
         try Data(buffer: body).write(to: URL(fileURLWithPath: services.imagePath(file)))
         try store.setImageFile(id: id, file, now: isoNow())
         return try detail(id)
+        }
     }
 
     api.delete("collections/:id/image") { _, context -> CollectionDetail in
         let id = try context.parameters.require("id", as: Int.self)
-        if let old = try store.imageFile(id: id) { try? FileManager.default.removeItem(atPath: services.imagePath(old)) }
         try store.setImageFile(id: id, nil, now: isoNow())
         return try detail(id)
     }

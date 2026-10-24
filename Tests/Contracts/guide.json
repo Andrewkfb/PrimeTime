@@ -1,0 +1,37 @@
+{
+  "channels" : [
+    {
+      "airings" : [
+        {
+          "airingKind" : "program",
+          "channelID" : 1,
+          "end" : "2100-01-01T00:00:00Z",
+          "guideHidden" : false,
+          "id" : 1,
+          "imageURL" : "/api/images/items/100",
+          "inPoint" : 0,
+          "itemID" : 100,
+          "kind" : "movie",
+          "loop" : false,
+          "start" : "2000-01-01T00:00:00Z",
+          "title" : "Contract Movie"
+        }
+      ],
+      "channel" : {
+        "entryCount" : 0,
+        "favorite" : false,
+        "groupIDs" : [
+
+        ],
+        "id" : 1,
+        "logoURL" : "/api/channels/1/logo",
+        "name" : "Contract Channel",
+        "number" : 101,
+        "orderMode" : "custom"
+      }
+    }
+  ],
+  "from" : "2027-01-15T08:00:00Z",
+  "to" : "2027-01-15T09:00:00Z",
+  "totalChannels" : 1
+}

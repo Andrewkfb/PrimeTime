@@ -30,7 +30,7 @@ struct LiveConfiguration: Sendable {
     }
 }
 
-enum LiveError: Error, Equatable { case notConfigured, invalidResponse, upstream }
+enum LiveError: Error, Equatable { case notConfigured, invalidResponse, upstream, quotaExhausted }
 
 private final class LiveNoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -62,10 +62,10 @@ private struct TwitchStreams: Decodable {
     var data: [Stream]
 }
 private struct YouTubeChannels: Decodable { struct Channel: Decodable { var id: String }; var items: [Channel] }
-private struct YouTubeVideos: Decodable {
-    struct Video: Decodable {
-        struct Snippet: Decodable { var title: String; var liveBroadcastContent: String? }
-        struct Details: Decodable { var actualStartTime: String?; var actualEndTime: String? }
+private struct YouTubeVideos: Decodable, Sendable {
+    struct Video: Decodable, Sendable {
+        struct Snippet: Decodable, Sendable { var title: String; var liveBroadcastContent: String? }
+        struct Details: Decodable, Sendable { var actualStartTime: String?; var actualEndTime: String? }
         var id: String
         var snippet: Snippet?
         var liveStreamingDetails: Details?
@@ -99,8 +99,19 @@ actor LiveMonitor {
     private var channelIDs: [String: String] = [:]
     private var token: (value: String, expires: Date)?
     private var checking: Set<Int> = []
+    private let budget: YouTubeBudget
+    private let log: OperationLog?
+    private var terminalVideos: Set<String> = []
+    private var pendingVideos: [(ids: [String], continuation: CheckedContinuation<YouTubeVideos, any Error>)] = []
+    private var videoFlushScheduled = false
 
-    init(configuration: LiveConfiguration, http: LiveHTTP = .network) {
+
+    init(configuration: LiveConfiguration, http: LiveHTTP = .network, db: Database? = nil, log: OperationLog? = nil) {
+        // Tests get an isolated budget; production always supplies its persistent database.
+        let storage = db ?? (try! Database(path: ":memory:"))
+        if db == nil { try! storage.migrate() }
+        self.budget = YouTubeBudget(db: storage)
+        self.log = log
         self.configuration = configuration
         self.http = http
     }
@@ -144,6 +155,9 @@ actor LiveMonitor {
             status.startedAt = values[channelID]?.url == creator.url && values[channelID]?.status.state == "live"
                 ? values[channelID]?.status.startedAt ?? values[channelID]?.status.checkedAt : status.checkedAt
         }
+        if values[channelID]?.status.state != status.state {
+            log?.record(.live, outcome: status.state == "live" ? .live : status.state == "offline" ? .offline : .unavailable, id: channelID)
+        }
         values[channelID] = (creator.url, status)
     }
 
@@ -179,6 +193,7 @@ actor LiveMonitor {
                 var parts = URLComponents(string: "https://www.googleapis.com/youtube/v3/channels")!
                 parts.queryItems = [URLQueryItem(name: "part", value: "id"), URLQueryItem(name: "forHandle", value: handle),
                                     URLQueryItem(name: "key", value: key)]
+                try budget.reserve()
                 let found = try JSONDecoder().decode(YouTubeChannels.self, from: try await http.send(URLRequest(url: parts.url!)))
                 id = found.items.first?.id
                 if let id { channelIDs[handle] = id }
@@ -193,16 +208,72 @@ actor LiveMonitor {
         guard parser.parse() else { throw LiveError.invalidResponse }
         let ids = Array(collector.ids.prefix(15))
         guard !ids.isEmpty else { return offline() }
-        var parts = URLComponents(string: "https://www.googleapis.com/youtube/v3/videos")!
-        parts.queryItems = [URLQueryItem(name: "part", value: "snippet,liveStreamingDetails"),
-                            URLQueryItem(name: "id", value: ids.joined(separator: ",")), URLQueryItem(name: "key", value: key)]
-        let videos = try JSONDecoder().decode(YouTubeVideos.self, from: try await http.send(URLRequest(url: parts.url!)))
+        let candidates = ids.filter { !terminalVideos.contains($0) }
+        guard !candidates.isEmpty else { return offline() }
+        let videos = try await batchedVideos(candidates)
         guard let video = videos.items.first(where: { $0.id.count == 11 && $0.id.allSatisfy { "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".contains($0) }
             && $0.snippet?.liveBroadcastContent == "live" &&
             $0.liveStreamingDetails?.actualStartTime != nil && $0.liveStreamingDetails?.actualEndTime == nil }) else { return offline() }
         return LiveStatus(state: "live", title: video.snippet?.title, watchURL: "https://www.youtube.com/watch?v=\(video.id)",
                           startedAt: video.liveStreamingDetails?.actualStartTime.flatMap(Self.parseDate),
                           checkedAt: Date(), message: nil)
+    }
+
+    /// Coalesce concurrent RSS checks, up to 50 IDs per videos.list request. Keep polling live and
+    /// upcoming entries even when RSS is unchanged so stream starts and ends remain detectable.
+    private func batchedVideos(_ ids: [String]) async throws -> YouTubeVideos {
+        try await withCheckedThrowingContinuation { continuation in
+            pendingVideos.append((ids, continuation))
+            if !videoFlushScheduled {
+                videoFlushScheduled = true
+                Task {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    await self.flushVideos()
+                }
+            }
+        }
+    }
+
+    private func flushVideos() async {
+        let pending = pendingVideos; pendingVideos = []; videoFlushScheduled = false
+        let ids = Array(Set(pending.flatMap(\.ids))).sorted()
+        do {
+            var result: [YouTubeVideos.Video] = []
+            for offset in stride(from: 0, to: ids.count, by: 50) {
+                let batch = Array(ids[offset..<min(offset + 50, ids.count)])
+                var parts = URLComponents(string: "https://www.googleapis.com/youtube/v3/videos")!
+                parts.queryItems = [URLQueryItem(name: "part", value: "snippet,liveStreamingDetails"),
+                    URLQueryItem(name: "id", value: batch.joined(separator: ",")), URLQueryItem(name: "key", value: configuration.youtubeAPIKey)]
+                try budget.reserve()
+                let response = try JSONDecoder().decode(YouTubeVideos.self, from: try await http.send(URLRequest(url: parts.url!)))
+                result += response.items
+                // Only a definitive non-live result is terminal. Missing results may be upcoming/private.
+                for video in response.items where video.liveStreamingDetails?.actualEndTime != nil || video.snippet?.liveBroadcastContent == "none" {
+                    terminalVideos.insert(video.id)
+                }
+                if terminalVideos.count > 20000 { terminalVideos.removeAll(keepingCapacity: true) }
+            }
+            for entry in pending {
+                entry.continuation.resume(returning: YouTubeVideos(items: result.filter { entry.ids.contains($0.id) }))
+            }
+        } catch {
+            for entry in pending { entry.continuation.resume(throwing: error) }
+        }
+    }
+
+    func diagnostics() async -> LiveDiagnostics {
+        var state = "not configured"
+        var version: String?
+        if let base = configuration.resolverURL {
+            struct Health: Decodable { var version: String }
+            do {
+                version = try JSONDecoder().decode(Health.self, from: try await http.send(URLRequest(url: base.appendingPathComponent("health")))).version
+                state = "reachable"
+            } catch { state = "unavailable" }
+        }
+        return LiveDiagnostics(sidecar: state, streamlinkVersion: version,
+            twitchToken: configuration.twitchClientID == nil ? "not configured" : (token?.expires ?? .distantPast) > Date() ? "valid" : "pending or expired",
+            youtubeUsed: (try? budget.used()) ?? 0, youtubeBudget: YouTubeBudget.limit, youtubeDay: YouTubeBudget.day(Date()))
     }
 
     private func offline() -> LiveStatus {

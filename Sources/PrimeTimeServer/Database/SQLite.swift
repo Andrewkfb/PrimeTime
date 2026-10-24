@@ -119,6 +119,21 @@ final class Database: @unchecked Sendable {
         }
     }
 
+    func withLock<T>(_ body: () throws -> T) rethrows -> T { try locked(body) }
+
+    /// SQLite's backup API includes committed WAL pages and produces a standalone database.
+    func snapshot(to path: String) throws {
+        try locked {
+            var target: OpaquePointer?
+            guard sqlite3_open(path, &target) == SQLITE_OK, let target else { throw lastError(SQLITE_ERROR) }
+            defer { sqlite3_close(target) }
+            guard let backup = sqlite3_backup_init(target, "main", handle, "main") else { throw lastError(SQLITE_ERROR) }
+            let status = sqlite3_backup_step(backup, -1)
+            let finish = sqlite3_backup_finish(backup)
+            guard status == SQLITE_DONE, finish == SQLITE_OK else { throw lastError(status) }
+        }
+    }
+
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }

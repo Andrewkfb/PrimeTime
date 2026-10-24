@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Hummingbird
 import HummingbirdTesting
 import PrimeTimeCore
@@ -39,8 +42,7 @@ import Testing
     let libraries = try await client.libraries()
     #expect(libraries == [ProviderLibrary(id: "movies", name: "Movies", kind: "movies", locations: ["/media/Movies"]),
                           ProviderLibrary(id: "videos", name: "Home Videos", kind: nil, locations: [])])
-    #expect(client.streamURL(itemID: "abc").absoluteString
-            == "http://nas:8096/jellyfin/Videos/abc/stream.mp4?api_key=test-secret&static=true")
+    #expect(client.streamURL(itemID: "abc") == nil) // Never expose the server API key.
     #expect(client.webURL(itemID: "abc").absoluteString == "http://nas:8096/jellyfin/web/#/details?id=abc")
 }
 

@@ -30,7 +30,7 @@ struct ServerConfiguration: Sendable {
         if url.isEmpty && key.isEmpty {
             jellyfin = nil
         } else {
-            jellyfin = try JellyfinConfiguration(url: url, apiKey: key, userID: environment["JELLYFIN_USER_ID"])
+            jellyfin = try JellyfinConfiguration(url: url, apiKey: key, userID: environment["JELLYFIN_USER_ID"], playbackToken: environment["JELLYFIN_PLAYBACK_TOKEN"])
         }
     }
 
@@ -40,10 +40,11 @@ struct ServerConfiguration: Sendable {
 struct JellyfinConfiguration: Sendable {
     let baseURL: URL
     let apiKey: String
+    let playbackToken: String?
     /// The user whose watch state and favorites PrimeTime reads. Optional when Jellyfin has one user.
     let userID: String?
 
-    init(url: String, apiKey: String, userID: String? = nil) throws {
+    init(url: String, apiKey: String, userID: String? = nil, playbackToken: String? = nil) throws {
         guard let components = URLComponents(string: url),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
               let host = components.host, !host.isEmpty,
@@ -58,6 +59,11 @@ struct JellyfinConfiguration: Sendable {
         guard userID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else {
             throw ConfigurationError("JELLYFIN_USER_ID must be a Jellyfin user ID.")
         }
+        let playbackToken = playbackToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard playbackToken == nil || (playbackToken != apiKey && !(playbackToken ?? "").contains("\r") && !(playbackToken ?? "").contains("\n") && !(playbackToken ?? "").contains("\"")) else {
+            throw ConfigurationError("JELLYFIN_PLAYBACK_TOKEN must be a separate non-admin user token.")
+        }
+        self.playbackToken = playbackToken?.isEmpty == false ? playbackToken : nil
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.userID = userID.isEmpty ? nil : userID

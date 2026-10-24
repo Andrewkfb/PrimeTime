@@ -1,0 +1,25 @@
+name: Linux acceptance
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: swift:6.2.3-jammy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install check tools
+        run: apt-get update && apt-get install -y python3
+      - name: Swift tests and platform goldens
+        run: Scripts/test.sh
+      - name: HTTP smoke
+        run: python3 Scripts/smoke-test.py
+      - name: JavaScript syntax
+        run: for file in Public/src/*.js; do node --input-type=module --check < "$file"; done
+      - name: Sidecar syntax
+        run: python3 -m py_compile docker/streamlink/resolve.py

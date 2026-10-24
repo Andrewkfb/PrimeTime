@@ -1,0 +1,10 @@
+{
+  "creator" : {
+    "platform" : "twitch",
+    "quality" : "best",
+    "url" : "https://www.twitch.tv/contract_test"
+  },
+  "status" : {
+    "state" : "checking"
+  }
+}

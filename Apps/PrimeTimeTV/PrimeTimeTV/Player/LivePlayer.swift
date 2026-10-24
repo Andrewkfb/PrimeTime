@@ -21,7 +21,7 @@ final class LivePlayer {
     }
 
     /// Behind live by more than this shows the Return to Live pill.
-    static let liveTolerance: TimeInterval = 3
+    static let liveTolerance = LivePlaybackRules.liveTolerance
 
     let player = AVQueuePlayer()
     private(set) var channel: ChannelSummary?
@@ -59,8 +59,7 @@ final class LivePlayer {
     private var watched = WatchedTracker()
     private var generation = 0
     private var pausedAt: Date?
-    private var loopPosition: Date?
-    private var loopClock: Date?
+    private var loopClock: LoopPlaybackClock?
     private var retry: Task<Void, Never>?
     private var extending = false
     private var preparingNext: ObjectIdentifier?
@@ -215,7 +214,11 @@ final class LivePlayer {
         guard run == generation else { return }
         // Live is measured after loading, so the time it took isn't lost.
         let start = target ?? Date()
-        let offset = airing.mediaOffset(at: start)
+        guard let offset = LivePlaybackRules.tuneInOffset(for: airing, at: start) else {
+            // Loading may have taken us past this airing's end. Select the current airing again.
+            await play(at: target, run: run)
+            return
+        }
         let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
         _ = await player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
         guard run == generation else { return }
@@ -238,10 +241,12 @@ final class LivePlayer {
         if isPaused {
             isPaused = false
             pausedAt = nil
-            if let current, current.loop == true { configureLoop(current, at: position ?? current.start) }
+            loopClock?.resume(at: Date())
             player.play()
         } else {
             isPaused = true
+            loopClock?.pause(at: Date())
+            if let loopClock { position = loopClock.position(at: Date()) }
             pausedAt = position
             player.pause()
         }
@@ -289,10 +294,9 @@ final class LivePlayer {
         guard status == .playing, let current else { return }
         if current.airingKind == "live" { return }
         let now = Date()
-        let earliest = timeline.airings.first?.start ?? current.start
-        var target = min(max(requested, earliest), now)
-        let live = target >= now.addingTimeInterval(-Self.liveTolerance)
-        if live { target = now }
+        let seek = LivePlaybackRules.seekTarget(requested: requested,
+                                               earliest: timeline.airings.first?.start ?? current.start, now: now)
+        let target = seek.date, live = seek.isLive
         if target >= current.start, target < current.end {
             let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
             player.seek(to: CMTime(seconds: current.mediaOffset(at: target), preferredTimescale: 600),
@@ -328,16 +332,17 @@ final class LivePlayer {
         airings = [:]
         preparingNext = nil
         hasPicture = false
-        loopPosition = nil; loopClock = nil
+        loopClock = nil
         player.actionAtItemEnd = .advance
     }
 
     /// Keeps the next airing queued so the handoff is seamless, fetching more of the schedule when needed.
     private func topUpQueue() {
         let items = player.items()
-        guard preparingNext == nil, items.count < 2, let last = items.last, let airing = airings[ObjectIdentifier(last)] else { return }
-        if airing.airingKind == "live" { return }
-        if let next = timeline.next(after: airing) {
+        guard let last = items.last, let airing = airings[ObjectIdentifier(last)] else { return }
+        switch LivePlaybackRules.queueAction(timeline: timeline, after: airing,
+                                            queuedCount: items.count, preparingNext: preparingNext != nil) {
+        case .append(let next):
             if let item = makeItem(next) {
                 if let point = next.inPoint, point > 0 {
                     let run = generation, id = ObjectIdentifier(item)
@@ -350,8 +355,10 @@ final class LivePlayer {
                     }
                 } else { player.insert(item, after: last) }
             }
-        } else {
+        case .extendTimeline:
             extendTimeline()
+        case .wait:
+            break
         }
     }
 
@@ -385,9 +392,9 @@ final class LivePlayer {
         if airing.id != current?.id { advanced(to: airing) }
         if let pausedAt {
             position = pausedAt
-        } else if airing.loop == true, let loopPosition, let loopClock {
-            position = loopPosition.addingTimeInterval(clock.timeIntervalSince(loopClock))
-            if position! >= airing.end {
+        } else if airing.loop == true, let loopClock {
+            position = loopClock.position(at: clock)
+            if LivePlaybackRules.endAction(for: airing, at: position!) == .advance {
                 player.actionAtItemEnd = .advance
                 if player.items().count > 1 { player.advanceToNextItem(); if let next = player.currentItem.flatMap({ airings[ObjectIdentifier($0)] }) { advanced(to: next) } }
                 else { restart(at: isBehindLive ? airing.end : nil, status: .tuning) }
@@ -400,8 +407,7 @@ final class LivePlayer {
                 position = clock.addingTimeInterval(-max(0, range.end.seconds - item.currentTime().seconds))
             } else { position = clock }
         } else {
-            let seconds = item.currentTime().seconds
-            if seconds.isFinite { position = airing.start.addingTimeInterval(seconds - (airing.inPoint ?? 0)) }
+            if let mapped = LivePlaybackRules.position(for: airing, mediaSeconds: item.currentTime().seconds) { position = mapped }
         }
         hasPicture = player.timeControlStatus == .playing || (isPaused && item.status == .readyToPlay)
     }
@@ -424,8 +430,8 @@ final class LivePlayer {
     private func itemEnded(_ id: ObjectIdentifier?) {
         guard let id, let airing = airings[id] else { return }
         if airing.loop == true, current?.id == airing.id {
-            if (position ?? Date()) < airing.end {
-                player.seek(to: CMTime(seconds: airing.inPoint ?? 0, preferredTimescale: 600))
+            if case .repeatFrom(let point) = LivePlaybackRules.endAction(for: airing, at: position ?? Date()) {
+                player.seek(to: CMTime(seconds: point, preferredTimescale: 600))
                 if !isPaused { player.play() }
             }
             return
@@ -435,8 +441,8 @@ final class LivePlayer {
 
     private func configureLoop(_ airing: Airing, at position: Date) {
         player.actionAtItemEnd = airing.loop == true ? .none : .advance
-        loopPosition = airing.loop == true ? position : nil
-        loopClock = airing.loop == true ? Date() : nil
+        loopClock = airing.loop == true ? LoopPlaybackClock(position: position, now: Date()) : nil
+        if isPaused { loopClock?.pause(at: Date()) }
     }
 
     private func itemFailed(_ id: ObjectIdentifier?, message: String) {

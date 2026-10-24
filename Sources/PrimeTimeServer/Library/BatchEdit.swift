@@ -75,6 +75,7 @@ struct BatchResult: ResponseCodable {
     var applied: Bool
     var changed: Int
     var failed: Int
+    var batchID: String? = nil
 }
 
 func addBatchRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
@@ -116,26 +117,22 @@ func addBatchRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServic
             return BatchResult(items: list, applied: false, changed: list.filter(\.changed).count, failed: 0)
         }
         let provider = try requireProvider(services.provider)
-        var results: [BatchItem] = []
-        var synced: [String] = []
-        for (item, providerID) in items {
-            var result = item
-            if item.changed {
-                do {
-                    try await provider.editItem(itemID: providerID, edits: body.edits)
-                    synced.append(providerID)
-                } catch let error as JellyfinError {
-                    result.error = error.description
-                } catch {
-                    result.error = "Jellyfin couldn't save this item."
-                }
-            }
-            results.append(result)
-        }
-        if !synced.isEmpty {
-            await services.sync.enqueueChanges(changed: synced, removed: [], delay: .zero)
-            await services.sync.flushChanges()
-        }
-        return BatchResult(items: results, applied: true, changed: synced.count, failed: results.filter { $0.error != nil }.count)
+        let result = try await services.batchEditor.apply(items, edits: body.edits, provider: provider)
+        await services.sync.enqueueChanges(changed: items.map(\.1), removed: [], delay: .zero)
+        await services.sync.flushChanges()
+        services.log?.record(.batch, outcome: result.failed == 0 ? .succeeded : .failed)
+        return result
+    }
+    api.get("library/batches") { _, _ in
+        RecentBatches(batches: try await services.batchEditor.recent())
+    }
+    api.post("library/batches/:id/revert") { _, context -> BatchResult in
+        let batch = try context.parameters.require("id", as: String.self)
+        let result = try await services.batchEditor.revert(batch, provider: requireProvider(services.provider))
+        let ids = try db.query("SELECT provider_id FROM metadata_undo WHERE batch_id = ?", batch).compactMap { $0.string("provider_id") }
+        await services.sync.enqueueChanges(changed: ids, removed: [], delay: .zero)
+        await services.sync.flushChanges()
+        services.log?.record(.batch, outcome: result.failed == 0 ? .succeeded : .failed)
+        return result
     }
 }

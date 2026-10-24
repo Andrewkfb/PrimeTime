@@ -139,7 +139,6 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
 
     api.delete("channels/:id") { _, context -> Response in
         let id = try context.parameters.require("id", as: Int.self)
-        if let file = try store.logoFile(id: id) { try? FileManager.default.removeItem(atPath: services.logoPath(file)) }
         guard try services.db.run("DELETE FROM channels WHERE id = ?", id) == 1 else { throw HTTPError(.notFound) }
         return Response(status: .noContent)
     }
@@ -233,17 +232,17 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let body = try await request.body.collect(upTo: LogoUpload.maxBytes + 1)
         guard body.readableBytes <= LogoUpload.maxBytes else { throw HTTPError(.contentTooLarge, message: "Logos can be up to 2 MB.") }
         guard body.readableBytes > 0 else { throw HTTPError(.badRequest, message: "The logo is empty.") }
+        return try services.db.withLock {
         try FileManager.default.createDirectory(atPath: services.logoPath(""), withIntermediateDirectories: true)
-        if let old = try store.logoFile(id: id) { try? FileManager.default.removeItem(atPath: services.logoPath(old)) }
         let file = "\(id)-\(UUID().uuidString.prefix(8).lowercased()).\(ext)"
         try Data(buffer: body).write(to: URL(fileURLWithPath: services.logoPath(file)))
         try store.setLogoFile(id: id, file, now: isoNow())
         return try store.summary(id: id)!
+        }
     }
 
     api.delete("channels/:id/logo") { _, context -> ChannelSummary in
         let id = try context.parameters.require("id", as: Int.self)
-        if let old = try store.logoFile(id: id) { try? FileManager.default.removeItem(atPath: services.logoPath(old)) }
         try store.setLogoFile(id: id, nil, now: isoNow())
         guard let summary = try store.summary(id: id) else { throw HTTPError(.notFound) }
         return summary
