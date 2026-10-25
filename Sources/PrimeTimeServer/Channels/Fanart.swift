@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Hummingbird
 
 /// fanart.tv logos for a channel's movies and shows (optional; needs FANART_API_KEY). fanart.tv has no
