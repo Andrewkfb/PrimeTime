@@ -78,12 +78,14 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
         let draft = try await request.decode(as: CollectionDraft.self, context: context)
         try collectionError { try db.transaction { try store.update(id: id, draft, now: isoNow()) } }
         try await rebuildUsers(id)
+        await services.publisher.refresh(id)
         return try detail(id)
     }
 
     api.delete("collections/:id") { _, context -> CollectionDeleted in
         let id = try context.parameters.require("id", as: Int.self)
         guard try store.draft(id: id) != nil else { throw HTTPError(.notFound) }
+        try await services.publisher.prepareDelete(id)
         let affected = try db.transaction { try store.delete(id: id) }
         if !affected.isEmpty { try await playout.rebuild(channelIDs: affected) }
         return CollectionDeleted(channels: affected)

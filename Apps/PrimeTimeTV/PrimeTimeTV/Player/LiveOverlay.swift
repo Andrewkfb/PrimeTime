@@ -60,6 +60,8 @@ struct LiveOverlay: View {
                         : "PrimeTime has been told. The channel returns at \(Format.time(airing.end)).")
         case .failed(let message):
             SlateView(title: "Can't reach PrimeTime", message: message)
+        case .playbackUnavailable:
+            SlateView(title: "Playback unavailable", message: "Check Jellyfin, its non-admin playback credential and the network in web Settings. Trying again shortly.")
         case .tuning where !model.transitionVisible:
             ProgressView().scaleEffect(1.5)
         default:
@@ -144,6 +146,7 @@ struct InfoBanner: View {
     private var statusTitle: String {
         switch live.status {
         case .offAir: "Off the air"
+        case .playbackUnavailable: "Playback unavailable"
         case .failed: "Can't reach PrimeTime"
         default: "Tuning…"
         }
@@ -266,6 +269,7 @@ struct BannerButton: View {
         case .guide: "list.bullet.rectangle"
         case .keypad: "circle.grid.3x3"
         case .lastChannel: "arrow.uturn.backward"
+        case .tracks: "captions.bubble"
         }
     }
 

@@ -114,20 +114,25 @@ struct OnDemandQueries {
         let shows = try rows("\(select) WHERE i.kind = 'series' AND i.missing = 0 ORDER BY i.sort_title")
         let videos = try db.query("""
             SELECT g.id, g.name, g.numbered_course, g.favorite,
-              (SELECT f.id FROM items f WHERE f.video_group_id = g.id AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
-            FROM video_groups g WHERE g.missing = 0 ORDER BY g.name
+              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+            FROM video_groups g WHERE g.missing = 0 AND g.parent_id IS NULL ORDER BY g.name
             """).map(group)
         let index = try RuleIndex.load(db)
-        let collections = try CollectionStore(db: db).summaries(index: index).map { summary in
+        let summaries = try CollectionStore(db: db).summaries(index: index)
+        let collections = try summaries.map { summary in
             let favorite = try db.query("SELECT favorite FROM collections WHERE id = ?", summary.id).first?.bool("favorite") ?? false
             return OnDemandItem(id: summary.id, kind: "primeCollection", title: summary.title,
                          subtitle: summary.countText, imageURL: summary.imageURL, favorite: favorite)
+        }
+        let movieCollectionIDs = Set(try db.query("SELECT id FROM collections WHERE in_movies = 1").compactMap { $0.int("id") })
+        let movieCollections = zip(summaries, collections).compactMap { summary, item in
+            summary.type == "movie" && movieCollectionIDs.contains(summary.id) ? item : nil
         }
         let jellyfin = try db.query("SELECT id, title FROM provider_collections WHERE missing = 0 ORDER BY sort_title")
             .map { OnDemandItem(id: $0.int("id") ?? 0, kind: "jellyfinCollection", title: $0.string("title") ?? "") }
         return OnDemandHome(shelves: [
             OnDemandShelf(title: "Continue Watching", items: resume),
-            OnDemandShelf(title: "Movies", items: movies),
+            OnDemandShelf(title: "Movies", items: movies + movieCollections),
             OnDemandShelf(title: "TV Shows", items: shows),
             OnDemandShelf(title: "Videos", items: videos),
             OnDemandShelf(title: "Collections", items: collections + jellyfin),
@@ -142,13 +147,15 @@ struct OnDemandQueries {
 
     func detail(kind: String, id: Int) throws -> OnDemandDetail? {
         if kind == "videoGroup" {
-            guard let group = try db.query("SELECT g.*, (SELECT f.id FROM items f WHERE f.video_group_id = g.id AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video FROM video_groups g WHERE g.id = ? AND g.missing = 0", id).first else { return nil }
-            let children = try rows("SELECT i.*, NULL AS series_title FROM items i WHERE i.video_group_id = ? AND i.missing = 0 ORDER BY i.group_order, i.relative_path", id)
+            guard let group = try db.query("SELECT g.*, (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video FROM video_groups g WHERE g.id = ? AND g.missing = 0", id).first else { return nil }
+            let children = try rows("SELECT i.*, NULL AS series_title FROM items i WHERE i.id IN (SELECT item_id FROM video_group_members WHERE group_id = ?) AND i.missing = 0 ORDER BY i.group_order, i.relative_path", id)
             return OnDemandDetail(item: self.group(group), overview: nil, streamURL: nil, children: children,
                                   similar: [], channels: try channels(kind: "videoGroup", id: id),
                                   nextItemID: children.first(where: { $0.positionTicks > 0 && !$0.played && $0.playable })?.id
                                       ?? children.first(where: { !$0.played && $0.playable })?.id ?? children.first?.id,
-                                  numberedCourse: group.bool("numbered_course") ?? false)
+                                  numberedCourse: group.bool("numbered_course") ?? false,
+                                  folders: try db.query("SELECT * FROM video_groups WHERE parent_id = ? AND missing = 0 ORDER BY name", id).map(self.group),
+                                  parent: try group.int("parent_id").flatMap { try db.query("SELECT * FROM video_groups WHERE id = ?", $0).first.map(self.group) })
         }
         if kind == "primeCollection" {
             let store = CollectionStore(db: db)
@@ -182,12 +189,11 @@ struct OnDemandQueries {
             children = try rows("SELECT i.*, NULL AS series_title FROM items i WHERE i.series_id = ? AND i.kind = 'episode' AND i.missing = 0 ORDER BY COALESCE(i.season_number,9999), COALESCE(i.episode_number,9999), i.sort_title", id)
         }
         var next: Int?
+        var siblings: [OnDemandItem]?
         if kind == "episode" || kind == "video" {
-            let siblings = try rows("SELECT i.*, NULL AS series_title FROM items i WHERE i.\(kind == "episode" ? "series_id" : "video_group_id") = ? AND i.kind = ? AND i.missing = 0 ORDER BY \(kind == "episode" ? "COALESCE(i.season_number,9999), COALESCE(i.episode_number,9999)" : "i.group_order"), i.sort_title", row.int(kind == "episode" ? "series_id" : "video_group_id") ?? -1, kind)
-            let following = siblings.drop(while: { $0.id != id }).dropFirst()
-            next = kind == "episode"
-                ? following.first(where: { $0.seasonNumber == selected.seasonNumber })?.id
-                : following.first?.id
+            let ordered = try rows("SELECT i.*, NULL AS series_title FROM items i WHERE i.\(kind == "episode" ? "series_id" : "video_group_id") = ? AND i.kind = ? AND i.missing = 0 ORDER BY \(kind == "episode" ? "COALESCE(i.season_number,9999), COALESCE(i.episode_number,9999)" : "i.group_order"), i.sort_title, i.id", row.int(kind == "episode" ? "series_id" : "video_group_id") ?? -1, kind)
+            siblings = ordered.filter { $0.playable && (kind != "episode" || $0.seasonNumber == selected.seasonNumber) }
+            next = siblings?.drop(while: { $0.id != id }).dropFirst().first?.id
         }
         let similar: [OnDemandItem] = kind == "movie" ? try rows("""
             SELECT i.*, NULL AS series_title FROM items i WHERE i.kind = 'movie' AND i.id <> ? AND i.missing = 0
@@ -202,17 +208,40 @@ struct OnDemandQueries {
             children: children, similar: similar, channels: try channels(kind: channelKind, id: channelID),
             nextItemID: next ?? (kind == "series" ? children.first(where: { $0.positionTicks > 0 && !$0.played && $0.playable })?.id
                 ?? children.first(where: { !$0.played && $0.playable })?.id ?? children.first?.id : nil),
-            numberedCourse: false)
+            numberedCourse: false, siblings: siblings)
     }
 
     private func channels(kind: String, id: Int) throws -> [OnDemandChannel] {
+        // Container IDs belong to independent tables. Expand membership before matching airings.
+        let ids: [Int]
+        switch kind {
+        case "primeCollection":
+            let store = CollectionStore(db: db)
+            guard let draft = try store.draft(id: id) else { return [] }
+            ids = try store.play(draft, index: RuleIndex.load(db)).itemIDs
+        case "videoGroup":
+            ids = try db.query("SELECT id FROM items WHERE id IN (SELECT item_id FROM video_group_members WHERE group_id = ?) AND missing = 0", id).compactMap { $0.int("id") }
+        case "collection":
+            ids = try db.query("""
+                SELECT i.id FROM items i WHERE i.missing = 0 AND
+                (i.id IN (SELECT item_id FROM provider_collection_items WHERE collection_id = ?)
+                 OR i.series_id IN (SELECT item_id FROM provider_collection_items WHERE collection_id = ?))
+                """, id, id).compactMap { $0.int("id") }
+        case "series":
+            ids = try db.query("SELECT id FROM items WHERE series_id = ? AND missing = 0", id).compactMap { $0.int("id") }
+        case "movie", "episode", "video": ids = [id]
+        default: return []
+        }
+        guard !ids.isEmpty else { return [] }
+        let membership = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
         let now = Int(Date().timeIntervalSince1970)
         let rows = try db.query("""
             SELECT DISTINCT c.number, c.name, a.start, a.end FROM airings a JOIN channels c ON c.id = a.channel_id
             JOIN items i ON i.id = a.item_id
-            WHERE a.end > ? AND a.start < ? AND (a.item_id = ? OR (? = 'series' AND i.series_id = ?))
+            WHERE a.end > ? AND a.start < ? AND i.missing = 0
+              AND a.item_id IN (SELECT value FROM json_each(?))
             ORDER BY a.start LIMIT 8
-            """, now, now + 7 * 86_400, id, kind, id)
+            """, now, now + 7 * 86_400, membership)
         return rows.map { row in
             OnDemandChannel(number: row.int("number") ?? 0, name: row.string("name") ?? "",
                             current: (row.int("start") ?? 0) <= now, starts: Date(timeIntervalSince1970: Double(row.int("start") ?? now)))

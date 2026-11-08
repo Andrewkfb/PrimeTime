@@ -1,4 +1,9 @@
 import Foundation
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -25,11 +30,15 @@ private func scratch() throws -> URL {
     collection.rule = SmartRule(expr: "MOVIE")
     collection.entries = [.init(kind: .movie, refID: movie)]
     let collectionID = try CollectionStore(db: db).create(collection, now: isoNow())
+    try db.run("INSERT INTO collection_publications (collection_id, marker, enabled, server_id, remote_id) VALUES (?, 'backup-owned', 1, 'fixture-server', 'fixture-mirror')", collectionID)
+    let nestedID = try #require(try db.query("SELECT id FROM video_groups WHERE name = 'Extras'").first?.int("id"))
+    try db.run("UPDATE video_groups SET numbered_course = 1, favorite = 1 WHERE id = ?", nestedID)
     try db.run("UPDATE collections SET image_file = 'test.png' WHERE id = ?", collectionID)
     var programming = ChannelProgramming(); programming.mode = .programmed
     var slot = ProgramSlot(); slot.id = "saved-slot"; slot.startMinute = 0
     slot.entry = .init(kind: .primeCollection, refID: collectionID)
     programming.templates = [DayTemplate(id: "saved-day", slots: [slot])]
+    programming.overrides = [DatedOverride(date: "2027-01-16", template: DayTemplate(id: "copied", name: "Backup special", slots: [slot]))]
     let programmed = try ChannelStore(db: db).create(ChannelDraft(name: "Programmed", entries: [.init(kind: .rule, refID: 0, rule: SmartRule(expr: "MOVIE")), .init(kind: .primeCollection, refID: collectionID)], programming: programming), now: isoNow())
     try db.run("INSERT INTO settings VALUES ('test', 'saved')")
     try db.run("UPDATE channels SET logo_file = 'test.png' WHERE id = ?", id)
@@ -57,6 +66,10 @@ private func scratch() throws -> URL {
     #expect(try ChannelStore(db: restored).draft(id: programmed)?.entries.first?.rule == SmartRule(expr: "MOVIE"))
     #expect(try restored.query("SELECT value FROM settings WHERE key = 'test'").first?.string("value") == "saved")
     #expect(try restored.query("SELECT COUNT(*) AS n FROM channel_group_members").first?.int("n") == 1)
+    #expect(try restored.query("SELECT marker FROM collection_publications WHERE collection_id = ?", collectionID).first?.string("marker") == "backup-owned")
+    let nested = try #require(try restored.query("SELECT * FROM video_groups WHERE id = ?", nestedID).first)
+    #expect(nested.int("parent_id") != nil && nested.int("root_id") != nil)
+    #expect(nested.bool("numbered_course") == true && nested.bool("favorite") == true)
     let playout = PlayoutService(db: restored, now: { clock.now })
     let reconnect = AppServices(provider: provider, db: restored, playout: playout)
     await reconnect.sync.runFull(trigger: "test")
@@ -134,6 +147,27 @@ private func scratch() throws -> URL {
     }
 }
 
+@Test func playbackCredentialRecoversAfterTransientValidationFailure() async throws {
+    actor Responses {
+        var status = 200
+        func set(_ value: Int) { status = value }
+        func response() -> HTTPResult {
+            HTTPResult(status: status, data: Data(#"{"Id":"viewer","Policy":{"IsAdministrator":false,"EnableMediaPlayback":true}}"#.utf8))
+        }
+    }
+    let responses = Responses()
+    let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture.invalid", apiKey: "fixture-admin", userID: "viewer", playbackToken: "fixture-viewer")) { _ in await responses.response() }
+    #expect(client.streamURL(itemID: "movie") == nil)
+    await client.validatePlaybackCredential()
+    #expect(client.streamURL(itemID: "movie") != nil)
+    await responses.set(503)
+    await client.validatePlaybackCredential()
+    #expect(client.streamURL(itemID: "movie") == nil)
+    await responses.set(200)
+    await client.validatePlaybackCredential()
+    #expect(client.streamURL(itemID: "movie") != nil)
+}
+
 @Test func batchUndoUsesFreshMetadataAndProtectsLaterChanges() async throws {
     let (db, provider, services, _) = try await playoutFixture()
     let id = try itemID(db, "m1")
@@ -195,7 +229,11 @@ private func scratch() throws -> URL {
     }
     let entries = (1...40).map { ChannelEntry(kind: .movie, refID: $0) }
     var channels: [Int] = []
-    for number in 1...50 { channels.append(try ChannelStore(db: db).create(ChannelDraft(name: "Channel \(number)", number: number, orderMode: .random, entries: entries), now: isoNow())) }
+    for number in 1...50 {
+        var draft = ChannelDraft(name: "Channel \(number)", number: number, orderMode: .random, entries: entries)
+        if number > 25 { draft.programming.mode = .programmed }
+        channels.append(try ChannelStore(db: db).create(draft, now: isoNow()))
+    }
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let playout = PlayoutService(db: db, now: { now })
     let start = Date(); try await playout.refreshAll(); let buildSeconds = Date().timeIntervalSince(start)
@@ -203,12 +241,25 @@ private func scratch() throws -> URL {
     let guide = try GuideQueries(db: db, provider: nil).airings(channelIDs: channels, from: 1_800_000_000, to: 1_800_086_400, merged: true)
     let bytes = try JSONEncoder().encode(guide).count
     let guideSeconds = Date().timeIntervalSince(guideStart)
+    var usage = rusage()
+    #if os(Linux)
+    let memoryStatus = getrusage(Int32(RUSAGE_SELF.rawValue), &usage)
+    let peakRSSBytes = Int64(usage.ru_maxrss) * 1024
+    #else
+    let memoryStatus = getrusage(RUSAGE_SELF, &usage)
+    let peakRSSBytes = Int64(usage.ru_maxrss)
+    #endif
+    #expect(memoryStatus == 0 && peakRSSBytes > 0)
     #expect(guide.count == 50)
     #expect(try db.query("SELECT MIN(last) AS horizon FROM (SELECT MAX(end) AS last FROM airings GROUP BY channel_id)").first?.int("horizon") ?? 0 >= 1_800_000_000 + 7 * 86400)
     // NAS budgets are deliberately unset until measured; setting them makes the measurement a gate.
     if let limit = ProcessInfo.processInfo.environment["PRIMETIME_BUILD_BUDGET_SECONDS"].flatMap(Double.init) { #expect(buildSeconds <= limit) }
     if let limit = ProcessInfo.processInfo.environment["PRIMETIME_GUIDE_BUDGET_SECONDS"].flatMap(Double.init) { #expect(guideSeconds <= limit) }
-    print("PERFORMANCE: 50 channels / 7 days build=\(buildSeconds)s; 24h guide=\(guideSeconds)s bytes=\(bytes)")
+    if let value = ProcessInfo.processInfo.environment["PRIMETIME_MEMORY_BUDGET_MB"] {
+        let limit = try #require(Double(value), "PRIMETIME_MEMORY_BUDGET_MB must be a positive MiB value")
+        #expect(limit.isFinite && limit > 0 && Double(peakRSSBytes) <= limit * 1024 * 1024)
+    }
+    print("PERFORMANCE: 50 channels (25 Simple, 25 Programmed) / 7 days build=\(buildSeconds)s; 24h guide=\(guideSeconds)s bytes=\(bytes); processPeakRSSBytes=\(peakRSSBytes)")
 }
 
 private actor QuotaFixture {

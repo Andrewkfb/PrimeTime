@@ -456,7 +456,8 @@ function renderGroupDrawer(drawer, d) {
     ${drawerHead(e, "wide-art", `${h(d.libraryName)} · ${e.count} ${e.count === 1 ? "video" : "videos"} · ${formatRuntime(e.runtimeTicks)}`)}
     <dl class="facts" style="margin-top:12px">
       <dt>Folder</dt><dd class="path">${h(d.path)}</dd>
-      ${d.subfolders.length ? `<dt>Merged</dt><dd>${d.subfolders.map((f) => `<span class="chip">${h(f)}</span>`).join(" ")}</dd>` : ""}
+      ${d.parentID ? `<dt>Parent</dt><dd><button class="btn" data-open="${d.parentID}" data-kind="videoGroup">Parent folder</button></dd>` : ""}
+      ${d.folders?.length ? `<dt>Folders</dt><dd>${d.folders.map((f) => `<button class="btn" data-open="${f.id}" data-kind="videoGroup">${h(f.title)}</button>`).join(" ")}</dd>` : ""}
     </dl>
     <h3>Videos in filename order</h3>
     <ol class="video-list">${d.videos.map((v, i) => `<li data-open="${v.id}" data-kind="video"><span class="n">${v.status === "missing" ? "–" : i + 1}</span>

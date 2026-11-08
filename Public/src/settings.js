@@ -1,4 +1,4 @@
-// Settings: channel groups, renumbering, the playout panel, server-wide Apple TV settings and appearance.
+// Settings: channel groups, renumbering, the playout panel, server-wide TV settings and appearance.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatDateTime } from "./main.js";
 
@@ -25,7 +25,7 @@ export function renderSettings(view) {
     <section class="panel" id="batches-panel"><h2>Recent metadata batches</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="renumber-panel"></section>
-    <section class="panel" id="appletv-panel"><h2>Apple TV</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="appletv-panel"><h2>TV clients</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="playout-panel"><h2>Playout</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="appearance-panel"></section>`;
   loadSystem();
@@ -93,7 +93,7 @@ export function renderSettings(view) {
   function renderGroups() {
     const el = document.getElementById("groups-panel");
     el.innerHTML = `<h2>Channel groups</h2>
-      <p class="meta">Groups filter the guide on the Apple TV and here. A channel can be in several. Deleting a group keeps its channels.</p>
+      <p class="meta">Groups filter the guide on TV clients and here. A channel can be in several. Deleting a group keeps its channels.</p>
       <ul class="settings-list">${state.groups.map((g) => `
         <li data-id="${g.id}"><input value="${h(g.name)}" maxlength="40" aria-label="Group name"><span class="meta">${g.channelCount} ${g.channelCount === 1 ? "channel" : "channels"}</span>
           <span class="spacer"></span><button type="button" class="btn small" data-rename>Rename</button><button type="button" class="btn small" data-delete>Delete</button></li>`).join("")
@@ -162,17 +162,17 @@ export function renderSettings(view) {
     }
   }
 
-  // MARK: Apple TV
+  // MARK: TV clients
 
   async function loadAppleTV() {
     const el = document.getElementById("appletv-panel");
     let settings, clips;
     try { [settings, clips] = await Promise.all([api.appleTV(), api.transitionClips()]); }
-    catch (error) { el.innerHTML = `<h2>Apple TV</h2><p class="meta">${h(error.message)}</p>`; return; }
+    catch (error) { el.innerHTML = `<h2>TV clients</h2><p class="meta">${h(error.message)}</p>`; return; }
     if (state.disposed) return;
     const select = (id, value, options) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${String(v) === String(value) ? "selected" : ""}>${h(l)}</option>`).join("")}</select>`;
-    el.innerHTML = `<h2>Apple TV</h2>
-      <p class="meta">These apply to every Apple TV and can also be changed on any Apple TV. Only the server address and Reduce Motion stay per device.</p>
+    el.innerHTML = `<h2>TV clients</h2>
+      <p class="meta">These apply to every TV client and can also be changed on any TV client. Only the server address and Reduce Motion stay per device.</p>
       <div class="settings-grid">
         <label><input type="checkbox" id="tv-boot" ${settings.bootToLastChannel ? "checked" : ""}> Boot into the last channel</label><span></span>
         <span>Info banner hides after</span>${select("tv-banner", settings.bannerSeconds, [[3, "3 seconds"], [5, "5 seconds"], [8, "8 seconds"]])}
@@ -184,8 +184,8 @@ export function renderSettings(view) {
         <label><input type="checkbox" id="tv-sound" ${settings.transitionSound ? "checked" : ""}> Play transition clip sound</label><span></span>
         <span>Auto Play (on-demand, Milestone 5)</span>${select("tv-autoplay", settings.autoPlay, [["next", "Play next item"], ["prompt", "Prompt"], ["off", "Off"]])}
       </div>
-      <p class="meta">Choose a short playable video from your Jellyfin Videos library. Each Apple TV downloads and caches it.</p>
-      <button type="button" class="btn primary" id="tv-save">Save Apple TV settings</button>`;
+      <p class="meta">Choose a short playable video from your Jellyfin Videos library. Each TV client downloads and caches it.</p>
+      <button type="button" class="btn primary" id="tv-save">Save TV settings</button>`;
     el.querySelector("#tv-save").addEventListener("click", async () => {
       const body = {
         ...settings,
@@ -199,7 +199,7 @@ export function renderSettings(view) {
         transitionSound: el.querySelector("#tv-sound").checked,
         autoPlay: el.querySelector("#tv-autoplay").value,
       };
-      try { settings = await api.saveAppleTV(body); toast("Apple TV settings saved"); } catch (error) { toast(error.message); }
+      try { settings = await api.saveAppleTV(body); toast("TV settings saved"); } catch (error) { toast(error.message); }
     });
   }
 

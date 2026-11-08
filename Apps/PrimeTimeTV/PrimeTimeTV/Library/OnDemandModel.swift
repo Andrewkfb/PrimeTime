@@ -14,6 +14,7 @@ final class OnDemandModel {
     var paused = false
     var positionSeconds = 0.0
     let player = AVPlayer()
+    @ObservationIgnored private(set) lazy var tracks = PlaybackTracks(player: player)
     var onFinished: (() -> Void)?
 
     private var api: APIClient?
@@ -24,6 +25,7 @@ final class OnDemandModel {
     @ObservationIgnored private var progressTask: Task<Void, Never>?
 
     init() {
+        _ = tracks
         observers.append(NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
                                                                   object: nil, queue: .main) { [weak self] note in
             let id = (note.object as AnyObject?).map(ObjectIdentifier.init)
@@ -83,27 +85,11 @@ final class OnDemandModel {
         guard let api else { return false }
         do {
             let context = try await api.onDemandDetail(selected)
-            let parentPolicy = detail?.children.contains(where: { $0.id == selected.id }) == true ? detail?.autoPlay : nil
-            policy = context.autoPlay ?? parentPolicy ?? settings.autoPlay
-            var items = context.children.filter(\.playable)
-            if shuffled { items.shuffle() }
-            let first: OnDemandItem
-            if ["series", "videoGroup", "primeCollection", "jellyfinCollection"].contains(selected.kind) {
-                guard let candidate = items.first(where: { $0.id == context.nextItemID }) ?? items.first else { return false }
-                first = candidate
-            } else {
-                first = selected
-                if let parent = detail, parent.children.contains(where: { $0.id == selected.id }),
-                   !(["primeCollection", "jellyfinCollection"].contains(parent.item.kind) && parent.nextItemID == nil) {
-                    items = parent.children.filter { $0.playable &&
-                        (selected.kind != "episode" || $0.seasonNumber == selected.seasonNumber) }
-                }
-            }
-            let ordered = Array(items.drop(while: { $0.id != first.id }).dropFirst())
-                .filter { selected.kind != "series" || $0.seasonNumber == first.seasonNumber }
-            queue = ordered
-            let playable = try await api.onDemandDetail(first)
+            guard let plan = OnDemandPlaybackPlan(context: context, parent: detail, settings: settings, shuffled: shuffled) else { return false }
+            let playable = try await api.onDemandDetail(plan.first)
             guard playable.streamURL != nil else { return false }
+            policy = plan.autoPlay
+            queue = plan.remaining
             await play(playable, fromBeginning: fromBeginning)
             return true
         } catch { self.error = error.localizedDescription; return false }

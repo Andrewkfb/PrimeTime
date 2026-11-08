@@ -115,3 +115,83 @@ private actor RequestLog {
                              session: body["PlaySessionId"] as? String, canSeek: body["CanSeek"] as? Bool))
     }
 }
+
+@Test func movieCollectionShelfTracksOptInAndResolvedType() async throws {
+    let (db, provider, _, _) = try await playoutFixture()
+    let store = CollectionStore(db: db)
+    var draft = CollectionDraft(title: "Movies")
+    draft.entries = [.init(kind: .movie, refID: try itemID(db, "m1"))]
+    let id = try store.create(draft, now: isoNow())
+    let queries = OnDemandQueries(db: db, provider: provider)
+    func visible(_ title: String) throws -> Bool {
+        try queries.home().shelves.first { $0.title == title }!.items.contains { $0.kind == "primeCollection" && $0.id == id }
+    }
+    #expect(try !visible("Movies"))
+    draft.inMovies = true
+    try store.update(id: id, draft, now: isoNow())
+    #expect(try visible("Movies") && visible("Collections"))
+    draft.entries.append(.init(kind: .video, refID: try itemID(db, "v1")))
+    try store.update(id: id, draft, now: isoNow())
+    #expect(try !visible("Movies") && visible("Collections"))
+    draft.entries.removeLast()
+    draft.inMovies = false
+    try store.update(id: id, draft, now: isoNow())
+    #expect(try !visible("Movies"))
+}
+
+@Test func watchOnExpandsEveryContainerWithoutCrossingIdentifierNamespaces() async throws {
+    let (db, provider, _, _) = try await playoutFixture()
+    let movie = 9009, video = try itemID(db, "v1"), episode = try itemID(db, "e1")
+    try db.run("INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at) VALUES (?, 'unrelated', 'movie', 'Unrelated movie', 'unrelated', 'now')", movie)
+    let series = try itemID(db, "s1")
+    let now = Int(Date().timeIntervalSince1970)
+    var numbers: [Int: Int] = [:]
+    for (offset, media) in [movie, video, episode].enumerated() {
+        let number = 701 + offset
+        let channel = try ChannelStore(db: db).create(ChannelDraft(name: "Media \(media)", number: number), now: isoNow())
+        try db.run("INSERT INTO airings (channel_id, start, end, item_id, seq_index) VALUES (?, ?, ?, ?, 0)", channel, now - 60, now + 600, media)
+        numbers[media] = number
+    }
+    // Deliberately give all three container tables the unrelated movie's numeric ID.
+    try db.run("INSERT INTO collections (id, title, created_at, updated_at) VALUES (?, 'Videos', 'now', 'now')", movie)
+    var draft = CollectionDraft(title: "Videos")
+    draft.entries = [.init(kind: .video, refID: video)]
+    try CollectionStore(db: db).update(id: movie, draft, now: isoNow())
+    let library = try #require(try db.query("SELECT id FROM libraries LIMIT 1").first?.int("id"))
+    try db.run("INSERT INTO video_groups (id, name, path, library_id) VALUES (?, 'Collision', '/collision', ?)", movie, library)
+    try db.run("UPDATE items SET video_group_id = ? WHERE id = ?", movie, video)
+    try db.run("INSERT INTO provider_collections (id, provider_id, title, sort_title) VALUES (?, 'collision', 'Collision', 'collision')", movie)
+    try db.run("INSERT INTO provider_collection_items (collection_id, item_id, position) VALUES (?, ?, 0)", movie, series)
+    let queries = OnDemandQueries(db: db, provider: provider)
+    for kind in ["primeCollection", "videoGroup", "jellyfinCollection"] {
+        let detail = try #require(try queries.detail(kind: kind, id: movie))
+        #expect(detail.channels.map(\.number) == [numbers[kind == "jellyfinCollection" ? episode : video]!])
+        #expect(detail.channels.allSatisfy { $0.current })
+    }
+    #expect(try queries.detail(kind: "series", id: series)?.channels.map(\.number) == [numbers[episode]!])
+    #expect(try queries.detail(kind: "movie", id: movie)?.channels.map(\.number) == [numbers[movie]!])
+    draft.entries = [.init(kind: .series, refID: series)]
+    try CollectionStore(db: db).update(id: movie, draft, now: isoNow())
+    #expect(try queries.detail(kind: "primeCollection", id: movie)?.channels.map(\.number) == [numbers[episode]!])
+    try db.run("DELETE FROM provider_collection_items WHERE collection_id = ?", movie)
+    #expect(try queries.detail(kind: "jellyfinCollection", id: movie)?.channels.isEmpty == true)
+}
+
+@Test func directEpisodeAndVideoDetailsSupplyPlayableOrderedContinuation() async throws {
+    let (db, provider, _, _) = try await playoutFixture()
+    let episode = try itemID(db, "e1"), series = try itemID(db, "s1")
+    for (id, season, number, problems) in [(9001, 1, 2, ""), (9002, 1, 3, "container"), (9003, 2, 1, "")] {
+        try db.run("INSERT INTO items (id, provider_id, kind, title, sort_title, series_id, season_number, episode_number, problems, synced_at) VALUES (?, ?, 'episode', 'Episode', 'episode', ?, ?, ?, ?, 'now')", id, "continuation-\(id)", series, season, number, problems)
+    }
+    let queries = OnDemandQueries(db: db, provider: provider)
+    let detail = try #require(try queries.detail(kind: "episode", id: episode))
+    #expect(detail.children.isEmpty)
+    #expect(detail.siblings?.map(\.id) == [episode, 9001])
+    #expect(detail.nextItemID == 9001)
+    #expect(try queries.detail(kind: "episode", id: 9001)?.nextItemID == nil)
+    let group = try #require(try db.query("SELECT id FROM video_groups WHERE name = 'Course'").first?.int("id"))
+    let children = try #require(try queries.detail(kind: "videoGroup", id: group)).children
+    let video = try #require(try queries.detail(kind: "video", id: children[0].id))
+    #expect(video.siblings?.map(\.id) == children.filter(\.playable).map(\.id))
+    #expect(video.nextItemID == children[1].id)
+}

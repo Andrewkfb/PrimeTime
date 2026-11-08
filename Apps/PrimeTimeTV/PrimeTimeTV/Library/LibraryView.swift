@@ -56,7 +56,7 @@ struct LibraryView: View {
                         } else {
                             ScrollView(.horizontal) {
                                 LazyHStack(spacing: 22) {
-                                    ForEach(shelf.items) { item in
+                                    ForEach(shelf.items, id: \.libraryIdentity) { item in
                                         Button { open(item) } label: { LibraryCard(item: item, api: model.api) }
                                             .buttonStyle(.card)
                                             .contextMenu {
@@ -93,7 +93,7 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: 28) {
                 Button("‹ Library") { selected = nil }
                 HStack(alignment: .top, spacing: 44) {
-                    LibraryArtwork(path: detail.item.imageURL, api: model.api).frame(width: 300, height: 380)
+                    LibraryArtwork(path: detail.item.imageURL, api: model.api).frame(width: 300, height: 300 / detail.item.artworkAspectRatio)
                     VStack(alignment: .leading, spacing: 19) {
                         Text(detail.item.title).font(.system(size: 56, weight: .bold))
                         if let subtitle = detail.item.subtitle { Text(subtitle).font(.system(size: 27)).foregroundStyle(Theme.ink2) }
@@ -131,6 +131,17 @@ struct LibraryView: View {
                                 .font(.system(size: 24)).foregroundStyle(Theme.ink2)
                             Button("Watch on \(channel.number)") {
                                 if let found = model.channels.first(where: { $0.number == channel.number }) { model.tune(found) }
+                            }
+                        }
+                    }
+                }
+                if let parent = detail.parent { Button("‹ " + parent.title) { open(parent) } }
+                if let folders = detail.folders, !folders.isEmpty {
+                    Text("Folders").font(.system(size: 36, weight: .semibold))
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 22) {
+                            ForEach(folders) { folder in
+                                Button { open(folder) } label: { LibraryCard(item: folder, api: model.api) }.buttonStyle(.card)
                             }
                         }
                     }
@@ -174,7 +185,7 @@ struct LibraryView: View {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                     Button { model.openOnDemand(item) } label: {
                         VStack(alignment: .leading, spacing: 8) {
-                            LibraryArtwork(path: item.imageURL, api: model.api).frame(width: 225, height: 130)
+                            LibraryArtwork(path: item.imageURL, api: model.api).frame(width: 225, height: 225 / item.artworkAspectRatio)
                             Text(numbered ? "\(index + 1). \(item.title)" : item.title).lineLimit(2)
                             if item.played { Text("✓ Watched").foregroundStyle(Theme.ink3) }
                             else if item.positionTicks > 0 { Text("In progress").foregroundStyle(Theme.ink3) }
@@ -202,7 +213,7 @@ private struct LibraryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            LibraryArtwork(path: item.imageURL, api: api).frame(width: 230, height: 155)
+            LibraryArtwork(path: item.imageURL, api: api).frame(width: 230, height: 230 / item.artworkAspectRatio)
             Text(item.title).font(.system(size: 24, weight: .semibold)).lineLimit(2)
             if let subtitle = item.subtitle { Text(subtitle).font(.system(size: 19)).foregroundStyle(Theme.ink3).lineLimit(1) }
             if item.positionTicks > 0, !item.played, let duration = item.runtimeTicks, duration > 0 {
@@ -210,6 +221,17 @@ private struct LibraryCard: View {
             }
         }
         .frame(width: 230, alignment: .leading)
+    }
+}
+
+private extension OnDemandItem {
+    var libraryIdentity: String { "\(kind):\(id)" }
+    var artworkAspectRatio: CGFloat {
+        switch kind {
+        case "primeCollection", "jellyfinCollection", "episode": 16.0 / 9
+        case "video", "videoGroup": 4.0 / 3
+        default: 2.0 / 3
+        }
     }
 }
 

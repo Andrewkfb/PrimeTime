@@ -168,6 +168,12 @@ struct RuleIndex: Sendable {
             if item.kind == "episode", let series = item.seriesID { episodes[series, default: []].append(item) }
             if item.kind == "video", let group = item.videoGroupID { videos[group, default: []].append(item) }
         }
+        for member in try db.query("SELECT group_id, item_id FROM video_group_members") {
+            if let id = member.int("item_id"), let offset = byID[id], let group = member.int("group_id"),
+               !(videos[group] ?? []).contains(where: { $0.id == id }) {
+                videos[group, default: []].append(items[offset])
+            }
+        }
         let allEpisodes = episodes.mapValues { list in
             list.sorted { ($0.season ?? 9999, $0.episode ?? 9999, $0.sortTitle) < ($1.season ?? 9999, $1.episode ?? 9999, $1.sortTitle) }
         }

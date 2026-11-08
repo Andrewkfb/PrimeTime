@@ -115,6 +115,8 @@ struct VideoGroupDetail: ResponseCodable, Sendable {
     var libraryName: String
     /// Merged subfolders, relative to the group folder.
     var subfolders: [String]
+    var folders: [LibraryEntry] = []
+    var parentID: Int? = nil
     var videos: [LibraryEntry]
     var usedBy: [String]
 }
@@ -216,9 +218,9 @@ struct LibraryQueries {
         // Channels using it directly, through its show or through its video group.
         entry.usedBy = (try? db.query("""
             SELECT DISTINCT c.number, c.name FROM channel_entries e JOIN channels c ON c.id = e.channel_id
-            WHERE (e.kind = ? AND e.ref_id = ?) OR (e.kind = 'series' AND e.ref_id = ?) OR (e.kind = 'videoGroup' AND e.ref_id = ?)
+            WHERE (e.kind = ? AND e.ref_id = ?) OR (e.kind = 'series' AND e.ref_id = ?) OR (e.kind = 'videoGroup' AND e.ref_id IN (SELECT group_id FROM video_group_members WHERE item_id = ?))
             ORDER BY c.number
-            """, row.string("kind"), row.int("id"), row.int("series_id"), row.int("video_group_id")))?
+            """, row.string("kind"), row.int("id"), row.int("series_id"), row.int("id")))?
             .map { "\($0.int("number")!) \($0.string("name")!)" } ?? []
     }
 
@@ -226,7 +228,7 @@ struct LibraryQueries {
         var condition = "g.missing = 0"
         var values: [SQLBindable] = []
         if let search, !search.isEmpty {
-            condition += " AND (g.name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM items v WHERE v.video_group_id = g.id AND v.missing = 0 AND v.title LIKE ? ESCAPE '\\'))"
+            condition += " AND (g.name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM items v WHERE v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0 AND v.title LIKE ? ESCAPE '\\'))"
             let pattern = "%" + Self.likeEscaped(search) + "%"
             values += [pattern, pattern]
         }
@@ -236,9 +238,9 @@ struct LibraryQueries {
               COUNT(v.id) AS videos, SUM(v.runtime_ticks) AS runtime, MAX(v.date_added) AS added,
               SUM(CASE WHEN v.problems NOT IN ('', 'faststart') THEN 1 ELSE 0 END) AS flagged,
               SUM(CASE WHEN v.problems = 'faststart' THEN 1 ELSE 0 END) AS slow,
-              (SELECT f.id FROM items f WHERE f.video_group_id = g.id AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
-            LEFT JOIN items v ON v.video_group_id = g.id AND v.missing = 0
+            LEFT JOIN items v ON v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0
             WHERE \(condition) GROUP BY g.id ORDER BY g.name COLLATE NOCASE LIMIT ? OFFSET ?
             """, values + [limit, offset])
         return LibraryPage(total: total, offset: offset, entries: rows.map(groupEntry))
@@ -345,17 +347,17 @@ struct LibraryQueries {
 
     func videoGroup(id: Int) throws -> VideoGroupDetail? {
         guard let group = try db.query("""
-            SELECT g.id, g.name, g.path, l.name AS library_name,
+            SELECT g.id, g.name, g.path, g.parent_id, l.name AS library_name,
               COUNT(v.id) AS videos, SUM(v.runtime_ticks) AS runtime, MAX(v.date_added) AS added,
               SUM(CASE WHEN v.problems NOT IN ('', 'faststart') THEN 1 ELSE 0 END) AS flagged,
               SUM(CASE WHEN v.problems = 'faststart' THEN 1 ELSE 0 END) AS slow,
-              (SELECT f.id FROM items f WHERE f.video_group_id = g.id AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
-            LEFT JOIN items v ON v.video_group_id = g.id AND v.missing = 0
+            LEFT JOIN items v ON v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0
             WHERE g.id = ? GROUP BY g.id
             """, id).first, group.int("id") != nil else { return nil }
         let videos = try db.query("""
-            SELECT items.*, NULL AS series_title FROM items WHERE video_group_id = ?
+            SELECT items.*, NULL AS series_title FROM items WHERE id IN (SELECT item_id FROM video_group_members WHERE group_id = ?)
             ORDER BY missing, group_order, relative_path
             """, id).map(entry)
         let subfolders = Set(videos.compactMap { video -> String? in
@@ -364,7 +366,8 @@ struct LibraryQueries {
         }).sorted(by: naturalLess)
         return VideoGroupDetail(entry: groupEntry(group), path: group.string("path") ?? "",
                                 libraryName: group.string("library_name") ?? "", subfolders: subfolders,
-                                videos: videos, usedBy: [])
+                                folders: try db.query("SELECT id, name FROM video_groups WHERE parent_id = ? AND missing = 0 ORDER BY name", id).map(groupEntry),
+                                parentID: group.int("parent_id"), videos: videos, usedBy: [])
     }
 
     func imageSource(itemID: Int) throws -> (providerID: String, tag: String?)? {

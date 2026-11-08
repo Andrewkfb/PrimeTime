@@ -78,12 +78,14 @@ struct JellyfinClient: LibraryProvider {
 
     // MARK: Requests
 
-    private func url(_ path: String, query: [String: String] = [:]) -> URL {
-        let base = configuration.baseURL.appendingPathComponent(path)
+    private func url(_ path: String, query: [String: String] = [:], baseURL: URL? = nil) -> URL {
+        let base = (baseURL ?? configuration.baseURL).appendingPathComponent(path)
         guard !query.isEmpty, var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return base
         }
         components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        // HTTP query parsers commonly interpret a literal plus as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return components.url ?? base
     }
 
@@ -181,7 +183,7 @@ struct JellyfinClient: LibraryProvider {
 
     func streamURL(itemID: String) -> URL? {
         guard playbackAccess.valid, let token = configuration.playbackToken else { return nil }
-        return url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": token])
+        return url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": token], baseURL: configuration.playbackBaseURL)
     }
 
     func serverVersion() async throws -> String {
@@ -317,6 +319,74 @@ struct JellyfinClient: LibraryProvider {
         update.httpBody = try JSONSerialization.data(withJSONObject: item)
         let result = try await transport(update)
         guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
+    }
+
+    func collectionPublishingInfo() async throws -> CollectionPublishingInfo {
+        struct Info: Decodable { var Id: String; var Version: String }
+        let info = try await get(Info.self, "System/Info/Public")
+        // Conservative compatibility policy: only movie/series shelves on known server families.
+        // Episode/video entries are reported, never silently converted into whole shows.
+        let major = Int(info.Version.split(separator: ".").first ?? "") ?? 0
+        guard [10, 11, 12].contains(major), !info.Id.isEmpty else {
+            throw PublicationError("Collection publishing has not been verified for this Jellyfin release.")
+        }
+        return CollectionPublishingInfo(serverID: info.Id, version: info.Version, supportedKinds: ["movie", "series"])
+    }
+
+    func mirrorCollection(marker: String, remoteID: String?, title: String, itemIDs: [String]) async throws -> String {
+        // A recoverable temporary name closes the create-response-loss window. Normal display names
+        // are clean; a provider metadata marker proves ownership before any membership is changed.
+        let temporaryName = "PrimeTime pending " + marker
+        let key = "PrimeTimeCollection"
+        let sets = try await allItems(["recursive": "true", "includeItemTypes": "BoxSet"])
+        let owned = sets.filter { $0.providerIDs?[key] == marker || $0.name == temporaryName }
+        guard owned.count <= 1 else { throw PublicationError("Multiple Jellyfin mirrors have this ownership marker. Resolve the duplicates before publishing.") }
+        if let remoteID, let existing = sets.first(where: { $0.id == remoteID }),
+           existing.providerIDs?[key] != marker && existing.name != temporaryName {
+            throw PublicationError("The saved Jellyfin collection is no longer owned by PrimeTime.")
+        }
+        var id = owned.first?.id
+        if id == nil {
+            var create = request(url("Collections", query: ["name": temporaryName, "isLocked": "true"]))
+            create.httpMethod = "POST"
+            let result = try await transport(create)
+            guard result.status == 200 else { throw JellyfinError.httpStatus(result.status) }
+            struct Created: Decodable { var Id: String }
+            id = try JSONDecoder().decode(Created.self, from: result.data).Id
+        }
+        guard let id, !id.isEmpty else { throw JellyfinError.invalidResponse }
+        let fetched = try await transport(request(url("Items/\(id)", query: ["userId": try await userID()])))
+        guard fetched.status == 200, var metadata = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any],
+              metadata["Type"] as? String == "BoxSet" else { throw JellyfinError.invalidResponse }
+        var identifiers = metadata["ProviderIds"] as? [String: String] ?? [:]
+        guard identifiers[key] == marker || metadata["Name"] as? String == temporaryName else {
+            throw PublicationError("Jellyfin mirror ownership could not be verified.")
+        }
+        let needsMetadata = identifiers[key] != marker || metadata["Name"] as? String != title + " · PrimeTime" || metadata["IsLocked"] as? Bool != true
+        identifiers[key] = marker; metadata["ProviderIds"] = identifiers
+        metadata["Name"] = title + " · PrimeTime"; metadata["IsLocked"] = true
+        var update = request(url("Items/\(id)")); update.httpMethod = "POST"
+        update.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        update.httpBody = try JSONSerialization.data(withJSONObject: metadata)
+        if needsMetadata {
+            let updated = try await transport(update)
+            guard [200, 204].contains(updated.status) else { throw JellyfinError.httpStatus(updated.status) }
+        }
+        let existing = Set(try await allItems(["parentId": id]).map(\.id))
+        let desired = Set(itemIDs)
+        // Add first; failed adds cannot erase the previous mirror. Batches bound URL length.
+        for (method, ids) in [("POST", desired.subtracting(existing).sorted()), ("DELETE", existing.subtracting(desired).sorted())] {
+            for start in stride(from: 0, to: ids.count, by: 50) {
+                let batch = ids[start..<min(start + 50, ids.count)]
+                var change = request(url("Collections/\(id)/Items", query: ["ids": batch.joined(separator: ",")]))
+                change.httpMethod = method
+                let result = try await transport(change)
+                guard [200, 204].contains(result.status) else { throw JellyfinError.httpStatus(result.status) }
+            }
+        }
+        let actual = Set(try await allItems(["parentId": id]).map(\.id))
+        guard actual == desired else { throw PublicationError("Jellyfin mirror readback did not match. Retry publishing.") }
+        return id
     }
 
     func webURL(itemID: String) -> URL {

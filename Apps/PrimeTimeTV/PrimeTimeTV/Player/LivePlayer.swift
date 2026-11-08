@@ -16,6 +16,8 @@ final class LivePlayer {
         case offAir(next: Airing?)
         /// The airing's file wouldn't play. The channel comes back with the next airing.
         case unavailable(Airing)
+        /// Provider/credential availability is transient; retry without flagging a media file.
+        case playbackUnavailable
         /// PrimeTime couldn't be reached. Retries on its own.
         case failed(String)
     }
@@ -24,6 +26,7 @@ final class LivePlayer {
     static let liveTolerance = LivePlaybackRules.liveTolerance
 
     let player = AVQueuePlayer()
+    @ObservationIgnored private(set) lazy var tracks = PlaybackTracks(player: player)
     private(set) var channel: ChannelSummary?
     private(set) var status = Status.idle
     /// The airing on screen (behind live, this isn't what's on now).
@@ -60,6 +63,7 @@ final class LivePlayer {
     private var generation = 0
     private var pausedAt: Date?
     private var loopClock: LoopPlaybackClock?
+    private var offAirUntil: Date?
     private var retry: Task<Void, Never>?
     private var extending = false
     private var preparingNext: ObjectIdentifier?
@@ -72,6 +76,7 @@ final class LivePlayer {
     @ObservationIgnored private var keyValueObservations: [NSKeyValueObservation] = []
 
     init() {
+        _ = tracks
         player.actionAtItemEnd = .advance
         // A plain timer rather than a periodic time observer, which stops while paused (the
         // Return to Live counter keeps counting then).
@@ -92,7 +97,7 @@ final class LivePlayer {
         observers.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             let id = (note.object as AnyObject?).map(ObjectIdentifier.init)
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-            MainActor.assumeIsolated { self?.itemFailed(id, message: error?.localizedDescription ?? "Playback stopped.") }
+            MainActor.assumeIsolated { self?.itemFailed(id, error: error) }
         })
     }
 
@@ -141,7 +146,7 @@ final class LivePlayer {
         do {
             let now = Date()
             // From local midnight: rewinding reaches back into today's playout.
-            let guide = try await api.guide(from: Calendar.current.startOfDay(for: now), to: now.addingTimeInterval(4 * 3600),
+            let guide = try await api.guide(from: min(Calendar.current.startOfDay(for: now), target ?? now), to: now.addingTimeInterval(4 * 3600),
                                             numbers: channel.number...channel.number, raw: true)
             guard run == generation else { return }
             timeline = ChannelTimeline(guide.channels.first { $0.channel.id == channel.id }?.airings ?? [])
@@ -163,15 +168,14 @@ final class LivePlayer {
             clearQueue()
             current = nil
             status = .offAir(next: next)
-            let wait = next.map { max(1, $0.start.timeIntervalSinceNow) } ?? 60
-            schedule(after: wait, run: run) { $0.restart(at: nil, status: .tuning) }
+            beginGap(at: aim, until: next?.start ?? aim.addingTimeInterval(60))
             return
         }
         clearQueue()
         if airing.airingKind == "offAir" {
             current = airing
             status = .offAir(next: timeline.next(after: airing))
-            schedule(after: max(1, airing.end.timeIntervalSince(aim)), run: run) { $0.restart(at: target == nil ? nil : airing.end, status: .tuning) }
+            beginGap(at: aim, until: airing.end)
             return
         }
         if airing.airingKind == "live" {
@@ -184,6 +188,7 @@ final class LivePlayer {
                 item.preferredForwardBufferDuration = 8
                 airings[ObjectIdentifier(item)] = airing
                 player.insert(item, after: nil)
+                Task { await tracks.prepare(item) }
                 current = airing
                 position = Date()
                 pausedAt = nil
@@ -199,7 +204,8 @@ final class LivePlayer {
             return
         }
         guard let item = makeItem(airing) else {
-            failed(airing, message: "The airing has no stream URL.", run: run)
+            position = aim
+            failed(airing, message: "Playback unavailable. Check Jellyfin and its non-admin playback credential in web Settings. Retrying…", run: run, temporary: true)
             return
         }
         player.insert(item, after: nil)
@@ -208,7 +214,8 @@ final class LivePlayer {
             _ = try await item.asset.load(.duration)
         } catch {
             guard run == generation else { return }
-            failed(airing, message: error.localizedDescription, run: run)
+            position = aim
+            failed(airing, message: error.localizedDescription, run: run, temporary: transient(error, item: item))
             return
         }
         guard run == generation else { return }
@@ -237,7 +244,7 @@ final class LivePlayer {
     // MARK: Pause, skips and Start Over
 
     func togglePause() {
-        guard status == .playing else { return }
+        guard status == .playing || offAirUntil != nil else { return }
         if isPaused {
             isPaused = false
             pausedAt = nil
@@ -279,6 +286,7 @@ final class LivePlayer {
     func returnToLive() {
         isPaused = false
         pausedAt = nil
+        guard status == .playing else { restart(at: nil, status: .tuning); return }
         if current?.airingKind == "live" { restart(at: nil, status: .tuning); return }
         seek(to: Date())
     }
@@ -291,6 +299,11 @@ final class LivePlayer {
     }
 
     private func seek(to requested: Date) {
+        if offAirUntil != nil {
+            let target = min(requested, Date())
+            restart(at: target >= Date().addingTimeInterval(-Self.liveTolerance) ? nil : target, status: .tuning)
+            return
+        }
         guard status == .playing, let current else { return }
         if current.airingKind == "live" { return }
         let now = Date()
@@ -323,6 +336,7 @@ final class LivePlayer {
         item.preferredForwardBufferDuration = 8
         if let outPoint = airing.outPoint { item.forwardPlaybackEndTime = CMTime(seconds: outPoint, preferredTimescale: 600) }
         airings[ObjectIdentifier(item)] = airing
+        Task { await tracks.prepare(item) }
         return item
     }
 
@@ -333,6 +347,7 @@ final class LivePlayer {
         preparingNext = nil
         hasPicture = false
         loopClock = nil
+        offAirUntil = nil
         player.actionAtItemEnd = .advance
     }
 
@@ -379,14 +394,24 @@ final class LivePlayer {
     private func tick() {
         clock = Date()
         checkLiveChange()
+        if let until = offAirUntil, let loopClock, !loading {
+            position = loopClock.position(at: clock)
+            if position! >= until {
+                let delayed = isBehindLive
+                restart(at: delayed ? until : nil, status: .tuning)
+            }
+            return
+        }
         guard status == .playing, !loading else { return }
         guard let item = player.currentItem, let airing = airings[ObjectIdentifier(item)] else {
-            // The queue ran dry (the schedule ended or a fetch failed): tune back in at live.
-            if player.items().isEmpty { restart(at: nil, status: .tuning) }
+            if player.items().isEmpty {
+                let target = current.flatMap { LivePlaybackRules.boundaryTarget(after: $0, position: position, paused: isPaused, now: clock) }
+                restart(at: target, status: .tuning)
+            }
             return
         }
         if item.status == .failed {
-            failed(airing, message: item.error?.localizedDescription ?? "The file couldn't be played.", run: generation)
+            failed(airing, message: "Playback unavailable. Retrying…", run: generation, temporary: transient(item.error, item: item))
             return
         }
         if airing.id != current?.id { advanced(to: airing) }
@@ -445,21 +470,44 @@ final class LivePlayer {
         if isPaused { loopClock?.pause(at: Date()) }
     }
 
-    private func itemFailed(_ id: ObjectIdentifier?, message: String) {
+    private func itemFailed(_ id: ObjectIdentifier?, error: Error?) {
         guard let id, let airing = airings[id] else { return }
-        failed(airing, message: message, run: generation)
+        failed(airing, message: "Playback unavailable. Check Jellyfin and the network. Retrying…", run: generation,
+               temporary: transient(error, item: player.items().first { ObjectIdentifier($0) == id }))
     }
 
-    private func failed(_ airing: Airing, message: String, run: Int) {
+    private func beginGap(at start: Date, until end: Date) {
+        position = start
+        offAirUntil = end
+        loopClock = LoopPlaybackClock(position: start, now: Date())
+        pausedAt = isPaused ? start : nil
+        if isPaused { loopClock?.pause(at: Date()) }
+    }
+
+    private func transient(_ error: Error?, item: AVPlayerItem?) -> Bool {
+        if let status = item?.errorLog()?.events.last?.errorStatusCode {
+            if [404, 410].contains(status) { return false }
+            if [401, 403].contains(status) || status >= 500 { return true }
+        }
+        guard let error = error as NSError? else { return false }
+        if error.domain == NSURLErrorDomain { return error.code != NSURLErrorFileDoesNotExist && error.code != NSURLErrorResourceUnavailable }
+        if error.domain == AVFoundationErrorDomain && error.code == AVError.contentIsNotAuthorized.rawValue { return true }
+        return (error.userInfo[NSUnderlyingErrorKey] as? NSError).map { transient($0, item: nil) } ?? false
+    }
+
+    private func failed(_ airing: Airing, message: String, run: Int, temporary: Bool = false) {
         guard run == generation else { return }
+        let target = isBehindLive ? position : nil
         generation += 1
         let next = generation
         clearQueue()
         watched.reset()
         current = airing
-        status = .unavailable(airing)
-        onProblem?(airing, message)
-        schedule(after: airing.airingKind == "live" ? 10 : max(1, airing.end.timeIntervalSinceNow), run: next) { $0.restart(at: nil, status: .tuning) }
+        status = temporary ? .playbackUnavailable : .unavailable(airing)
+        if !temporary { onProblem?(airing, message) }
+        schedule(after: temporary || airing.airingKind == "live" ? LivePlaybackRules.availabilityRetrySeconds : max(1, airing.end.timeIntervalSinceNow), run: next) {
+            $0.restart(at: temporary ? target : nil, status: .tuning)
+        }
     }
 
     private func checkLiveChange() {

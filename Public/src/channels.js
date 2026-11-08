@@ -346,7 +346,12 @@ export function renderChannels(view, sub, query) {
       document.getElementById("order-help").textContent = d.programming.mode === "programmed" ? "Slot sources come from this content. Each slot has its own order." : ORDER_MODES.find(([v]) => v === d.orderMode)?.[2] || "";
       renderEntries();
     };
-    renderProgramming(document.getElementById("programming"), d, markDirty, refreshContent);
+    renderProgramming(document.getElementById("programming"), d, markDirty, refreshContent, (date) => {
+      state.previewDate = date;
+      document.getElementById("preview-date").value = date;
+      loadUpNext();
+      document.getElementById("preview-date").scrollIntoView({ block: "center" });
+    });
   }
 
   function renderStatus() {
@@ -426,7 +431,7 @@ export function renderChannels(view, sub, query) {
       onSave: ({ rule, types, summary }) => {
         const updated = { kind: "rule", refID: 0, rule, ruleTypes: types, title: "Smart Rule", subtitle: summary, status: "ok" };
         if (index == null) d.entries.push(updated); else {
-          for (const t of d.programming.templates) for (const s of t.slots) {
+          for (const t of [...d.programming.templates, ...(d.programming.overrides || []).map((o) => o.template)]) for (const s of t.slots) {
             if (s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(entry))) s.entry = entryBody(updated);
           }
           d.entries[index] = updated;
@@ -464,7 +469,7 @@ export function renderChannels(view, sub, query) {
     el.querySelectorAll("li[data-index]").forEach((li) => {
       const index = Number(li.dataset.index);
       li.querySelector("[data-remove]").addEventListener("click", () => {
-        if (d.programming.templates.some((t) => t.slots.some((s) => s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(d.entries[index]))))) {
+        if ([...d.programming.templates, ...(d.programming.overrides || []).map((o) => o.template)].some((t) => t.slots.some((s) => s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(d.entries[index]))))) {
           toast("A schedule slot uses this entry. Change its source before removing it."); return;
         }
         d.entries.splice(index, 1); renderEntries(); mountProgramming(); markDirty();
@@ -507,11 +512,13 @@ export function renderChannels(view, sub, query) {
         : await api.upNext(d.id);
       if (state.disposed || current() !== d || run !== state.previewRun) return;
       const now = Date.now();
+      const previewTime = (date) => result.timeZone ? new Date(date).toLocaleTimeString(undefined, { timeZone: result.timeZone, hour: "numeric", minute: "2-digit" }) : formatTime(date);
       el.innerHTML = `${d.dirty ? `<p class="badge slow">Preview of unsaved changes</p>` : ""}
+        ${result.timeZone ? `<p class="meta">Times in ${h(result.timeZone)}${state.previewDate ? ` · ${h(state.previewDate)}` : ""}</p>` : ""}
         ${d.programming.mode === "simple" && result.randomSeed ? `<p class="meta">Today's shuffle seed <code>${h(result.randomSeed)}</code></p>` : ""}
         ${result.airings.length ? `<ol class="upnext-list">${result.airings.map((a) => {
           const live = new Date(a.start).getTime() <= now && new Date(a.end).getTime() > now;
-          return `<li class="${live ? "live" : ""}"><span class="time">${live ? "Now" : formatTime(a.start)}</span>
+          return `<li class="${live ? "live" : ""}"><span class="time">${live ? "Now" : previewTime(a.start)}</span>
             <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}${a.airingKind && a.airingKind !== "program" ? `<span class="badge">${h(a.airingKind)}</span>` : ""}${a.outPoint != null && !a.loop ? `<span class="meta">Trimmed to ${a.outPoint}s</span>` : ""}${a.loop ? `<span class="meta">Looped to fill the gap</span>` : ""}</span>
             <span class="meta">${a.airingKind === "live" ? "Live now" : formatRuntime((new Date(a.end) - new Date(a.start)) * 10_000)}</span></li>`;
         }).join("")}</ol>` : `<p class="meta">Nothing to schedule. Add content that can play.</p>`}`;

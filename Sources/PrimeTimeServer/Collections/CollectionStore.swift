@@ -244,7 +244,7 @@ struct CollectionStore {
                     continue
                 }
                 if item.kind == "episode", let series = item.seriesID, wholeShows.contains(series) { continue }
-                if item.kind == "video", let group = item.videoGroupID, wholeGroups.contains(group) { continue }
+                if item.kind == "video", wholeGroups.contains(where: { (index.allVideosByGroup[$0] ?? []).contains(item.id) }) { continue }
                 seen[entry] = list.count
                 list.append(ResolvedEntry(entry: entry, hand: false, rule: true))
             }

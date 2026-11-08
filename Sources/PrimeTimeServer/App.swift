@@ -17,6 +17,7 @@ struct PingResponse: ResponseCodable {
 
 /// Everything the routes need, built once at startup.
 struct AppServices: Sendable {
+    var publisher: CollectionPublisher
     var batchEditor: BatchEditor
     var log: OperationLog?
     var provider: (any LibraryProvider)?
@@ -35,6 +36,8 @@ struct AppServices: Sendable {
     init(provider: (any LibraryProvider)?, db: Database, webhookSecret: String? = nil, publicDirectory: String? = nil,
          configDirectory: String = NSTemporaryDirectory(), databasePath: String = ":memory:",
          playout: PlayoutService? = nil, live: LiveMonitor? = nil, log: OperationLog? = nil) {
+        let publisher = CollectionPublisher(db: db, provider: provider)
+        self.publisher = publisher
         self.batchEditor = BatchEditor(db: db)
         self.log = log
         self.provider = provider
@@ -43,7 +46,7 @@ struct AppServices: Sendable {
         self.playout = playout
         self.live = live
         // A sync can add, remove or fix items; rebuild only the channels whose program list changed.
-        self.sync = LibrarySync(db: db, provider: provider, log: log, afterSync: { try? await playout.refreshAll() })
+        self.sync = LibrarySync(db: db, provider: provider, log: log, afterSync: { try? await playout.refreshAll(); await publisher.refreshAll() })
         self.webhookSecret = webhookSecret
         self.publicDirectory = publicDirectory
         self.configDirectory = configDirectory
@@ -83,6 +86,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     addBatchRoutes(router.group("api"), services: services)
     addLogoSuggestionRoutes(router.group("api"), services: services)
     addCollectionRoutes(router.group("api"), services: services)
+    addPublicationRoutes(router.group("api"), services: services)
     addOnDemandRoutes(router.group("api"), services: services)
     return router
 }

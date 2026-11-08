@@ -194,6 +194,8 @@ export function renderCollections(view, sub) {
     renderList();
     if (rerender) renderEditor();
     else renderHead();
+    const publish = document.getElementById("co-publish");
+    if (publish) publish.disabled = c.dirty || !c.draft.rule;
     schedulePreview();
   }
 
@@ -227,6 +229,12 @@ export function renderCollections(view, sub) {
     const custom = d.sortBy === "custom", canDrag = custom && d.direction === "forward";
     el.innerHTML = `
       <div class="panel co-head" id="co-head"></div>
+      ${c.id ? `<section class="panel"><h2>Jellyfin publishing</h2>
+        <p class="meta">Publish this saved Smart collection as a separate Jellyfin copy. Movie and show entries are supported; other entries are reported as omitted. Enabled copies refresh after library sync and collection saves. Jellyfin controls its display order.</p>
+        <p id="co-publication-status" class="meta">Loading publishing status…</p>
+        <button class="btn" id="co-publish" ${c.dirty || !d.rule ? "disabled" : ""}>Enable / refresh publishing</button>
+        <button class="btn" id="co-stop-publish">Stop publishing</button>
+        <p class="meta">Save changes before publishing. Stopping publishing or deleting this collection retains the Jellyfin copy.</p></section>` : ""}
       <div class="co-grid">
         <div class="co-main">
           <section class="panel"><h2>Collection</h2>
@@ -294,6 +302,24 @@ export function renderCollections(view, sub) {
           <ul class="co-tiles" id="co-tiles"></ul>
         </section>
       </div>`;
+    if (c.id) {
+      const out = el.querySelector("#co-publication-status");
+      const show = (status) => { if (out.isConnected) out.textContent = `${status.enabled ? "Enabled. " : "Stopped. "}${status.message}${status.lastPublished ? ` Last published: ${status.lastPublished}` : ""}`; };
+      let started = false;
+      api.publication(c.id).then((status) => { if (!started) show(status); }).catch((error) => { if (out.isConnected) out.textContent = error.message; });
+      for (const [selector, enabled] of [["#co-publish", true], ["#co-stop-publish", false]]) {
+        el.querySelector(selector).addEventListener("click", async () => {
+          if (enabled && (c.dirty || !c.draft.rule)) return;
+          started = true;
+          const buttons = el.querySelectorAll("#co-publish, #co-stop-publish");
+          buttons.forEach((b) => { b.disabled = true; });
+          out.textContent = enabled ? "Publishing…" : "Stopping…";
+          try { show(await api.publishCollection(c.id, enabled)); }
+          catch (error) { out.textContent = error.message; }
+          finally { buttons.forEach((b) => { b.disabled = b.id === "co-publish" && (c.dirty || !c.draft.rule); }); }
+        });
+      }
+    }
     renderHead();
     renderPlays();
     renderTiles(canDrag);

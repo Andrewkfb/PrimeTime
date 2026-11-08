@@ -30,7 +30,7 @@ struct ServerConfiguration: Sendable {
         if url.isEmpty && key.isEmpty {
             jellyfin = nil
         } else {
-            jellyfin = try JellyfinConfiguration(url: url, apiKey: key, userID: environment["JELLYFIN_USER_ID"], playbackToken: environment["JELLYFIN_PLAYBACK_TOKEN"])
+            jellyfin = try JellyfinConfiguration(url: url, apiKey: key, userID: environment["JELLYFIN_USER_ID"], playbackToken: environment["JELLYFIN_PLAYBACK_TOKEN"], playbackURL: environment["JELLYFIN_PLAYBACK_URL"])
         }
     }
 
@@ -39,12 +39,13 @@ struct ServerConfiguration: Sendable {
 
 struct JellyfinConfiguration: Sendable {
     let baseURL: URL
+    let playbackBaseURL: URL
     let apiKey: String
     let playbackToken: String?
     /// The user whose watch state and favorites PrimeTime reads. Optional when Jellyfin has one user.
     let userID: String?
 
-    init(url: String, apiKey: String, userID: String? = nil, playbackToken: String? = nil) throws {
+    init(url: String, apiKey: String, userID: String? = nil, playbackToken: String? = nil, playbackURL: String? = nil) throws {
         guard let components = URLComponents(string: url),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
               let host = components.host, !host.isEmpty,
@@ -65,6 +66,14 @@ struct JellyfinConfiguration: Sendable {
         }
         self.playbackToken = playbackToken?.isEmpty == false ? playbackToken : nil
         self.baseURL = baseURL
+        if let playbackURL, !playbackURL.isEmpty {
+            guard let c = URLComponents(string: playbackURL), ["http", "https"].contains(c.scheme?.lowercased() ?? ""),
+                  let host = c.host, !host.isEmpty, c.user == nil, c.password == nil,
+                  c.query == nil, c.fragment == nil, let clientURL = c.url else {
+                throw ConfigurationError("JELLYFIN_PLAYBACK_URL must be an HTTP(S) base URL without credentials, query or fragment.")
+            }
+            self.playbackBaseURL = clientURL
+        } else { self.playbackBaseURL = baseURL }
         self.apiKey = apiKey
         self.userID = userID.isEmpty ? nil : userID
     }

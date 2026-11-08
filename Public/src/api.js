@@ -24,6 +24,8 @@ async function request(method, path, body) {
 }
 
 export const api = {
+  publication: (id) => request("GET", `/api/collections/${id}/publication`),
+  publishCollection: (id, enabled) => request("PUT", `/api/collections/${id}/publication`, { enabled }),
   systemStatus: () => request("GET", "/api/system/status"),
   recentBatches: () => request("GET", "/api/library/batches"),
   revertBatch: (id) => request("POST", `/api/library/batches/${encodeURIComponent(id)}/revert`),

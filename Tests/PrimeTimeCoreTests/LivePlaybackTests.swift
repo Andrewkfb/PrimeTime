@@ -9,6 +9,23 @@ private func program(_ id: Int = 1, from: Double = 0, to: Double = 120) -> Airin
            itemID: id, kind: "movie", title: "Program \(id)", streamURL: "https://media.invalid/\(id).mp4")
 }
 
+@Test func delayedQueueExhaustionKeepsTheBoundaryInsteadOfJumpingToLive() {
+    let airing = program()
+    let now = airing.end.addingTimeInterval(300)
+    #expect(LivePlaybackRules.boundaryTarget(after: airing, position: airing.end, paused: false, now: now) == airing.end)
+    #expect(LivePlaybackRules.boundaryTarget(after: airing, position: airing.end, paused: true, now: airing.end) == airing.end)
+    #expect(LivePlaybackRules.boundaryTarget(after: airing, position: airing.end, paused: false, now: airing.end) == nil)
+    // An unexpectedly short media file must not put the viewer ahead of live.
+    #expect(LivePlaybackRules.boundaryTarget(after: airing, position: airing.start, paused: true, now: airing.start.addingTimeInterval(20)) == airing.start.addingTimeInterval(20))
+    // The gap uses the same pausable schedule clock as looping filler.
+    var gap = LoopPlaybackClock(position: airing.end, now: now)
+    gap.pause(at: now.addingTimeInterval(5))
+    #expect(gap.position(at: now.addingTimeInterval(600)) == airing.end.addingTimeInterval(5))
+    gap.resume(at: now.addingTimeInterval(600))
+    #expect(gap.position(at: now.addingTimeInterval(625)) == airing.end.addingTimeInterval(30))
+    #expect(LivePlaybackRules.availabilityRetrySeconds <= 10)
+}
+
 @Test func tuneInMeasuresTheOffsetAfterLoadingAndRejectsExpiredAirings() {
     let airing = program()
     #expect(LivePlaybackRules.tuneInOffset(for: airing, at: start.addingTimeInterval(25)) == 25)

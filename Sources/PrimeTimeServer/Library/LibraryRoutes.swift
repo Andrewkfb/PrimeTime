@@ -83,7 +83,9 @@ func addLibraryRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         // Channels using the item directly, through its show or through its video group.
         var usedBy = try EntryKind(rawValue: detail.entry.kind).map { try channels.channelsUsing(kind: $0, refID: id) } ?? []
         if let series = detail.seriesID { usedBy += try channels.channelsUsing(kind: .series, refID: series) }
-        if let group = detail.videoGroupID { usedBy += try channels.channelsUsing(kind: .videoGroup, refID: group) }
+        for group in try services.db.query("SELECT group_id FROM video_group_members WHERE item_id = ?", id).compactMap({ $0.int("group_id") }) {
+            usedBy += try channels.channelsUsing(kind: .videoGroup, refID: group)
+        }
         detail.usedBy = Array(Set(usedBy)).sorted { naturalLess($0, $1) }
         return detail
     }

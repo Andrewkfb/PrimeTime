@@ -195,7 +195,7 @@ struct ChannelStore {
             return info(row.string("title") ?? "", subtitle, image: row.int("id"), missing: row.bool("missing") ?? false)
         case .videoGroup:
             guard let row = try db.query("""
-                SELECT g.name, g.missing, (SELECT f.id FROM items f WHERE f.video_group_id = g.id AND f.missing = 0
+                SELECT g.name, g.missing, (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0
                   ORDER BY f.group_order LIMIT 1) AS first_video
                 FROM video_groups g WHERE g.id = ?
                 """, entry.refID).first else { return info("Removed group", nil, image: nil, missing: true) }

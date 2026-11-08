@@ -101,6 +101,8 @@ protocol LibraryProvider: Sendable {
     /// Items by provider ID, for incremental updates.
     func items(ids: [String]) async throws -> [ProviderItem]
     func collections() async throws -> [ProviderCollection]
+    func collectionPublishingInfo() async throws -> CollectionPublishingInfo
+    func mirrorCollection(marker: String, remoteID: String?, title: String, itemIDs: [String]) async throws -> String
     /// The backing Jellyfin folders for PrimeTime's path-derived video groups.
     func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder]
     /// The direct-play URL for an item, with the credential in the query for clients that
@@ -132,4 +134,19 @@ extension ProviderLibrary {
     var mediaLibrary: MediaLibrary { MediaLibrary(id: id, name: name, kind: kind) }
     /// Libraries whose top-level folders become video groups.
     var isVideoLibrary: Bool { kind == "homevideos" || kind == "musicvideos" }
+}
+
+struct CollectionPublishingInfo: Sendable {
+    var serverID: String
+    var version: String
+    var supportedKinds: Set<String>
+}
+
+extension LibraryProvider {
+    func collectionPublishingInfo() async throws -> CollectionPublishingInfo {
+        throw PublicationError("Collection publishing is unavailable for this provider.")
+    }
+    func mirrorCollection(marker: String, remoteID: String?, title: String, itemIDs: [String]) async throws -> String {
+        throw PublicationError("Collection publishing is unavailable for this provider.")
+    }
 }

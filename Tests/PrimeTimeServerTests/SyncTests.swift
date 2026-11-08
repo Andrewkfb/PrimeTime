@@ -150,7 +150,7 @@ func sampleLibrary(_ provider: FakeProvider) {
     #expect(status.state == "idle")
     let summary = try #require(status.summary)
     #expect(summary.movies == 2 && summary.series == 1 && summary.episodes == 1 && summary.videos == 4)
-    #expect(summary.videoGroups == 2 && summary.collections == 1)
+    #expect(summary.videoGroups == 3 && summary.collections == 1)
     #expect(summary.flagged == 1 && summary.slow == 1)
     #expect(summary.probed == 6) // the MKV isn't probed
     #expect(try db.query("SELECT COUNT(*) AS n FROM libraries").first?.int("n") == 3) // music is skipped
@@ -196,6 +196,8 @@ func sampleLibrary(_ provider: FakeProvider) {
         files: ["m1-new": slowFile, "v2-new": fastFile])
     await sync.runFull(trigger: "test")
     let summary = try #require(await sync.status.summary)
+    let resyncStatus = await sync.status
+    #expect(resyncStatus.state == "idle", "\(resyncStatus.error ?? "")")
     #expect(summary.relinked == 2)
     #expect(try db.query("SELECT id FROM items WHERE provider_id = 'm1-new'").first?.int64("id") == idsBefore["/media/Movies/Heat (1995).mp4"])
     #expect(try db.query("SELECT id FROM items WHERE provider_id = 'v2-new'").first?.int64("id") == idsBefore["/media/Videos/Course/2 Two.mp4"])
@@ -209,7 +211,7 @@ func sampleLibrary(_ provider: FakeProvider) {
     #expect(try db.query("SELECT missing FROM libraries WHERE provider_id = 'lib-shows'").first?.bool("missing") == true)
     #expect(try db.query("SELECT missing FROM provider_collections").first?.bool("missing") == true)
     let groups = try db.query("SELECT name, missing FROM video_groups ORDER BY name").map { "\($0.string("name")!)=\($0.int("missing")!)" }
-    #expect(groups == ["Course=0", "Elsewhere=0", "Videos=1"])
+    #expect(groups == ["Course=0", "Elsewhere=0", "Extras=1", "Videos=1"])
 }
 
 @Test func replacedFileIsProbedAgain() async throws {
@@ -323,7 +325,7 @@ func sampleLibrary(_ provider: FakeProvider) {
         var groupID = 0
         try await client.execute(uri: "/api/library/items?tab=videos&q=One", method: .get) { response in
             let page = try decoder.decode(LibraryPage.self, from: Data(response.body.readableBytesView))
-            #expect(page.entries.map(\.title) == ["Course"])
+            #expect(page.entries.map(\.title) == ["Course", "Extras"])
             #expect(page.entries.first?.count == 3)
             groupID = page.entries.first?.id ?? 0
         }

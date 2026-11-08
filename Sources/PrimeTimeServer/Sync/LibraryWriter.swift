@@ -44,6 +44,7 @@ final class LibraryWriter: @unchecked Sendable {
                    seenGroups)
         for row in try db.query("SELECT id FROM video_groups") { touchedGroups.insert(row.int64("id")!) }
         try orderGroups()
+        try VideoHierarchy.rebuild(db)
         try writeCollections(collections, full: true)
     }
 
@@ -64,6 +65,7 @@ final class LibraryWriter: @unchecked Sendable {
             try upsertItem(item, library: library, libraryID: libraryID, fetchedIDs: fetchedIDs)
         }
         try orderGroups()
+        try VideoHierarchy.rebuild(db)
         try writeCollections(collections, full: true)
         return true
     }
@@ -132,6 +134,7 @@ final class LibraryWriter: @unchecked Sendable {
                        libraryID, placement.name, placement.path)
             id = db.lastInsertRowID
         }
+        try db.run("UPDATE video_groups SET root_id = id, parent_id = NULL WHERE id = ?", id)
         groupIDs[placement.path] = id
         return id
     }

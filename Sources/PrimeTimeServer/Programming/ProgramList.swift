@@ -123,7 +123,7 @@ enum ProgramList {
             case .series:
                 add(try episodes(series: entry.refID, db: db))
             case .videoGroup:
-                add(try db.query("SELECT * FROM items WHERE video_group_id = ? AND kind = 'video' AND \(playable) ORDER BY group_order",
+                add(try db.query("SELECT * FROM items WHERE id IN (SELECT item_id FROM video_group_members WHERE group_id = ?) AND kind = 'video' AND \(playable) ORDER BY group_order",
                                  entry.refID))
             case .collection:
                 let members = try db.query("""

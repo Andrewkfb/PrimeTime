@@ -8,6 +8,7 @@ struct ChannelProgramming: Codable, Sendable, Equatable {
     var keepPartsTogether = true
     var shuffleSlots = false
     var templates: [DayTemplate] = []
+    var overrides: [DatedOverride] = []
     var filler = FillerSettings()
 
     init() {}
@@ -18,6 +19,7 @@ struct ChannelProgramming: Codable, Sendable, Equatable {
         keepPartsTogether = try c.decodeIfPresent(Bool.self, forKey: .keepPartsTogether) ?? true
         shuffleSlots = try c.decodeIfPresent(Bool.self, forKey: .shuffleSlots) ?? false
         templates = try c.decodeIfPresent([DayTemplate].self, forKey: .templates) ?? []
+        overrides = try c.decodeIfPresent([DatedOverride].self, forKey: .overrides) ?? []
         filler = try c.decodeIfPresent(FillerSettings.self, forKey: .filler) ?? FillerSettings()
     }
 
@@ -36,7 +38,11 @@ struct ChannelProgramming: Codable, Sendable, Equatable {
         }
         try check(templates.count <= 8, "A channel can have up to 8 day templates.")
         try check(Set(templates.map(\.id)).count == templates.count, "Day templates need unique IDs.")
-        for template in templates {
+        try check(!templates.contains { $0.id.hasPrefix("@date/") }, "Day template IDs cannot start with @date/.")
+        try check(overrides.count <= 366, "A channel can keep up to 366 dated overrides. Remove expired dates to add more.")
+        try check(overrides.allSatisfy { Self.validDate($0.date) }, "Override dates use a valid YYYY-MM-DD date.")
+        try check(Set(overrides.map(\.date)).count == overrides.count, "A channel can have only one override per date.")
+        for template in allTemplates {
             try check(!template.id.isEmpty && template.id.count <= 80 && !template.name.trimmingCharacters(in: .whitespaces).isEmpty && template.name.count <= 80,
                       "Give each day template a name of up to 80 characters.")
             try check(template.days.allSatisfy { (1...7).contains($0) } && (template.match != .chosen || !template.days.isEmpty), "Choose at least one valid day.")
@@ -59,12 +65,47 @@ struct ChannelProgramming: Codable, Sendable, Equatable {
         try check(filler.fallbackItemID == nil || filler.fallbackItemID! > 0, "Choose a valid fallback clip.")
     }
 
+    /// Override keys isolate sequence/rotation cursors from recurring templates, even when copied.
+    var allTemplates: [DayTemplate] { templates + overrides.map(\.dayTemplate) }
+
+    func template(on date: Date, calendar: Calendar) -> DayTemplate? {
+        if let override = overrides.first(where: { $0.date == Self.dateKey(date, calendar: calendar) }) { return override.dayTemplate }
+        return templates.first { $0.matches(date, calendar: calendar) }
+    }
+
+    static func dateKey(_ date: Date, calendar: Calendar) -> String {
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!)
+    }
+
+    static func validDate(_ value: String) -> Bool {
+        let parts = value.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3, (1...9999).contains(parts[0]), (1...12).contains(parts[1]), (1...31).contains(parts[2]),
+              value == String(format: "%04d-%02d-%02d", parts[0], parts[1], parts[2]) else { return false }
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let date = cal.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else { return false }
+        return dateKey(date, calendar: cal) == value
+    }
+
     static func validMonthDay(_ value: String) -> Bool {
         let parts = value.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 2, value == String(format: "%02d-%02d", parts[0], parts[1]), (1...12).contains(parts[0]), (1...31).contains(parts[1]) else { return false }
         let cal = Calendar(identifier: .gregorian)
         guard let date = cal.date(from: DateComponents(year: 2000, month: parts[0], day: parts[1])) else { return false }
         return cal.component(.month, from: date) == parts[0] && cal.component(.day, from: date) == parts[1]
+    }
+}
+
+struct DatedOverride: Codable, Sendable, Equatable {
+    var date: String
+    var template: DayTemplate
+
+    var dayTemplate: DayTemplate {
+        var result = template
+        result.id = "@date/" + date
+        // Recurrence conditions on the copied template have no meaning for a dated override.
+        result.match = .everyDay; result.days = []
+        return result
     }
 }
 

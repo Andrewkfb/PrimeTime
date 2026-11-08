@@ -16,6 +16,7 @@ struct TransitionClipList: ResponseCodable, Sendable {
 struct AiringList: ResponseCodable {
     var airings: [Airing]
     var randomSeed: String?
+    var timeZone: String? = nil
 }
 
 struct PreviewRequest: Codable {
@@ -54,6 +55,7 @@ struct PlayoutInfo: ResponseCodable {
     var channels: Int
     var airings: Int
     var lastAiringEnd: Date?
+    var today: String? = nil
 }
 
 struct PickerResult: Codable, Sendable {
@@ -114,10 +116,11 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     api.put("channels/:id") { request, context -> ChannelDetail in
         let id = try context.parameters.require("id", as: Int.self)
         let draft = try await request.decode(as: ChannelDraft.self, context: context)
+        let overrideChanged = try store.draft(id: id)?.programming.overrides != draft.programming.overrides
         try services.db.transaction {
             do { try store.update(id: id, draft, now: isoNow()) } catch { throw channelError(error) }
         }
-        try await playout.rebuild(channelID: id)
+        try await playout.rebuild(channelID: id, resetStart: !overrideChanged)
         if let creator = try store.liveCreator(channelID: id), let live = services.live {
             Task { await live.refresh(channelID: id, creator: creator) }
         }
@@ -175,7 +178,7 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
                                         to: now.addingTimeInterval(86_400), now: now)
         }
         return AiringList(airings: airings,
-                          randomSeed: detail.randomSeed)
+                          randomSeed: detail.randomSeed, timeZone: await playout.calendar.timeZone.identifier)
     }
 
     // What an unsaved draft would schedule, from where a save would rebuild.
@@ -183,8 +186,9 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let body = try await request.decode(as: PreviewRequest.self, context: context)
         var date: Date?
         if let selected = body.date, !selected.isEmpty {
+            guard ChannelProgramming.validDate(selected) else { throw HTTPError(.badRequest, message: "Preview dates use YYYY-MM-DD.") }
             let formatter = DateFormatter(); formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = .current; formatter.dateFormat = "yyyy-MM-dd"
+            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = playout.calendar.timeZone; formatter.dateFormat = "yyyy-MM-dd"
             guard let parsed = formatter.date(from: selected), formatter.string(from: parsed) == selected else {
                 throw HTTPError(.badRequest, message: "Preview dates use YYYY-MM-DD.")
             }
@@ -199,7 +203,8 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let day = await playout.today()
         return AiringList(airings: try guide.previewAirings(drafts, channelID: body.id ?? 0),
                           randomSeed: body.orderMode == .random && body.id != nil
-                            ? String(dailySeed(channelID: body.id!, day: day), radix: 16) : nil)
+                            ? String(dailySeed(channelID: body.id!, day: day), radix: 16) : nil,
+                          timeZone: await playout.calendar.timeZone.identifier)
     }
 
     // MARK: Logos
@@ -388,11 +393,11 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let counts = try services.db.query("SELECT COUNT(*) AS n, MAX(end) AS last FROM airings").first
         return PlayoutInfo(
             horizonDays: PlayoutBuilder.horizon / 86_400, nightlyRun: "3:00 AM", randomOrder: "SplitMix64, reshuffled each day",
-            timeZone: TimeZone.current.identifier, rebuildOnEdit: "From the end of the current airing",
+            timeZone: await playout.calendar.timeZone.identifier, rebuildOnEdit: "From the end of the current airing",
             databasePath: services.databasePath, schemaVersion: services.db.schemaVersion,
             channels: try services.db.query("SELECT COUNT(*) AS n FROM channels").first?.int("n") ?? 0,
             airings: counts?.int("n") ?? 0,
-            lastAiringEnd: counts?.int("last").map { Date(timeIntervalSince1970: TimeInterval($0)) })
+            lastAiringEnd: counts?.int("last").map { Date(timeIntervalSince1970: TimeInterval($0)) }, today: await playout.today())
     }
 
     // MARK: Content picker
@@ -478,14 +483,14 @@ func pickerSearch(db: Database, kind: EntryKind, text: String, limit: Int) throw
         }
     case .videoGroup:
         return try db.query("""
-            SELECT g.id, g.name, l.name AS library_name,
-              (SELECT COUNT(*) FROM items v WHERE v.video_group_id = g.id AND v.missing = 0) AS videos,
-              (SELECT f.id FROM items f WHERE f.video_group_id = g.id AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+            SELECT g.id, g.name, g.path, l.name AS library_name,
+              (SELECT COUNT(*) FROM items v WHERE v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0) AS videos,
+              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
             WHERE g.missing = 0 AND g.name LIKE ? ESCAPE '\\' ORDER BY g.name COLLATE NOCASE LIMIT ?
             """, pattern, limit).map { row in
             PickerResult(kind: .videoGroup, refID: row.int("id")!, title: row.string("name")!,
-                         subtitle: "\(row.int("videos") ?? 0) videos · \(row.string("library_name") ?? "")",
+                         subtitle: "\(row.int("videos") ?? 0) videos · \(row.string("path") ?? row.string("library_name") ?? "")",
                          imageURL: row.int("first_video").map { "/api/images/items/\($0)" })
         }
     case .collection:

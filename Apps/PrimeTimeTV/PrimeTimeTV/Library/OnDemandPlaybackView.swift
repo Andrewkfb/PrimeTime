@@ -22,6 +22,7 @@ struct OnDemandPlaybackView: View {
                         HStack(spacing: 22) {
                             Button(model.onDemand.paused ? "Play" : "Pause") { model.onDemand.togglePause() }
                             Button("Restart") { model.onDemand.restart() }
+                            Button("Audio / Subtitles") { model.tracksPickerVisible = true }
                             Button("Back to Library") { model.backToLibrary() }
                             if let next = model.onDemand.upNext {
                                 Text("Up Next: \(next.title)").foregroundStyle(Theme.ink2).padding(.leading, 30)

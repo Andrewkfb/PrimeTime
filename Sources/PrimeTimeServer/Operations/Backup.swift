@@ -2,6 +2,8 @@ import Foundation
 import Hummingbird
 #if canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #else
 import Darwin
 #endif

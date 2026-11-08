@@ -60,13 +60,18 @@ public struct OnDemandDetail: Codable, Sendable {
     public var numberedCourse: Bool
     /// A play-in-order collection can override the server-wide behavior.
     public var autoPlay: AppleTVSettings.AutoPlay? = nil
+    /// Ordered playable siblings for a directly opened episode/video. Leaves keep children empty.
+    public var siblings: [OnDemandItem]? = nil
+    public var folders: [OnDemandItem]? = nil
+    public var parent: OnDemandItem? = nil
 
     public init(item: OnDemandItem, overview: String?, streamURL: String?, children: [OnDemandItem],
                 similar: [OnDemandItem], channels: [OnDemandChannel], nextItemID: Int?, numberedCourse: Bool,
-                autoPlay: AppleTVSettings.AutoPlay? = nil) {
+                autoPlay: AppleTVSettings.AutoPlay? = nil, siblings: [OnDemandItem]? = nil, folders: [OnDemandItem]? = nil, parent: OnDemandItem? = nil) {
         self.item = item; self.overview = overview; self.streamURL = streamURL; self.children = children
         self.similar = similar; self.channels = channels; self.nextItemID = nextItemID
         self.numberedCourse = numberedCourse; self.autoPlay = autoPlay
+        self.siblings = siblings; self.folders = folders; self.parent = parent
     }
 }
 

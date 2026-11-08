@@ -42,6 +42,11 @@ struct RootView: View {
         .frame(width: 1920, height: 1080)
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
+        .sheet(isPresented: Binding(get: { model.tracksPickerVisible }, set: { model.tracksPickerVisible = $0 })) {
+            PlaybackTracksView(tracks: model.screen == .onDemand ? model.onDemand.tracks : model.live.tracks) {
+                model.tracksPickerVisible = false
+            }
+        }
         .animation(model.reduceMotion ? nil : .easeOut(duration: 0.3), value: model.screen)
         .animation(.easeOut(duration: 0.12), value: model.transitionVisible)
         .animation(.easeOut(duration: 0.3), value: model.toast)

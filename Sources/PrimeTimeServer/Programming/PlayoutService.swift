@@ -42,7 +42,7 @@ actor PlayoutService {
     // MARK: Rebuilding
 
     /// Replaces everything after the current airing. The current airing keeps playing.
-    func rebuild(channelID: Int, context: ExpansionContext? = nil) throws {
+    func rebuild(channelID: Int, context: ExpansionContext? = nil, resetStart: Bool = true) throws {
         guard let engine = try channelEngine(channelID, context: context) else { return }
         let now = nowSeconds
         try db.transaction {
@@ -55,7 +55,7 @@ actor PlayoutService {
             try db.run("DELETE FROM airings WHERE channel_id = ? AND start > ?", channelID, preserve)
             let resume = try lastAiring(channelID: channelID)
             let start = max(resume?.end ?? 0, PlayoutBuilder.halfHour(before: now))
-            try insert(engine.build(from: start, until: now + PlayoutBuilder.horizon, resume: resume, resetStart: true), channelID: channelID)
+            try insert(engine.build(from: start, until: now + PlayoutBuilder.horizon, resume: resume, resetStart: resetStart), channelID: channelID)
             try db.run("UPDATE channels SET program_hash = ? WHERE id = ?", engine.fingerprint, channelID)
         }
     }
@@ -124,9 +124,17 @@ actor PlayoutService {
         try programming.validate(entries: entries, simpleOrder: mode)
         let draft = ChannelDraft(name: "Preview", orderMode: mode, entries: entries, followCollectionOrder: follow, programming: programming)
         let engine = try ScheduleEngine.load(channelID: channelID ?? 0, draft: draft, db: db, calendar: calendar)
+        let selectedStart = date.map { calendar.startOfDay(for: $0) }
+        let today = calendar.startOfDay(for: self.now())
+        if let selectedStart, let latest = calendar.date(byAdding: .year, value: 1, to: today), selectedStart > latest {
+            throw ChannelValidationError(description: "Preview dates can be up to one year ahead.")
+        }
+        let overridesChanged = try channelID.flatMap { try ChannelStore(db: db).draft(id: $0) }?.programming.overrides != programming.overrides
         var resume: AiringDraft?
         var kept: [AiringDraft] = []
-        if date == nil, let channelID, let row = try db.query(
+        // Forecast an upcoming date from the same preserved cursor a save will use.
+        // Starting the selected day with an empty cursor would show the wrong episodes.
+        if (selectedStart == nil || selectedStart! >= today), let channelID, let row = try db.query(
             "SELECT * FROM airings WHERE channel_id = ? AND start <= ? ORDER BY start DESC LIMIT 1", channelID, now).first {
             var airing = Self.draft(row)
             let state = airing.cursor.flatMap { try? JSONDecoder().decode(ScheduleEngine.State.self, from: Data($0.utf8)) }
@@ -138,8 +146,25 @@ actor PlayoutService {
             }
             resume = airing
         }
-        let start = date.map { Int(calendar.startOfDay(for: $0).timeIntervalSince1970) } ?? max(resume?.end ?? 0, PlayoutBuilder.halfHour(before: now))
-        let result = kept + engine.build(from: start, until: start + 86_400, resume: resume, resetStart: true)
-        return Array(result.prefix(count))
+        let selectedSeconds = selectedStart.map { Int($0.timeIntervalSince1970) }
+        let start = resume.map { max($0.end, PlayoutBuilder.halfHour(before: now)) }
+            ?? selectedSeconds ?? PlayoutBuilder.halfHour(before: now)
+        let end = selectedStart.flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }.map { Int($0.timeIntervalSince1970) }
+            ?? start + 86_400
+        func selected(_ airing: AiringDraft) -> Bool {
+            selectedSeconds == nil || (airing.end > selectedSeconds! && airing.start < end)
+        }
+        var result = Array(kept.filter(selected).prefix(count))
+        var cursor = resume, position = start, reset = !overridesChanged
+        // Roll the cursor forward one local day at a time; never retain a year of forecast rows.
+        while position < end && result.count < count {
+            let day = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(position)))
+            let next = calendar.date(byAdding: .day, value: 1, to: day).map { Int($0.timeIntervalSince1970) } ?? end
+            let chunk = engine.build(from: position, until: min(end, next), resume: cursor, resetStart: reset)
+            result += chunk.lazy.filter(selected).prefix(count - result.count)
+            guard let last = chunk.last, last.end > position else { break }
+            cursor = last; position = last.end; reset = false
+        }
+        return result
     }
 }

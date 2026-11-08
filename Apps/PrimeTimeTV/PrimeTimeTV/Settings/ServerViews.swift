@@ -4,6 +4,7 @@ import SwiftUI
 struct ServerSetupView: View {
     let model: AppModel
     @State private var address = ""
+    @State private var discovery = ServerDiscovery()
     @State private var error: String?
 
     var body: some View {
@@ -22,13 +23,24 @@ struct ServerSetupView: View {
                 Button("Connect", action: connect)
                 if model.api != nil { Button("Cancel") { model.screen = .settings } }
             }
+            if !discovery.servers.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 24) {
+                        ForEach(discovery.servers, id: \.address) { server in
+                            Button(server.name) { address = server.address; connect() }
+                        }
+                    }
+                }.frame(maxWidth: 900, maxHeight: 100)
+            }
+            Text(discovery.message).font(.system(size: 22)).foregroundStyle(Theme.ink2)
             if let error { Text(error).font(.system(size: 26)).foregroundStyle(Theme.error) }
         }
         .frame(maxWidth: 1300)
         .foregroundStyle(Theme.ink)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.page)
-        .onAppear { address = model.serverAddress }
+        .onAppear { address = model.serverAddress; discovery.start() }
+        .onDisappear { discovery.stop() }
         .onExitCommand { if model.api != nil { model.screen = .settings } }
     }
 

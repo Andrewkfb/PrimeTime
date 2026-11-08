@@ -230,6 +230,30 @@ let migrations: [String] = [
     );
     CREATE TABLE youtube_quota (day TEXT PRIMARY KEY, used INTEGER NOT NULL);
     """,
+    // 8: Nested video folders. Original group identities and item ordering stay intact.
+    """
+    ALTER TABLE video_groups ADD COLUMN parent_id INTEGER REFERENCES video_groups(id);
+    ALTER TABLE video_groups ADD COLUMN root_id INTEGER REFERENCES video_groups(id);
+    UPDATE video_groups SET root_id = id;
+    CREATE INDEX video_groups_parent ON video_groups(parent_id);
+    CREATE VIEW video_group_members AS
+      SELECT g.id AS group_id, i.id AS item_id FROM video_groups g JOIN items i
+      ON i.video_group_id = COALESCE(g.root_id, g.id) AND
+         (g.id = COALESCE(g.root_id, g.id) OR
+          substr(i.path, 1, length(g.path) + 1) = g.path || '/');
+    """,
+    // 9: Opt-in, independently owned Jellyfin mirrors. Imported collections stay separate.
+    """
+    CREATE TABLE collection_publications (
+      collection_id INTEGER PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,
+      marker TEXT NOT NULL UNIQUE,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      server_id TEXT,
+      remote_id TEXT,
+      last_published TEXT,
+      message TEXT NOT NULL DEFAULT 'Not published'
+    );
+    """,
 ]
 
 extension Database {
@@ -241,6 +265,7 @@ extension Database {
         for (index, sql) in migrations.enumerated() where index + 1 > current {
             try transaction {
                 try execute(sql)
+                if index + 1 == 8 { try VideoHierarchy.rebuild(self) }
                 try run("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                         index + 1, ISO8601DateFormatter().string(from: Date()))
             }

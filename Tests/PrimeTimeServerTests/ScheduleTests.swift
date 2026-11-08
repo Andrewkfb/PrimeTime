@@ -21,7 +21,7 @@ private func engine(_ slots: [ProgramSlot], programs: [ProgramCandidate], config
                     calendar: Calendar = utc) -> ScheduleEngine {
     var p = config ?? ChannelProgramming(); p.mode = .programmed
     if p.templates.isEmpty { p.templates = [DayTemplate(id: "daily", slots: slots)] }
-    let sources = Dictionary(p.templates.flatMap { t in t.slots.map { (t.id + "/" + $0.id, programs) } }, uniquingKeysWith: { a, _ in a })
+    let sources = Dictionary(p.allTemplates.flatMap { t in t.slots.map { (t.id + "/" + $0.id, programs) } }, uniquingKeysWith: { a, _ in a })
     return ScheduleEngine(channelID: 1, config: p, simpleOrder: .custom, programs: programs, sources: sources,
                           folders: folders, fallback: fallback, calendar: calendar)
 }
@@ -330,4 +330,178 @@ private func programs(_ airings: [AiringDraft]) -> [AiringDraft] { airings.filte
     #expect(preserved.map { $0.int("id")! } == group.map { $0.int("id")! })
     let next = try db.query("SELECT * FROM airings WHERE channel_id = ? AND start >= ? ORDER BY start LIMIT 3", id, group.last!.int("end")!)
     #expect(next.map { $0.string("airing_kind")! } == ["program", "filler", "program"])
+}
+
+@Test func datedOverridesValidateAndOldProgrammingStillDecodes() throws {
+    #expect(try JSONDecoder().decode(ChannelProgramming.self, from: Data("{}".utf8)).overrides.isEmpty)
+    for good in ["2026-10-25", "2028-02-29", "2026-11-01"] { #expect(ChannelProgramming.validDate(good)) }
+    for bad in ["2026-2-01", "2026-02-29", "2026-11-31", "2026-00-01", "0000-01-01", "2026-10-25T00:00:00Z"] { #expect(!ChannelProgramming.validDate(bad)) }
+    var p = ChannelProgramming(); p.mode = .programmed
+    p.overrides = [DatedOverride(date: "2026-10-25", template: DayTemplate(id: "copy", slots: [slot()]))]
+    try p.validate(entries: [], simpleOrder: .custom)
+    #expect(try JSONDecoder().decode(ChannelProgramming.self, from: JSONEncoder().encode(p)) == p)
+    p.overrides.append(p.overrides[0])
+    #expect(throws: ChannelValidationError.self) { try p.validate(entries: [], simpleOrder: .custom) }
+    p.overrides.removeLast(); p.overrides[0].template.slots[0].count = 51
+    #expect(throws: ChannelValidationError.self) { try p.validate(entries: [], simpleOrder: .custom) }
+    p.overrides[0].template.slots[0].count = 1
+    p.overrides[0].template.slots[0].entry = ChannelEntry(kind: .movie, refID: 999)
+    #expect(throws: ChannelValidationError.self) { try p.validate(entries: [], simpleOrder: .custom) }
+}
+
+@Test func datedOverrideWinsOnceAndRecurringCursorContinuesAfterward() {
+    let regular = DayTemplate(id: "daily", slots: [slot()])
+    var copy = regular; copy.match = .weekends // Copied recurrence conditions are ignored.
+    var p = ChannelProgramming(); p.templates = [regular]
+    p.overrides = [DatedOverride(date: "2026-10-20", template: copy)]
+    var e = engine([], programs: [candidate(1), candidate(2), candidate(3)], config: p)
+    e.sources["@date/2026-10-20/slot"] = [candidate(99)]
+    let full = e.build(from: monday, until: monday + 3 * 86400, resume: nil)
+    #expect(programs(full).map(\.itemID) == [1, 99, 2])
+    let firstDay = e.build(from: monday, until: monday + 86400, resume: nil)
+    let resumed = e.build(from: firstDay.last!.end, until: monday + 3 * 86400, resume: firstDay.last)
+    #expect(firstDay + resumed == full)
+    let cursor = try? JSONDecoder().decode(ScheduleEngine.State.self, from: Data(full.last!.cursor!.utf8))
+    #expect(cursor?.positions["daily/slot"] == 2)
+    #expect(cursor?.positions["@date/2026-10-20/slot"] == 1)
+    e.config.overrides = []
+    #expect(programs(e.build(from: monday, until: monday + 3 * 86400, resume: nil)).map(\.itemID) == [1, 2, 3])
+}
+
+@Test func overrideDateUsesServerCalendarAndExpiresAcrossDST() {
+    var ny = utc; ny.timeZone = TimeZone(identifier: "America/New_York")!
+    var s = slot(amount: .untilNext); s.trim = true
+    for (month, day, hours) in [(3, 8, 23), (11, 1, 25)] {
+        let date = ny.date(from: DateComponents(year: 2026, month: month, day: day))!
+        let tomorrow = ny.date(byAdding: .day, value: 1, to: date)!
+        let key = ChannelProgramming.dateKey(date, calendar: ny)
+        var p = ChannelProgramming(); p.templates = [DayTemplate(id: "daily", slots: [s])]
+        p.overrides = [DatedOverride(date: key, template: p.templates[0])]
+        var e = engine([], programs: [candidate(1, 3600)], config: p, calendar: ny)
+        e.sources["@date/\(key)/slot"] = [candidate(99, 3600)]
+        let start = Int(date.timeIntervalSince1970), end = Int(tomorrow.timeIntervalSince1970)
+        let built = e.build(from: start, until: end + 1, resume: nil)
+        #expect(end - start == hours * 3600)
+        #expect(built.filter { $0.start < end }.allSatisfy { $0.itemID == 99 })
+        #expect(built.first(where: { $0.start >= end })?.itemID == 1)
+        #expect(built.first?.start == start && built.contains { $0.end == end })
+        // At 00:30 UTC, New York is still on the previous local calendar day.
+        let nearUTC = utc.date(from: DateComponents(year: 2026, month: month, day: day + 1, minute: 30))!
+        #expect(p.template(on: nearUTC, calendar: ny)?.id == "@date/" + key)
+        #expect(p.template(on: tomorrow, calendar: ny)?.id == "daily")
+    }
+}
+
+@Test func datedOverrideSourcesResolveAndRebuildPreservesCurrentAiring() async throws {
+    let (db, _, services, clock) = try await playoutFixture()
+    let movie = try itemID(db, "m1"), series = try itemID(db, "s1")
+    let calendar = await services.playout.calendar
+    let entries = [ChannelEntry(kind: .movie, refID: movie), ChannelEntry(kind: .series, refID: series)]
+    var s = slot(amount: .untilNext); s.trim = true; s.entry = entries[0]
+    var p = ChannelProgramming(); p.mode = .programmed; p.templates = [DayTemplate(id: "daily", slots: [s])]
+    let store = ChannelStore(db: db)
+    let id = try store.create(ChannelDraft(name: "Special day", entries: entries, programming: p), now: isoNow())
+    try await services.playout.rebuild(channelID: id)
+    let now = Int(clock.now.timeIntervalSince1970)
+    let current = try #require(try db.query("SELECT * FROM airings WHERE channel_id = ? AND start <= ? AND end > ?", id, now, now).first)
+    let key = ChannelProgramming.dateKey(clock.now, calendar: calendar)
+    var special = s; special.entry = entries[1]; special.filler = .folder; special.fillerFolder = "/media/Videos/Course"
+    p.overrides = [DatedOverride(date: key, template: DayTemplate(id: "same-id", name: "Special", slots: [special]))]
+    let draft = ChannelDraft(name: "Special day", entries: entries, programming: p)
+    try store.update(id: id, draft, now: isoNow())
+    let e = try ScheduleEngine.load(channelID: id, draft: draft, db: db, calendar: calendar)
+    #expect(e.sources["@date/\(key)/slot"]?.isEmpty == false)
+    #expect(e.sources["@date/\(key)/slot"]?.allSatisfy { $0.itemID != movie } == true)
+    #expect(e.folders["/media/Videos/Course"]?.isEmpty == false)
+    try await services.playout.rebuild(channelID: id, resetStart: false)
+    let preserved = try #require(try db.query("SELECT * FROM airings WHERE id = ?", current.int("id")!).first)
+    #expect(preserved.int("start") == current.int("start") && preserved.int("end") == current.int("end"))
+    #expect(preserved.int("item_id") == movie)
+    let endOfDay = Int(calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: clock.now))!.timeIntervalSince1970)
+    let future = try db.query("SELECT item_id FROM airings WHERE channel_id = ? AND start >= ? AND start < ? AND airing_kind = 'program'", id, current.int("end")!, endOfDay)
+    #expect(!future.isEmpty && future.allSatisfy { $0.int("item_id") != movie })
+    var removed = draft; removed.programming.overrides = []
+    try store.update(id: id, removed, now: isoNow())
+    try await services.playout.rebuild(channelID: id, resetStart: false)
+    #expect(try db.query("SELECT item_id FROM airings WHERE channel_id = ? AND start >= ? AND airing_kind = 'program'", id, current.int("end")!).allSatisfy { $0.int("item_id") == movie })
+}
+
+@Test func futureOverridePreviewMatchesSavedGuideIncludingRecurringCursor() async throws {
+    let (db, _, services, clock) = try await playoutFixture()
+    let series = try itemID(db, "s1")
+    let entries = [ChannelEntry(kind: .series, refID: series)]
+    var s = slot(amount: .one); s.entry = entries[0]
+    var p = ChannelProgramming(); p.mode = .programmed; p.randomStart = true
+    p.templates = [DayTemplate(id: "daily", slots: [s])]
+    let store = ChannelStore(db: db)
+    let id = try store.create(ChannelDraft(name: "Preview dates", entries: entries, programming: p), now: isoNow())
+    try await services.playout.rebuild(channelID: id)
+    let calendar = await services.playout.calendar
+    let date = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: clock.now))!
+    let after = calendar.date(byAdding: .day, value: 1, to: date)!
+    p.overrides = [DatedOverride(date: ChannelProgramming.dateKey(date, calendar: calendar), template: DayTemplate(id: "copy", slots: [s]))]
+    let preview = try await services.playout.preview(channelID: id, mode: .custom, entries: entries, programming: p, date: date, count: 100)
+    let nextDayPreview = try await services.playout.preview(channelID: id, mode: .custom, entries: entries, programming: p, date: after, count: 100)
+    try store.update(id: id, ChannelDraft(name: "Preview dates", entries: entries, programming: p), now: isoNow())
+    try await services.playout.rebuild(channelID: id, resetStart: false)
+    for (day, expected) in [(date, preview), (after, nextDayPreview)] {
+        let from = Int(day.timeIntervalSince1970), to = Int(calendar.date(byAdding: .day, value: 1, to: day)!.timeIntervalSince1970)
+        let actual = try db.query("SELECT * FROM airings WHERE channel_id = ? AND end > ? AND start < ? ORDER BY start", id, from, to).map(PlayoutService.draft)
+        #expect(actual == expected)
+    }
+}
+
+@Test func datedOverrideRoutesPersistValidateAndRemoveWithoutResettingProgress() async throws {
+    let (db, _, services, clock) = try await playoutFixture()
+    let calendar = await services.playout.calendar
+    let entries = [ChannelEntry(kind: .series, refID: try itemID(db, "s1"))]
+    var s = slot(amount: .one); s.entry = entries[0]
+    var p = ChannelProgramming(); p.mode = .programmed; p.randomStart = true
+    p.templates = [DayTemplate(id: "daily", slots: [s])]
+    let store = ChannelStore(db: db)
+    var draft = ChannelDraft(name: "Route overrides", entries: entries, programming: p)
+    let id = try store.create(draft, now: isoNow())
+    try await services.playout.rebuild(channelID: id)
+    let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: clock.now))!
+    let after = calendar.date(byAdding: .day, value: 1, to: tomorrow)!
+    draft.programming.overrides = [DatedOverride(date: ChannelProgramming.dateKey(tomorrow, calendar: calendar), template: p.templates[0])]
+    let expected = try await services.playout.preview(channelID: id, mode: .custom, entries: entries, programming: draft.programming, date: after, count: 100)
+    try await Application(router: makeRouter(services: services)).test(.router) { [draft] client in
+        let body = try JSONEncoder().encode(draft)
+        try await client.execute(uri: "/api/channels/\(id)", method: .put, body: ByteBuffer(bytes: body)) { response in
+            #expect(response.status == .ok)
+        }
+        #expect(try store.draft(id: id)?.programming.overrides == draft.programming.overrides)
+        let from = Int(after.timeIntervalSince1970), to = Int(calendar.date(byAdding: .day, value: 1, to: after)!.timeIntervalSince1970)
+        let actual = try db.query("SELECT * FROM airings WHERE channel_id = ? AND end > ? AND start < ? ORDER BY start", id, from, to).map(PlayoutService.draft)
+        #expect(actual == expected)
+        var duplicate = draft; duplicate.programming.overrides += duplicate.programming.overrides
+        try await client.execute(uri: "/api/channels/\(id)", method: .put, body: ByteBuffer(bytes: try JSONEncoder().encode(duplicate))) { response in
+            #expect(response.status == .badRequest)
+        }
+        #expect(try store.draft(id: id)?.programming.overrides.count == 1)
+        try await client.execute(uri: "/api/channels/preview", method: .post,
+                                 body: ByteBuffer(string: #"{"id":\#(id),"orderMode":"custom","entries":[],"date":"2026-02-30"}"#)) { response in
+            #expect(response.status == .badRequest)
+        }
+        var removed = draft; removed.programming.overrides = []
+        try await client.execute(uri: "/api/channels/\(id)", method: .put, body: ByteBuffer(bytes: try JSONEncoder().encode(removed))) { response in
+            #expect(response.status == .ok)
+        }
+        #expect(try store.draft(id: id)?.programming.overrides.isEmpty == true)
+    }
+}
+
+@Test func randomStartOverrideForecastIsIndependentOfDayChunking() {
+    var p = ChannelProgramming(); p.randomStart = true
+    p.templates = [DayTemplate(id: "daily", slots: [slot()])]
+    p.overrides = [DatedOverride(date: "2026-10-20", template: p.templates[0])]
+    var e = engine([], programs: (1...50).map { candidate($0) }, config: p)
+    e.sources["@date/2026-10-20/slot"] = (101...150).map { candidate($0) }
+    let whole = e.build(from: monday, until: monday + 3 * 86400, resume: nil)
+    var chunks: [AiringDraft] = []
+    for day in 0..<3 {
+        chunks += e.build(from: chunks.last?.end ?? monday, until: monday + (day + 1) * 86400, resume: chunks.last)
+    }
+    #expect(chunks == whole)
 }

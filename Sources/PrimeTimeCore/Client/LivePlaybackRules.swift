@@ -4,6 +4,13 @@ import Foundation
 public enum LivePlaybackRules {
     public static let liveTolerance: TimeInterval = 3
 
+    /// Queue exhaustion must advance a delayed viewer through the schedule, including gaps.
+    public static func boundaryTarget(after airing: Airing, position: Date?, paused: Bool, now: Date) -> Date? {
+        paused || position.map { now.timeIntervalSince($0) > liveTolerance } == true ? min(airing.end, now) : nil
+    }
+
+    public static let availabilityRetrySeconds: TimeInterval = 10
+
     public struct SeekTarget: Sendable, Equatable {
         public var date: Date
         public var isLive: Bool

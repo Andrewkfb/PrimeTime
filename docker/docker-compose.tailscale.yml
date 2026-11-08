@@ -1,0 +1,6 @@
+# Optional second host binding, in addition to the LAN binding in docker-compose.yml.
+# Use only after verifying this is the NAS's actual Tailscale IP and firewall/access policy.
+services:
+  primetime:
+    ports:
+      - "${PRIMETIME_TAILSCALE_IP:?Set the NAS Tailscale IP}:8090:8090"

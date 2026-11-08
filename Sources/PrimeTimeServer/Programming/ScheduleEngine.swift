@@ -24,6 +24,8 @@ struct ScheduleEngine {
         var slotBegan = 0
         var activeGroup: String?
         var completed: [String: String] = [:]
+        /// Keep one rebuild's random starting point stable across incremental day forecasts.
+        var randomSeedStart: Int?
         /// Finish the current program and its break before applying an edit.
         var commitThrough = 0
     }
@@ -33,13 +35,13 @@ struct ScheduleEngine {
         let context = context ?? ExpansionContext(db: db)
         let all = try ProgramList.expand(draft.entries, db: db, followCollectionOrder: draft.followCollectionOrder, context: context)
         var sources: [String: [ProgramCandidate]] = [:]
-        for template in draft.programming.templates {
+        for template in draft.programming.allTemplates {
             for slot in template.slots {
                 let items = try slot.entry.map { try ProgramList.expand([$0], db: db, followCollectionOrder: draft.followCollectionOrder, context: context) } ?? all
                 sources[template.id + "/" + slot.id] = items.filter { slot.season == nil || $0.season == slot.season }
             }
         }
-        let paths = Set(([draft.programming.filler.folder] + draft.programming.templates.flatMap { $0.slots.map(\.fillerFolder) }).compactMap { $0 })
+        let paths = Set(([draft.programming.filler.folder] + draft.programming.allTemplates.flatMap { $0.slots.map(\.fillerFolder) }).compactMap { $0 })
         let rows = paths.isEmpty && draft.programming.filler.fallbackItemID == nil ? [] : try context.playableRows()
         var folders: [String: [ProgramCandidate]] = [:]
         for path in paths {
@@ -187,12 +189,13 @@ struct ScheduleEngine {
             return output
         }
 
+        if config.randomStart, state.randomSeedStart == nil { state.randomSeedStart = start }
         var date = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(start)))
         while Int(date.timeIntervalSince1970) < until {
             guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: date) else { break }
             let dayStart = Int(date.timeIntervalSince1970), dayEnd = Int(tomorrow.timeIntervalSince1970)
             let dayKey = day(dayStart)
-            guard let template = config.templates.first(where: { $0.matches(date, calendar: calendar) }) else {
+            guard let template = config.template(on: date, calendar: calendar) else {
                 gap(to: dayEnd, filler: false, folder: nil, group: nil); date = tomorrow; continue
             }
             let slots = config.shuffleSlots ? seededShuffle(template.slots, seed: dailySeed(channelID: channelID, day: dayKey)) : template.slots
@@ -239,7 +242,7 @@ struct ScheduleEngine {
                 let units = ProgramList.playUnits(list, keepParts: config.keepPartsTogether || slot.amount == .episodeParts)
                 let positionKey = key + (state.activeGroup.map { ":" + $0 } ?? "")
                 if config.randomStart && state.positions[positionKey] == nil && !units.isEmpty {
-                    var rng = SplitMix64(seed: stableHash(positionKey) ^ UInt64(max(0, start)))
+                    var rng = SplitMix64(seed: stableHash(positionKey) ^ UInt64(max(0, state.randomSeedStart ?? start)))
                     state.positions[positionKey] = rng.next(below: units.count)
                 }
                 let deadline: Int? = slot.amount == .duration ? state.slotBegan + slot.minutes * 60 : slot.amount == .untilNext ? max(time, nextTime) : nil

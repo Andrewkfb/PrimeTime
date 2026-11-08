@@ -14,3 +14,9 @@ __pycache__/
 
 data/
 .claude/worktrees/
+
+# Android local state and build outputs
+**/.gradle/
+**/build/
+**/local.properties
+**/.kotlin/

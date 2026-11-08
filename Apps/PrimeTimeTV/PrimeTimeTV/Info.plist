@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSBonjourServices</key>
+	<array><string>_primetime._tcp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PrimeTime connects to your PrimeTime server and plays videos from Jellyfin on your home network.</string>
 	<key>NSAppTransportSecurity</key>

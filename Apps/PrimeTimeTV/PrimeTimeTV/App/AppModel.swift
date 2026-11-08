@@ -18,7 +18,7 @@ struct Toast: Equatable {
 }
 
 enum BannerAction: Equatable {
-    case startOver, returnToLive, favorite, guide, keypad, lastChannel
+    case startOver, returnToLive, favorite, guide, keypad, lastChannel, tracks
 }
 
 /// The on-screen keypad (the Siri Remote has no number keys).
@@ -57,6 +57,7 @@ final class AppModel {
 
     // Overlays
     private(set) var bannerVisible = false
+    var tracksPickerVisible = false
     /// Select on the banner moves focus onto its buttons.
     private(set) var bannerFocus: Int?
     private(set) var keypad: KeypadState?
@@ -74,7 +75,7 @@ final class AppModel {
     var reduceMotion: Bool { reduceMotionAlways || UIAccessibility.isReduceMotionEnabled }
 
     /// While true, the root controller sends every press here instead of the focus engine.
-    var capturesRemote: Bool { keypad != nil || screen == .player || screen == .guide }
+    var capturesRemote: Bool { !tracksPickerVisible && (keypad != nil || screen == .player || screen == .guide) }
 
     var serverAddress: String { UserDefaults.standard.string(forKey: Self.serverKey) ?? "" }
 
@@ -279,6 +280,7 @@ final class AppModel {
             if live.isBehindLive { actions.append(.returnToLive) }
         } else if live.status == .playing { actions.append(live.isBehindLive ? .returnToLive : .startOver) }
         actions += [.favorite, .guide, .keypad]
+        if live.status == .playing { actions.append(.tracks) }
         if previousChannelNumber != nil { actions.append(.lastChannel) }
         return actions
     }
@@ -327,6 +329,8 @@ final class AppModel {
             openKeypad()
         case .lastChannel:
             tuneLastChannel()
+        case .tracks:
+            tracksPickerVisible = true
         }
     }
 
@@ -593,6 +597,10 @@ final class AppModel {
     // MARK: Remote
 
     func handle(_ key: RemoteKey) {
+        if tracksPickerVisible {
+            if key == .menu { tracksPickerVisible = false }
+            return
+        }
         if keypad != nil {
             keypadKey(key)
             return
