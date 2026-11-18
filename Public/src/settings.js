@@ -1,6 +1,8 @@
 // Settings: channel groups, renumbering, the playout panel, server-wide TV settings and appearance.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatDateTime } from "./main.js";
+import { renderConnectionPanel } from "./jellyfin-connect.js";
+import { renderLogsPanel } from "./logs.js";
 
 const THEME_KEY = "primetime.theme";
 
@@ -25,16 +27,20 @@ export function renderSettings(view) {
     <section class="panel" id="appletv-panel"><h2>TV apps</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="live-panel"><h2>Live creator streaming</h2><p class="meta">Loading…</p></section>
     <h2>Library and Jellyfin</h2>
+    <section class="panel" id="jellyfin-panel"><h2>Jellyfin connection</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="batches-panel"><h2>Recent metadata batches</h2><p class="meta">Loading…</p></section>
     <section class="panel"><h2>Backup</h2><p>Download your channels, collections, schedules, settings and uploaded artwork. Keep the backup somewhere private; it contains library metadata and paths.</p>
       <a class="btn" href="/api/system/backup" download="primetime-backup.json">Download backup</a>
       <p class="meta">Jellyfin, media and environment credentials are backed up separately. Restoring requires stopping PrimeTime.</p></section>
     <h2>System</h2>
     <section class="panel" id="system-panel"><h2>System Status</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="logs-panel"><h2>Logs</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="playout-panel"><h2>Playout</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="appearance-panel"></section>`;
   loadSystem();
+  renderLogsPanel(view.querySelector("#logs-panel"), () => state.disposed);
   loadBatches();
+  renderConnectionPanel(view.querySelector("#jellyfin-panel"), () => state.disposed);
   const statusTimer = setInterval(loadSystem, 30000);
   loadGroups();
   loadLive();

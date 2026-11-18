@@ -4,17 +4,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 async function render(overrides = {}) {
-  const defaults = { connected: true, credential: 'verified non-admin', synced: true, channel: true, tv: true, ...overrides };
+  const defaults = { source: 'environment', connected: true, credential: 'verified non-admin', synced: true, channel: true, tv: true, ...overrides };
   const root = { dataset: {}, hidden: true, innerHTML: '', dispatchEvent() {} };
-  const source = readFileSync(new URL('../../Public/src/setup.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replaceAll('export ', '');
+  const load = name => readFileSync(new URL(`../../Public/src/${name}`, import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replaceAll('export ', '');
+  const source = load('jellyfin-connect.js') + '\n' + load('setup.js');
   const start = runInNewContext(source + '\nrenderSetup', {
-    h: s => String(s ?? ''), location: { origin: 'http://test-server:8090' }, Event,
+    h: s => String(s ?? ''), toast() {}, location: { origin: 'http://test-server:8090' }, Event,
     setTimeout: () => 1, clearTimeout() {},
     api: {
       library: async () => ({ sync: { lastSuccessAt: defaults.synced ? '2026-11-10' : null } }),
       systemStatus: async () => ({ playbackCredential: defaults.credential }),
       channels: async () => ({ channels: defaults.channel ? [{}] : [] }),
       setup: async () => ({ tvConnected: defaults.tv }),
+      jellyfinConnection: async () => ({ source: defaults.source, url: null, apiKeySaved: false, viewerUserId: null, viewerName: null }),
       testConnection: async () => ({ ok: defaults.connected }),
     },
   });

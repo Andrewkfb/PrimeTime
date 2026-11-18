@@ -65,6 +65,15 @@ actor LibrarySync {
 
     var isRunning: Bool { status.state == "running" }
 
+    /// Stops queued and running work (the server is being rebuilt with different credentials) and waits for it.
+    func shutdown() async {
+        userDebounce?.cancel(); userDebounce = nil
+        debounce?.cancel(); debounce = nil
+        let running = queue
+        running?.cancel()
+        await running?.value
+    }
+
     /// Starts a full sync in the background. Returns false if one is already running or queued.
     @discardableResult
     func startFull(trigger: String, recheck: Bool = false) -> Bool {

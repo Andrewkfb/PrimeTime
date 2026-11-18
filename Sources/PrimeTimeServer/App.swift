@@ -29,6 +29,14 @@ struct AppServices: Sendable {
     /// fanart.tv logo suggestions; nil without FANART_API_KEY.
     var fanart: FanartClient?
     var publicDirectory: String?
+    /// Credentials entered in the web admin (`credentials.json`); nil where saving isn't supported.
+    var credentials: CredentialStore?
+    var jellyfinSource: JellyfinSource = .none
+    /// Transport for the connect-Jellyfin flow; nil uses the network. Tests inject a stub.
+    var setupTransport: JellyfinClient.Transport?
+    /// Rebuilds the server from its current configuration (see `ReloadSignal`).
+    var reload: @Sendable () -> Void = {}
+    var reloadDelay: Duration = .milliseconds(500)
     /// Where uploaded logos live; `logos/` under the config directory.
     var configDirectory: String
     var databasePath: String
@@ -78,6 +86,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
         return PingResponse(libraries: try await upstream { try await provider.libraries() }.map(\.mediaLibrary))
     }
     addBackupRoutes(router.group("api"), services: services)
+    addSetupRoutes(router.group("api"), services: services)
     addSystemRoutes(router.group("api"), services: services)
     addLibraryRoutes(router.group("api"), services: services)
     addChannelRoutes(router.group("api"), services: services)
@@ -93,7 +102,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
 
 func requireProvider(_ provider: (any LibraryProvider)?) throws -> any LibraryProvider {
     guard let provider else {
-        throw HTTPError(.serviceUnavailable, message: "Jellyfin is not configured. Set JELLYFIN_URL and JELLYFIN_API_KEY.")
+        throw HTTPError(.serviceUnavailable, message: "Jellyfin is not connected. Open the Library page and connect Jellyfin (or set JELLYFIN_URL and JELLYFIN_API_KEY on the container).")
     }
     return provider
 }
@@ -122,7 +131,7 @@ func secondsUntilNextNightlyRun(from now: Date = Date(), calendar: Calendar = .c
 @main
 enum PrimeTimeServer {
     static func main() async throws {
-        let configuration = try ServerConfiguration()
+        var configuration = try ServerConfiguration(loadSavedCredentials: true)
         try FileManager.default.createDirectory(atPath: configuration.configDirectory, withIntermediateDirectories: true)
         let configLock = try ConfigLock(directory: configuration.configDirectory)
         defer { withExtendedLifetime(configLock) {} }
@@ -139,66 +148,109 @@ enum PrimeTimeServer {
             print("Restore complete. Previous state retained at \(previous)")
             return
         }
+        // The lock, database and log live for the whole process. Everything else is rebuilt in each
+        // "generation" when Jellyfin credentials change, without exiting (a container may have no restart policy).
         let db = try Database(path: configuration.databasePath)
         try db.migrate()
-        let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0) }
         let log = OperationLog(directory: configuration.configDirectory)
         log.record(.startup, outcome: .started)
+        var isReload = false
+        while try await runGeneration(configuration, db: db, log: log, isReload: isReload) {
+            isReload = true
+            configuration = try ServerConfiguration(loadSavedCredentials: true)
+        }
+    }
+
+    /// Runs one generation of the server. Returns true when asked to reload (the port is released and
+    /// the background work has stopped), false when the process is shutting down.
+    static func runGeneration(_ configuration: ServerConfiguration, db: Database, log: OperationLog, isReload: Bool) async throws -> Bool {
+        let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0) }
         let live = LiveMonitor(configuration: try LiveConfiguration(), db: db, log: log)
         var isDirectory: ObjCBool = false
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
-        var services = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
+        let reloadSignal = ReloadSignal()
+        var assembled = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
                                    publicDirectory: hasPublic ? configuration.publicDirectory : nil,
                                    configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, live: live, log: log)
-        services.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
+        assembled.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
+        assembled.credentials = CredentialStore(directory: configuration.configDirectory)
+        assembled.jellyfinSource = configuration.jellyfinSource
+        assembled.reload = { reloadSignal.fire() }
+        let services = assembled
 
         // Catch the playout up at startup, then sync daily at 3:00 AM local time (TZ) and extend every
-        // channel's 7-day playout. A startup sync also runs if the last one is over a day old.
-        Task {
-            try? await services.playout.refreshAll()
-            let lastSuccess = await services.sync.status.lastSuccessAt
-            if lastSuccess.map({ Date().timeIntervalSince($0) > 86_400 }) ?? true {
-                await services.sync.startFull(trigger: "startup")
-            }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(secondsUntilNextNightlyRun()))
-                await services.sync.runFull(trigger: "schedule")
-                log.record(.nightly, outcome: .started)
-                do {
-                    // Successful full sync already refreshed playout through afterSync. Keep
-                    // extending the last usable cache when the provider is absent/unavailable.
-                    let syncFailed = await services.sync.status.state == "failed"
-                    if provider == nil || syncFailed { try await services.playout.refreshAll() }
-                    try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastNightly', ?)", isoNow())
-                    log.record(.nightly, outcome: .succeeded)
-                } catch { log.record(.nightly, outcome: .failed) }
-            }
-        }
-
-        Task {
-            while !Task.isCancelled {
-                await provider?.validatePlaybackCredential()
-                let status = await services.sync.status
-                if status.state == "failed", let finished = status.finishedAt, Date().timeIntervalSince(finished) >= 60 {
-                    await services.sync.startFull(trigger: "recovery")
+        // channel's 7-day playout. A startup sync also runs if the last one is over a day old, and after
+        // a reload (new credentials mean a different server or viewer).
+        let background = [
+            Task {
+                try? await services.playout.refreshAll()
+                let lastSuccess = await services.sync.status.lastSuccessAt
+                if isReload || (lastSuccess.map({ Date().timeIntervalSince($0) > 86_400 }) ?? true) {
+                    await services.sync.startFull(trigger: isReload ? "reconnect" : "startup")
                 }
-                try? await Task.sleep(for: .seconds(60))
-            }
-        }
-
-        // The monitor owns transient status only; scheduled airings remain the offline fallback.
-        Task {
-            while !Task.isCancelled {
-                if let channels = try? ChannelStore(db: db).liveChannels() { await live.poll(channels) }
-                try? await Task.sleep(for: .seconds(10))
-            }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(secondsUntilNextNightlyRun()))
+                    guard !Task.isCancelled else { break }
+                    await services.sync.runFull(trigger: "schedule")
+                    log.record(.nightly, outcome: .started)
+                    do {
+                        // Successful full sync already refreshed playout through afterSync. Keep
+                        // extending the last usable cache when the provider is absent/unavailable.
+                        let syncFailed = await services.sync.status.state == "failed"
+                        if provider == nil || syncFailed { try await services.playout.refreshAll() }
+                        try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastNightly', ?)", isoNow())
+                        log.record(.nightly, outcome: .succeeded)
+                    } catch { log.record(.nightly, outcome: .failed) }
+                }
+            },
+            Task {
+                while !Task.isCancelled {
+                    await provider?.validatePlaybackCredential()
+                    let status = await services.sync.status
+                    if status.state == "failed", let finished = status.finishedAt, Date().timeIntervalSince(finished) >= 60 {
+                        await services.sync.startFull(trigger: "recovery")
+                    }
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            },
+            // The monitor owns transient status only; scheduled airings remain the offline fallback.
+            Task {
+                while !Task.isCancelled {
+                    if let channels = try? ChannelStore(db: db).liveChannels() { await live.poll(channels) }
+                    try? await Task.sleep(for: .seconds(10))
+                }
+            },
+        ]
+        func stopBackground() async {
+            for task in background { task.cancel() }
+            await services.sync.shutdown()
+            for task in background { _ = await task.value }
         }
 
         let app = Application(
             router: makeRouter(services: services),
             configuration: .init(address: .hostname(configuration.host, port: configuration.port))
         )
-        try await app.runService()
+        let reloading: Bool
+        do {
+            reloading = try await withThrowingTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    // Cancelling this task is a graceful shutdown of the server: it stops listening and returns.
+                    do { try await app.runService() } catch where Task.isCancelled {}
+                    return false
+                }
+                group.addTask { await reloadSignal.wait(); return !Task.isCancelled }
+                let first = try await group.next() ?? false
+                group.cancelAll()
+                while try await group.next() != nil {}
+                return first
+            }
+        } catch {
+            await stopBackground()
+            throw error
+        }
+        await stopBackground()
+        return reloading
     }
 }

@@ -1,9 +1,13 @@
 import Foundation
 
+/// Where the Jellyfin connection came from. Environment variables always win over saved credentials.
+enum JellyfinSource: String, Sendable { case environment, saved, none }
+
 struct ServerConfiguration: Sendable {
     let host: String
     let port: Int
     let jellyfin: JellyfinConfiguration?
+    let jellyfinSource: JellyfinSource
     /// Holds primetime.sqlite and, later, uploaded logos. `/config` in the container.
     let configDirectory: String
     /// The web admin's static files.
@@ -13,7 +17,9 @@ struct ServerConfiguration: Sendable {
     /// Optional fanart.tv personal API key, for channel logo suggestions.
     let fanartKey: String?
 
-    init(environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+    /// `loadSavedCredentials` also reads `credentials.json` from the config directory when the environment
+    /// has no Jellyfin settings. The server passes true; it is opt-in so tests never read a real config directory.
+    init(environment: [String: String] = ProcessInfo.processInfo.environment, loadSavedCredentials: Bool = false) throws {
         host = environment["PRIMETIME_HOST"] ?? "127.0.0.1"
         guard let port = Int(environment["PRIMETIME_PORT"] ?? "8090"), (1...65535).contains(port) else {
             throw ConfigurationError("PRIMETIME_PORT must be between 1 and 65535.")
@@ -28,9 +34,19 @@ struct ServerConfiguration: Sendable {
         let url = environment["JELLYFIN_URL"] ?? ""
         let key = environment["JELLYFIN_API_KEY"] ?? ""
         if url.isEmpty && key.isEmpty {
-            jellyfin = nil
+            // A saved file that is missing, corrupt or no longer valid simply means "not connected".
+            if loadSavedCredentials, let saved = CredentialStore(directory: configDirectory).load(),
+               (try? JellyfinConfiguration(url: saved.url, apiKey: saved.apiKey, userID: saved.userID, playbackToken: saved.playbackToken)) != nil {
+                // JELLYFIN_PLAYBACK_URL stays environment-only and applies on top; an invalid one is a real error.
+                jellyfin = try JellyfinConfiguration(url: saved.url, apiKey: saved.apiKey, userID: saved.userID, playbackToken: saved.playbackToken, playbackURL: environment["JELLYFIN_PLAYBACK_URL"])
+                jellyfinSource = .saved
+            } else {
+                jellyfin = nil
+                jellyfinSource = .none
+            }
         } else {
             jellyfin = try JellyfinConfiguration(url: url, apiKey: key, userID: environment["JELLYFIN_USER_ID"], playbackToken: environment["JELLYFIN_PLAYBACK_TOKEN"], playbackURL: environment["JELLYFIN_PLAYBACK_URL"])
+            jellyfinSource = .environment
         }
     }
 

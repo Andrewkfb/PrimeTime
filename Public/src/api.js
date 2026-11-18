@@ -7,8 +7,11 @@ export class APIError extends Error {
   }
 }
 
-async function request(method, path, body) {
-  const options = { method, headers: { Accept: "application/json" } };
+// Mutating setup calls must carry this header or the server refuses them.
+const SETUP_HEADERS = { "X-PrimeTime-Setup": "1" };
+
+async function request(method, path, body, extraHeaders) {
+  const options = { method, headers: { Accept: "application/json", ...extraHeaders } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -23,11 +26,35 @@ async function request(method, path, body) {
   return data;
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// After a setup change the server reloads itself on the same port; requests fail briefly.
+// Waits a moment (the old process may still answer), then polls /health until it says "ok".
+async function waitForServer({ initialDelay = 1200, interval = 700, timeout = 30000 } = {}) {
+  const deadline = Date.now() + timeout;
+  await sleep(initialDelay);
+  while (true) {
+    try {
+      const response = await fetch("/health", { headers: { Accept: "application/json" }, cache: "no-store" });
+      if (response.ok && (await response.json())?.status === "ok") return;
+    } catch { /* expected while the server reloads */ }
+    if (Date.now() >= deadline) throw new Error("PrimeTime is taking longer than expected to restart. Reload this page in a minute.");
+    await sleep(interval);
+  }
+}
+
 export const api = {
   setup: () => request("GET", "/api/setup"),
+  jellyfinConnection: () => request("GET", "/api/setup/jellyfin"),
+  connectJellyfin: (body) => request("POST", "/api/setup/jellyfin", body, SETUP_HEADERS),
+  jellyfinUsers: () => request("GET", "/api/setup/jellyfin/users"),
+  setViewer: (body) => request("POST", "/api/setup/jellyfin/viewer", body, SETUP_HEADERS),
+  disconnectJellyfin: () => request("DELETE", "/api/setup/jellyfin", undefined, SETUP_HEADERS),
+  waitForServer,
   publication: (id) => request("GET", `/api/collections/${id}/publication`),
   publishCollection: (id, enabled) => request("PUT", `/api/collections/${id}/publication`, { enabled }),
   systemStatus: () => request("GET", "/api/system/status"),
+  operationLogs: (limit = 200) => request("GET", `/api/system/logs?limit=${limit}`),
   recentBatches: () => request("GET", "/api/library/batches"),
   revertBatch: (id) => request("POST", `/api/library/batches/${encodeURIComponent(id)}/revert`),
   library: () => request("GET", "/api/library"),

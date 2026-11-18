@@ -44,6 +44,8 @@ export function renderLibrary(view, sub, query) {
     <div id="batch-bar" class="batch-bar" hidden></div>`;
 
   view.querySelector("#setup-checklist").addEventListener("setupstate", () => { if (state.overview) renderConnection(); });
+  // The Jellyfin connection changed (connected, reconnected or disconnected): reload what this page shows.
+  view.querySelector("#setup-checklist").addEventListener("jellyfinchanged", () => loadOverview());
   const stopSetup = renderSetup(view.querySelector("#setup-checklist"));
   renderToolbar();
   loadOverview();
@@ -81,8 +83,7 @@ export function renderLibrary(view, sub, query) {
     const { configured, sync, libraries } = state.overview;
     const el = document.getElementById("connection");
     if (!configured) {
-      el.innerHTML = `<div><h2>Jellyfin</h2><p class="meta">Not configured. Set <code>JELLYFIN_URL</code> and <code>JELLYFIN_API_KEY</code>
-        (and <code>JELLYFIN_USER_ID</code> if Jellyfin has more than one user), then restart PrimeTime.</p></div>`;
+      el.innerHTML = `<div><h2>Jellyfin</h2><p class="meta">Not connected. Use the Get ready to watch steps above.</p></div>`;
       return;
     }
     const running = sync.state === "running";

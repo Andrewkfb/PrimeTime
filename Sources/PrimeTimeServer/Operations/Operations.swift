@@ -12,9 +12,9 @@ final class OperationLog: @unchecked Sendable {
         self.directory = URL(fileURLWithPath: directory).appendingPathComponent("logs")
         self.maxBytes = maxBytes; self.generations = generations
     }
+    struct Entry: Codable, Sendable { var time: String; var event: String; var outcome: String; var id: Int? }
     func record(_ event: Event, outcome: Outcome, id: Int? = nil) {
         lock.lock(); defer { lock.unlock() }
-        struct Entry: Encodable { var time: String; var event: String; var outcome: String; var id: Int? }
         do {
             let fm = FileManager.default
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -38,11 +38,50 @@ final class OperationLog: @unchecked Sendable {
         } catch { failed = true }
     }
     var isWritable: Bool { lock.lock(); defer { lock.unlock() }; return !failed }
+
+    /// The active file first, then each rotated generation: newest file to oldest.
+    private var files: [URL] {
+        [directory.appendingPathComponent("operations.jsonl")] + (1...max(generations, 1)).map { directory.appendingPathComponent("operations.\($0).jsonl") }
+    }
+
+    /// The most recent entries, newest first. Unreadable lines are skipped.
+    func recent(limit: Int) -> [Entry] {
+        lock.lock(); defer { lock.unlock() }
+        var entries: [Entry] = []
+        let decoder = JSONDecoder()
+        for file in files where entries.count < limit {
+            guard let data = try? Data(contentsOf: file) else { continue }
+            for line in data.split(separator: 10).reversed() {
+                guard let entry = try? decoder.decode(Entry.self, from: Data(line)) else { continue }
+                entries.append(entry)
+                if entries.count == limit { break }
+            }
+        }
+        return entries
+    }
+
+    /// Every retained generation joined oldest to newest, as JSON Lines.
+    func export() -> Data {
+        lock.lock(); defer { lock.unlock() }
+        var data = Data()
+        for file in files.reversed() {
+            guard var part = try? Data(contentsOf: file), !part.isEmpty else { continue }
+            if part.last != 10 { part.append(10) }
+            data.append(part)
+        }
+        return data
+    }
     enum Event: String { case sync, webhook, nightly, live, playback, startup, batch }
     enum Outcome: String { case started, succeeded, failed, live, offline, unavailable }
 }
 
 struct SetupStatus: ResponseCodable { var tvConnected: Bool }
+
+struct OperationLogPage: ResponseCodable {
+    struct Line: Codable { var time: String; var event: String; var outcome: String; var id: Int?; var subject: String? }
+    var available: Bool
+    var entries: [Line]
+}
 
 struct SystemStatus: ResponseCodable {
     struct Run: Codable { var startedAt: String?; var finishedAt: String?; var status: String? }
@@ -83,5 +122,31 @@ func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServi
             channels: horizons, live: await services.live?.diagnostics(), jellyfinVersion: try? await jellyfin?.serverVersion(),
             playbackCredential: jellyfin?.playbackCredentialState() ?? "not configured",
             logging: services.log?.isWritable == true ? "ok" : "unavailable")
+    }
+    // Entries hold only fixed event/outcome names and numeric IDs; names are looked up here for display.
+    api.get("system/logs") { request, _ -> OperationLogPage in
+        guard let log = services.log else { return OperationLogPage(available: false, entries: []) }
+        let limit = min(max(request.uri.queryParameters.get("limit", as: Int.self) ?? 200, 1), 1000)
+        let entries = log.recent(limit: limit)
+        func names(_ table: String, _ column: String, _ ids: [Int]) throws -> [Int: String] {
+            guard !ids.isEmpty else { return [:] }
+            let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+            let rows = try services.db.query("SELECT id, \(column) AS name FROM \(table) WHERE id IN (\(placeholders))", ids.map { $0 as any SQLBindable })
+            return Dictionary(rows.compactMap { row in row.int("id").flatMap { id in row.string("name").map { (id, $0) } } }, uniquingKeysWith: { a, _ in a })
+        }
+        let channels = try names("channels", "name", Array(Set(entries.filter { $0.event == "live" }.compactMap(\.id))))
+        let items = try names("items", "title", Array(Set(entries.filter { $0.event == "playback" }.compactMap(\.id))))
+        return OperationLogPage(available: true, entries: entries.map { entry in
+            let subject = entry.id.flatMap { entry.event == "live" ? channels[$0] : entry.event == "playback" ? items[$0] : nil }
+            return .init(time: entry.time, event: entry.event, outcome: entry.outcome, id: entry.id, subject: subject)
+        })
+    }
+    api.get("system/logs/download") { _, _ -> Response in
+        var headers = HTTPFields()
+        headers[.contentType] = "application/x-ndjson"
+        headers[.contentDisposition] = "attachment; filename=\"primetime-operations.jsonl\""
+        headers[.cacheControl] = "no-store"
+        let data = services.log?.export() ?? Data()
+        return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(bytes: data)))
     }
 }

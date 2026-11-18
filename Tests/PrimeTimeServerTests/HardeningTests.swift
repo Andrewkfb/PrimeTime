@@ -206,6 +206,44 @@ private func scratch() throws -> URL {
     #expect(log.isWritable)
 }
 
+@Test func operationLogsAreReadableNewestFirstAcrossGenerations() async throws {
+    let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
+    let db = try Database(path: ":memory:"); try db.migrate()
+    let channel = try ChannelStore(db: db).create(ChannelDraft(name: "Creator"), now: isoNow())
+    let log = OperationLog(directory: root.path, maxBytes: 200, generations: 2)
+    log.record(.startup, outcome: .started)
+    for _ in 0..<5 { log.record(.sync, outcome: .succeeded) }
+    log.record(.live, outcome: .live, id: channel)
+    log.record(.playback, outcome: .failed, id: 999)
+    let recent = log.recent(limit: 100)
+    #expect(recent.first?.event == "playback" && recent.dropFirst().first?.event == "live")
+    #expect(log.recent(limit: 3).count == 3)
+    let services = AppServices(provider: nil, db: db, configDirectory: root.path, log: log)
+    try await Application(router: makeRouter(services: services)).test(.router) { client in
+        try await client.execute(uri: "/api/system/logs?limit=2", method: .get) { response in
+            #expect(response.status == .ok)
+            let page = try JSONDecoder().decode(OperationLogPage.self, from: Data(response.body.readableBytesView))
+            #expect(page.available && page.entries.count == 2)
+            #expect(page.entries[0].event == "playback" && page.entries[0].id == 999 && page.entries[0].subject == nil)
+            #expect(page.entries[1].subject == "Creator")
+        }
+        try await client.execute(uri: "/api/system/logs/download", method: .get) { response in
+            #expect(response.status == .ok)
+            #expect(response.headers[.contentDisposition]?.contains("primetime-operations.jsonl") == true)
+            let lines = String(decoding: Data(response.body.readableBytesView), as: UTF8.self).split(separator: "\n")
+            #expect(lines.count == recent.count)
+            #expect(lines.last?.contains("playback") == true)
+        }
+    }
+    let unlogged = AppServices(provider: nil, db: db, configDirectory: root.path)
+    try await Application(router: makeRouter(services: unlogged)).test(.router) { client in
+        try await client.execute(uri: "/api/system/logs", method: .get) { response in
+            let page = try JSONDecoder().decode(OperationLogPage.self, from: Data(response.body.readableBytesView))
+            #expect(!page.available && page.entries.isEmpty)
+        }
+    }
+}
+
 @Test func playoutGoldenAcrossPlatformsAndDST() throws {
     var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "America/New_York")!
     let programs = (1...9).map { ProgramCandidate(itemID: $0, duration: 3600 + $0 * 17, showKey: "item:\($0)", season: nil, episode: nil, release: "2000") }

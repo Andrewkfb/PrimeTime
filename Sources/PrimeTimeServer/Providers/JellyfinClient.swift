@@ -7,12 +7,20 @@ import PrimeTimeCore
 enum JellyfinError: Error, CustomStringConvertible {
     case invalidResponse
     case httpStatus(Int)
+    /// A refused request, naming the endpoint and (for HTTP 400) which parameters Jellyfin rejected.
+    /// Parameter names only: Jellyfin echoes the offending values, which can include credentials or paths.
+    case rejected(status: Int, endpoint: String, parameters: [String])
     case userRequired(count: Int)
 
     var description: String {
         switch self {
         case .invalidResponse: "Jellyfin sent an invalid response."
         case .httpStatus(let status): "Jellyfin returned HTTP \(status)."
+        case .rejected(let status, let endpoint, let parameters):
+            "Jellyfin returned HTTP \(status) for \(endpoint)"
+                + (parameters.isEmpty ? "." : " (rejected: \(parameters.joined(separator: ", ")))."
+                    + (parameters.contains { $0.lowercased() == "userid" }
+                        ? " Check the Jellyfin user setting: it must be the user's ID, not their username." : ""))
         case .userRequired(let count):
             "Jellyfin has \(count) users. Set JELLYFIN_USER_ID to the user whose watch state PrimeTime reads."
         }
@@ -48,22 +56,23 @@ struct JellyfinClient: LibraryProvider {
 
     init(configuration: JellyfinConfiguration, transport: Transport? = nil) {
         self.configuration = configuration
-        if let transport {
-            self.transport = transport
-        } else {
-            let settings = URLSessionConfiguration.ephemeral
-            settings.timeoutIntervalForRequest = 10
-            settings.timeoutIntervalForResource = 30
-            let session = URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
-            self.transport = { request in
-                let (data, response) = try await session.data(for: request)
-                guard let response = response as? HTTPURLResponse else { throw JellyfinError.invalidResponse }
-                var headers: [String: String] = [:]
-                for (key, value) in response.allHeaderFields {
-                    if let key = key as? String, let value = value as? String { headers[key] = value }
-                }
-                return HTTPResult(status: response.statusCode, headers: headers, data: data)
+        self.transport = transport ?? Self.defaultTransport()
+    }
+
+    /// The real network transport: short timeouts and no redirects, so credentials can't be forwarded.
+    static func defaultTransport() -> Transport {
+        let settings = URLSessionConfiguration.ephemeral
+        settings.timeoutIntervalForRequest = 10
+        settings.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
+        return { request in
+            let (data, response) = try await session.data(for: request)
+            guard let response = response as? HTTPURLResponse else { throw JellyfinError.invalidResponse }
+            var headers: [String: String] = [:]
+            for (key, value) in response.allHeaderFields {
+                if let key = key as? String, let value = value as? String { headers[key] = value }
             }
+            return HTTPResult(status: response.statusCode, headers: headers, data: data)
         }
     }
 
@@ -91,8 +100,19 @@ struct JellyfinClient: LibraryProvider {
 
     private func get<T: Decodable>(_ type: T.Type, _ path: String, query: [String: String] = [:]) async throws -> T {
         let result = try await transport(request(url(path, query: query)))
-        guard result.status == 200 else { throw JellyfinError.httpStatus(result.status) }
+        guard result.status == 200 else {
+            throw JellyfinError.rejected(status: result.status, endpoint: path,
+                                         parameters: result.status == 400 ? Self.rejectedParameters(result.data) : [])
+        }
         return try JSONDecoder().decode(T.self, from: result.data)
+    }
+
+    /// Parameter names from an ASP.NET validation response (`{"errors":{"userId":[...]}}`); never the values.
+    static func rejectedParameters(_ body: Data) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let errors = object["errors"] as? [String: Any] else { return [] }
+        return errors.keys.filter { $0.count <= 40 && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" } }
+            .sorted().prefix(5).map { $0 }
     }
 
     func userID() async throws -> String {
