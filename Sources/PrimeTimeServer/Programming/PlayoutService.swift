@@ -142,6 +142,7 @@ actor PlayoutService {
             else if airing.end > now {
                 kept = try db.query("SELECT * FROM airings WHERE channel_id = ? AND end > ? AND start < ? ORDER BY start", channelID, now,
                                     max(airing.end, state?.commitThrough ?? 0)).map(Self.draft)
+                for index in kept.indices { kept[index].preservedInPreview = true }
                 airing = kept.last ?? airing
             }
             resume = airing

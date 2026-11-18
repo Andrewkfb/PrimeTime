@@ -76,6 +76,7 @@ export const api = {
   duplicateChannel: (id) => request("POST", `/api/channels/${id}/duplicate`),
   upNext: (id) => request("GET", `/api/channels/${id}/upnext?count=10`),
   preview: (body) => request("POST", "/api/channels/preview", body),
+  timeline: (body) => request("POST", "/api/channels/timeline", body),
   uploadLogo: async (id, file) => {
     const response = await fetch(`/api/channels/${id}/logo`, { method: "PUT", headers: { "Content-Type": file.type }, body: file });
     const data = await response.json().catch(() => null);

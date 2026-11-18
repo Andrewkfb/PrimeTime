@@ -40,9 +40,9 @@ export function renderConnectForm(container, { url = "", onInput, onDone } = {})
       <small class="meta">The address you use to open Jellyfin in a browser. Use the server's network address, not localhost, unless Jellyfin runs inside this same container.</small></label>
     <label class="field"><span>Jellyfin admin username</span>
       <input name="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-    <label class="field"><span>Password</span>
+    <label class="field"><span>Admin password</span>
       <input name="password" type="password" autocomplete="new-password"></label>
-    <p class="meta">PrimeTime uses the password once to create its own API key. The password is not stored.</p>
+    <p class="meta">PrimeTime uses the password once to create its own API key. The password is not stored, and TVs never use this administrator account.</p>
     <details><summary>Have an API key instead?</summary>
       <label class="field"><span>API key</span>
         <input name="apiKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
@@ -73,17 +73,17 @@ export const viewerUsers = (users) => (users || []).filter((user) => !user.isAdm
 
 export function renderViewerForm(container, { users, viewerUserId = null, onInput, onDone } = {}) {
   const choices = viewerUsers(users);
-  const explanation = `<p class="meta">TVs sign in as this user to play videos, and PrimeTime reads this user's watch history.</p>`;
+  const explanation = `<p class="meta">Choose a regular (non-administrator) Jellyfin user. TVs sign in as this user to play videos, and PrimeTime reads this user's watch history and favorites. Administrators aren't listed.</p>`;
   if (!choices.length) {
     container.innerHTML = `${explanation}<p class="meta">Create a regular (non-admin) user in Jellyfin → Dashboard → Users, then reload this page.</p>`;
     return;
   }
   container.innerHTML = `${explanation}<form class="jf-form" novalidate>
-    <label class="field"><span>TV playback user</span>
+    <label class="field"><span>TV viewing user</span>
       <select name="userId">${choices.map((user) => `<option value="${h(user.id)}"${user.id === viewerUserId ? " selected" : ""}>${h(user.name)}</option>`).join("")}</select></label>
     <label class="field"><span>Password</span>
       <input name="password" type="password" autocomplete="new-password">
-      <small class="meta">This user's Jellyfin password; leave empty if they have none.</small></label>
+      <small class="meta">This viewing user's Jellyfin password (not the administrator's); leave empty if they have none.</small></label>
     <div><button type="submit" class="btn primary">Enable TV playback</button></div>
     <p class="jf-message" role="status" aria-live="polite" data-jf-status></p></form>`;
   const form = container.querySelector("form"), status = container.querySelector("[data-jf-status]");
@@ -113,11 +113,12 @@ export async function renderConnectionPanel(el, isDisposed = () => false) {
   el.innerHTML = `<h2>Jellyfin connection</h2><dl class="facts">
     <dt>Source</dt><dd>${h(sourceLabel)}</dd>
     <dt>Address</dt><dd>${info.url ? h(info.url) : "Not set"}</dd>
-    <dt>TV playback user</dt><dd>${info.viewerName ? h(info.viewerName) : "Not set"}</dd></dl>
+    <dt>Library access</dt><dd>${{ saved: "Saved API key (no administrator password is stored)", environment: "API key from JELLYFIN_API_KEY" }[info.source] || "Not set"}</dd>
+    <dt>TV viewing user</dt><dd>${info.viewerName ? `${h(info.viewerName)} <span class="meta">· TVs play as this user; their watch history is read</span>` : "Not set"}</dd></dl>
     ${environment ? `<p class="meta">This connection is set by the container's environment variables. To change it, edit the container's variables and restart it.</p>` : `
     <div class="field-row">
       <button type="button" class="btn" data-jf-change>${saved ? "Change connection" : "Connect Jellyfin"}</button>
-      ${saved ? `<button type="button" class="btn" data-jf-viewer>Change TV playback user</button><button type="button" class="btn" data-jf-disconnect>Disconnect</button>` : ""}
+      ${saved ? `<button type="button" class="btn" data-jf-viewer>Change TV viewing user</button><button type="button" class="btn" data-jf-disconnect>Disconnect</button>` : ""}
     </div>
     ${saved ? `<p class="meta">Disconnecting makes PrimeTime forget the saved Jellyfin credentials. TVs stop working until you connect again.</p>` : ""}
     <p class="jf-message" role="status" aria-live="polite" data-jf-panel-status></p>

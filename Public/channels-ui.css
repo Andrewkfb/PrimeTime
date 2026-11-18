@@ -1,0 +1,54 @@
+/* Channel editor: section navigation, persistent save bar, starting paths and order examples.
+   Loaded after styles.css; uses its theme variables only. */
+
+.ch-savebar {
+  position: sticky; top: 0; z-index: 5; margin: 0 0 16px; padding: 10px 14px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.ch-savebar.dirty { border-color: var(--accent); }
+.ch-sections { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.ch-jump {
+  font: inherit; font-size: 13px; padding: 3px 10px; border-radius: 99px; cursor: pointer;
+  background: var(--surface-2); border: 1px solid var(--border); color: inherit;
+}
+.ch-jump:hover, .ch-jump:focus-visible { border-color: var(--accent); }
+.ch-save-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ch-save-row .spacer { flex: 1; }
+.ch-save-state { margin-top: 0; }
+.ch-save-note { margin: 6px 0 0; }
+
+.ch-section { scroll-margin-top: 120px; }
+.ch-section-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.ch-section-head h2 { margin: 0; }
+.ch-section-head .spacer { flex: 1; }
+#sec-appearance h3 { margin: 14px 0 4px; font-size: 14px; }
+#sec-appearance h3:first-of-type { margin-top: 4px; }
+
+.ch-start { margin-bottom: 12px; }
+.ch-start p { margin: 0 0 8px; }
+.ch-start-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+.ch-start-path {
+  display: flex; flex-direction: column; gap: 4px; text-align: left; font: inherit; color: inherit; cursor: pointer;
+  padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.ch-start-path:hover, .ch-start-path:focus-visible { border-color: var(--accent); }
+
+.ch-order-example { margin-top: 10px; padding: 10px 12px; background: var(--surface-2); border-radius: var(--radius); }
+.ch-order-example h3 { margin: 0 0 6px; font-size: 14px; }
+.ch-sequence, .ch-sequence ol { margin: 0; padding-left: 20px; font-size: 13px; }
+.ch-sequence li { margin: 2px 0; }
+.ch-block { list-style: none; margin: 6px 0 6px -20px !important; padding: 6px 10px; border-left: 3px solid var(--accent); background: var(--surface); border-radius: 0 var(--radius) var(--radius) 0; }
+.ch-block-label { display: block; font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 2px; }
+
+.ch-order-compare { margin-top: 10px; }
+.ch-order-compare summary { cursor: pointer; }
+.ch-compare { list-style: none; padding: 0; margin: 8px 0 0; }
+.ch-compare li { display: grid; grid-template-columns: 120px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.ch-compare li.current b { color: var(--accent); }
+
+.ch-immediate .field-row { gap: 12px; }
+
+@media (max-width: 700px) {
+  .ch-compare li { grid-template-columns: minmax(0, 1fr); }
+  .ch-section { scroll-margin-top: 160px; }
+}

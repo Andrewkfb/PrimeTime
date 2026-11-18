@@ -27,7 +27,11 @@ async function render(overrides = {}) {
 }
 
 test('setup completes only after provider, playback, sync, channel and actual TV connection', async () => {
-  assert.equal((await render()).hidden, true);
+  // A finished setup stays visible as a compact, revisitable summary rather than disappearing.
+  const done = await render();
+  assert.equal(done.dataset.complete, 'true');
+  assert.match(done.innerHTML, /Ready to watch/);
+  assert.match(done.innerHTML, /Review setup/);
   for (const overrides of [{ connected: false }, { credential: 'missing' }, { synced: false }, { channel: false }, { tv: false }]) {
     const root = await render(overrides);
     assert.equal(root.hidden, false);

@@ -73,6 +73,8 @@ struct ScheduleEngine {
         if resetStart && config.randomStart { state = State() }
         var output: [AiringDraft] = []
         var time = start
+        var sourceTemplateID: String?
+        var sourceSlotID: String?
 
         func stamp(_ from: Int, commit: Int) {
             state.commitThrough = commit
@@ -88,6 +90,8 @@ struct ScheduleEngine {
             airing.airingKind = kind; airing.guideGroup = group; airing.guideTitle = title; airing.guideHidden = hidden
             airing.outPoint = (trim || loop) ? Double(loop ? item?.duration ?? duration : duration) : nil
             airing.loop = loop
+            airing.sourceTemplateID = sourceTemplateID
+            airing.sourceSlotID = sourceSlotID
             output.append(airing); time += duration
         }
         func gap(to end: Int, filler: Bool, folder: String?, group: String?, title: String? = nil) {
@@ -210,6 +214,7 @@ struct ScheduleEngine {
                 if !resuming && planned < time && slot.startMinute != nil && slot.skipIfLate && planned >= start { continue }
                 if planned > time { gap(to: planned, filler: false, folder: nil, group: nil) }
                 if time >= dayEnd { break }
+                sourceTemplateID = template.id; sourceSlotID = slot.id
                 if !resuming {
                     state.activeSlot = key; state.activeDay = dayKey; state.consumed = 0; state.slotBegan = time; state.activeGroup = nil
                 }
@@ -273,6 +278,7 @@ struct ScheduleEngine {
                 }
                 state.activeSlot = nil; state.activeGroup = nil; state.completed[key] = dayKey
                 if !output.isEmpty { stamp(output.count - 1, commit: time) }
+                sourceTemplateID = nil; sourceSlotID = nil
             }
             gap(to: dayEnd, filler: false, folder: nil, group: nil)
             date = tomorrow

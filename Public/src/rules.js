@@ -31,8 +31,9 @@ function defaultValue(kind) {
   return kind === "list" ? [] : kind === "text" ? "" : kind === "bool" ? true : kind === "days" ? 30 : null;
 }
 
-/// Opens the editor. `onSave({ rule, types, summary })` runs on Save.
-export async function openRuleEditor({ rule, types, title, onSave }) {
+/// Opens the editor. `onSave({ rule, types, summary })` runs on Save. `saveLabel` names the button for callers whose
+/// save only applies to their own draft (the channel editor says "Use this rule"); the default stays "Save rule".
+export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "Save rule" }) {
   resetRuleSuggestions();
   let list;
   try {
@@ -59,7 +60,7 @@ export async function openRuleEditor({ rule, types, title, onSave }) {
 
   const modal = openModal(`
     <div class="modal-head"><h2>${h(title || (rule ? "Edit Smart Rule" : "New Smart Rule"))}</h2><span class="spacer"></span>
-      <button type="button" class="btn" data-cancel>Cancel</button><button type="button" class="btn primary" data-save>Save rule</button></div>
+      <button type="button" class="btn" data-cancel>Cancel</button><button type="button" class="btn primary" data-save>${h(saveLabel)}</button></div>
     <div class="rule-types"><span class="meta">Looks at</span><div class="segmented" role="group" aria-label="Item types" id="rl-types"></div></div>
     <div class="rule-top" id="rl-top"></div>
     <div id="rl-body"></div>

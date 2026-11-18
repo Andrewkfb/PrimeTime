@@ -1,0 +1,21 @@
+/* Setup checklist (Public/src/setup.js). Load after styles.css; uses its variables and .btn/.meta. */
+.setup-list { list-style: none; padding-left: 0; margin: 8px 0 0; }
+.setup-step { padding: 8px 0; border-top: 1px solid var(--border); }
+.setup-step:first-child { border-top: 0; }
+.setup-step > details > summary { cursor: pointer; }
+.setup-step[data-phase="done"] b { color: var(--muted); font-weight: 600; }
+.setup-step[data-phase="later"] summary b { color: var(--muted); font-weight: 500; }
+.setup-step[data-phase="current"] { padding: 12px 14px; margin: 4px 0; border: 1px solid var(--border); border-radius: 8px; }
+.setup-step[data-phase="current"] > b { font-size: 1.05em; }
+.setup-step[data-phase="current"] > .meta { margin-left: 8px; }
+.setup-body { margin-top: 6px; }
+.setup-body p { margin: 6px 0 0; }
+.setup-state { margin: 8px 0; }
+.setup-state.ok { color: var(--ok); }
+.setup-state.bad { color: var(--bad); }
+.setup-checks { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
+.setup-checks h3 { margin: 0 0 6px; font-size: 1em; }
+.setup-check { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; padding: 6px 0; }
+.setup-check p { margin: 4px 0 0; }
+.setup-summary > p { margin: 4px 0 8px; }
+.setup-summary > details > summary { cursor: pointer; }

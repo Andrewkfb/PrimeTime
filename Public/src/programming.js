@@ -2,6 +2,7 @@ import { entryBody } from "./entries.js";
 import { api } from "./api.js";
 import { escapeHTML as h, toast } from "./main.js";
 import { openPicker } from "./picker.js";
+import { renderDayPlanCalendar } from "./day-plan-calendar.js";
 
 export const defaultProgramming = () => ({ mode: "simple", randomStart: false, keepPartsTogether: true, shuffleSlots: false, templates: [], overrides: [],
   filler: { folder: null, amount: "clips", clips: 1, minutes: 2, placement: "after", order: "shuffle", padding: "off", trim: true, fallbackItemID: null } });
@@ -31,6 +32,7 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
   const p = draft.programming;
   p.overrides ||= [];
   let selected = 0, folders = [], clips = [], fillerOpen = false, clipQuery = "", searchTimer;
+  let calendarDate;
   let dateInput = "", editingDate = null, beforeEdit = null, beforeEditIndex = 0, serverToday = "", serverZone = "";
   const mount = Symbol(); root.programmingMount = mount;
   const active = () => root.isConnected && root.programmingMount === mount;
@@ -75,7 +77,7 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
       <div id="channel-options">${check("randomStart", "Start at a random point when the schedule rebuilds", p.randomStart)}
         ${check("keepPartsTogether", "Keep multi-part episodes together", p.keepPartsTogether)}
         ${p.mode === "programmed" ? check("shuffleSlots", "Shuffle the slot order each day · ignore set times", p.shuffleSlots) : ""}</div>
-      ${p.mode === "programmed" && t ? `<div class="template-tabs">${p.templates.map((template, i) => `<button type="button" class="btn ${!override && i === selected ? "primary" : ""}" data-template="${i}">${i + 1}. ${h(template.name)}</button>`).join("")}
+      ${p.mode === "programmed" && t ? `<div id="day-plan-calendar"></div><div class="template-tabs">${p.templates.map((template, i) => `<button type="button" class="btn ${!override && i === selected ? "primary" : ""}" data-template="${i}">${i + 1}. ${h(template.name)}</button>`).join("")}
         <button type="button" class="btn" id="new-template" ${p.templates.length >= 8 || override ? "disabled" : ""}>Add day plan</button>
         <button type="button" class="btn" id="add-template" ${p.templates.length >= 8 || override ? "disabled" : ""}>Copy day plan</button></div>
       <div class="template-editor" id="dated-overrides"><h3>Special days</h3>
@@ -131,7 +133,48 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
       }, 250);
     });
     root.querySelector("#filler-settings").addEventListener("toggle", (e) => { if (e.target.isConnected) fillerOpen = e.target.open; });
+    root.selectProgrammingSlot = null;
+    root.selectProgrammingDate = (date) => { calendarDate = date || undefined; render(); };
+    const calendarRoot = root.querySelector("#day-plan-calendar");
+    if (calendarRoot) renderDayPlanCalendar(calendarRoot, {
+      programming: p, today: serverToday, timeZone: serverZone, key: draft.id ?? "new",
+      selectedDate: calendarDate,
+      onSelectDate: (date) => { calendarDate = date; },
+      onPreviewDate: previewDate,
+      onEditPlan: (plan) => {
+        if (plan.kind === "override") {
+          const existing = p.overrides.find((o) => o.date === plan.date);
+          if (!existing) return;
+          if (editingDate !== plan.date) {
+            beforeEditIndex = p.overrides.indexOf(existing); beforeEdit = structuredClone(existing);
+            editingDate = plan.date; dateInput = plan.date;
+          }
+        } else { selected = p.templates.findIndex((t) => t.id === plan.id); editingDate = null; }
+        render();
+        root.querySelector("#template-name")?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+        root.querySelector("#template-name")?.focus?.({ preventScroll: true });
+      },
+    });
     if (p.mode !== "programmed" || !t) return;
+    root.selectProgrammingSlot = ({ templateID, slotID }) => {
+      const dated = p.overrides.find((o) => `@date/${o.date}` === templateID);
+      const index = p.templates.findIndex((plan) => plan.id === templateID);
+      const plan = dated?.template || p.templates[index];
+      const slotIndex = plan?.slots.findIndex((slot) => slot.id === slotID) ?? -1;
+      if (slotIndex < 0) return false;
+      if (dated) {
+        if (editingDate !== dated.date) {
+          beforeEditIndex = p.overrides.indexOf(dated); beforeEdit = structuredClone(dated);
+          editingDate = dated.date; dateInput = dated.date;
+        }
+      } else { selected = index; editingDate = null; }
+      render();
+      const target = root.querySelector(`[data-slot="${slotIndex}"]`);
+      target?.setAttribute?.("tabindex", "-1");
+      target?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      target?.focus?.({ preventScroll: true });
+      return true;
+    };
     root.querySelectorAll("[data-template]").forEach((b) => b.addEventListener("click", () => { selected = Number(b.dataset.template); editingDate = null; render(); }));
     function editDate(date) {
       if (editingDate === date) return;

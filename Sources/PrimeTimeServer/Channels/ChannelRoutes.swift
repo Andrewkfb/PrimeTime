@@ -20,7 +20,7 @@ struct AiringList: ResponseCodable {
     var timeZone: String? = nil
 }
 
-struct PreviewRequest: Codable {
+struct PreviewRequest: Codable, Sendable {
     var id: Int?
     var orderMode: OrderMode
     var entries: [ChannelEntry]
@@ -82,6 +82,7 @@ func channelError(_ error: Error) -> Error {
 func isoNow() -> String { ISO8601DateFormatter().string(from: Date()) }
 
 func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
+    addScheduleTimelineRoute(api, services: services)
     let store = ChannelStore(db: services.db)
     let guide = GuideQueries(db: services.db, provider: services.provider)
     let playout = services.playout

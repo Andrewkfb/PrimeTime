@@ -44,11 +44,12 @@ class Element {
   addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
   fire(name) { for (const cb of this.listeners[name] || []) cb({ target: this, currentTarget: this }); }
 }
-function programming() {
+function programming(calendar = () => {}) {
   let source = readFileSync(new URL('../../Public/src/programming.js', import.meta.url), 'utf8');
   source = source.replace(/^import .*;\n/gm, '').replaceAll('export ', '');
   return runInNewContext(source + '\n({defaultProgramming, renderProgramming})', {
     crypto: webcrypto, structuredClone, setTimeout, clearTimeout, Intl, Date,
+    renderDayPlanCalendar: calendar,
     h: s => String(s ?? ''), toast: assert.fail, openPicker: assert.fail,
     entryBody: e => ({ kind: e.kind, refID: e.refID }),
     api: { fillerFolders: async () => ({ folders: [] }), fillerClips: async () => ({ clips: [] }), playout: async () => ({ timeZone: 'UTC' }) },
@@ -108,4 +109,33 @@ test('Videos table renders with matching header/cell counts and no checkbox TDZ'
   assert.match(html, /Course/);
   assert.equal([...html.matchAll(/<th[ >]/g)].length, 6);
   assert.equal([...html.matchAll(/<td[ >]/g)].length, 6);
+});
+
+test('calendar plan actions select the winning plan and date preview without changing programming', async () => {
+  const calls = [], previews = [], root = new Element(), p = saved();
+  const second = structuredClone(p.templates[0]); second.id = 'weekend'; second.name = 'Weekend';
+  second.slots[0].id = 'weekend-slot'; p.templates.push(second);
+  const before = JSON.stringify(p);
+  programming((el, options) => calls.push(options)).renderProgramming(root, draft(p), () => {}, () => {}, date => previews.push(date));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1).programming, p);
+  calls.at(-1).onEditPlan({kind:'template',id:'weekend',index:1});
+  assert.equal(root.querySelector('#template-name').value, 'Weekend');
+  calls.at(-1).onPreviewDate('2027-01-02');
+  assert.deepEqual(previews, ['2027-01-02']);
+  assert.equal(JSON.stringify(p), before);
+});
+
+test('timeline opens recurring and special-day slots without mutating the draft or losing date cancel baseline', () => {
+  const root = new Element(), p = saved();
+  p.overrides = [{date:'2027-01-02',template:structuredClone(p.templates[0])}];
+  const before = JSON.stringify(p);
+  programming().renderProgramming(root, draft(p), () => {}, () => {});
+  assert.equal(root.selectProgrammingSlot({templateID:'day',slotID:'slot'}), true);
+  assert.equal(root.selectProgrammingSlot({templateID:'@date/2027-01-02',slotID:'slot'}), true);
+  assert.ok(root.querySelector('#cancel-override'));
+  assert.equal(JSON.stringify(p), before);
+  assert.equal(root.selectProgrammingSlot({templateID:'removed',slotID:'slot'}), false);
+  root.querySelector('#cancel-override').fire('click');
+  assert.equal(JSON.stringify(p), before);
 });

@@ -1,0 +1,41 @@
+/* Settings page: health summary, section navigation, TV settings save state and integrations.
+   Uses the shared variables from styles.css; link it after styles.css. */
+
+.settings-nav { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 0; margin-bottom: 8px; background: var(--bg); }
+.settings-nav a { padding: 5px 12px; border: 1px solid var(--border); border-radius: 99px; background: var(--surface); color: var(--text); text-decoration: none; font-size: 13px; }
+.settings-nav a:hover { border-color: var(--accent); }
+.settings-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.settings-nav .unsaved-dot { color: var(--warn); font-weight: 600; }
+
+.settings-section { scroll-margin-top: 56px; }
+.settings-section:focus { outline: none; }
+.settings-section-title { margin: 24px 0 10px; }
+.settings-section .panel { scroll-margin-top: 56px; }
+
+.health-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 8px; }
+.health-item { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: start; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border); }
+.health-item.problem { background: var(--bad-bg); border-color: var(--bad); }
+.health-item.warning { background: var(--warn-bg); border-color: var(--warn); }
+.health-item .meta { margin: 2px 0 8px; color: var(--text); opacity: 0.85; }
+.health-level { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding-top: 2px; }
+.health-item.problem .health-level { color: var(--bad); }
+.health-item.warning .health-level { color: var(--warn); }
+.health-ok { color: var(--ok); margin: 6px 0 0; }
+
+.scope-badge { vertical-align: middle; margin-left: 6px; background: var(--surface-2); color: var(--text); }
+.tv-save-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+.tv-status { margin: 0; font-size: 13px; color: var(--muted); }
+.tv-status.dirty { color: var(--warn); font-weight: 600; }
+
+#integrations-panel h3 { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; }
+#integrations-panel h3:first-of-type { margin-top: 4px; }
+.integration-url { display: block; max-width: 640px; margin: 8px 0; }
+.integration-copy { display: flex; gap: 6px; }
+.integration-copy input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; background: var(--surface-2); color: var(--text); }
+.integration-steps { border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; margin-top: 8px; }
+.integration-steps > summary { cursor: pointer; font-weight: 600; }
+.integration-steps ol { padding-left: 20px; }
+.integration-steps li { margin: 8px 0; }
+.integration-steps pre { overflow-x: auto; background: var(--surface-2); border-radius: 6px; padding: 8px 10px; font-size: 12px; }
+
+@media (prefers-reduced-motion: reduce) { .settings-nav a { transition: none; } }

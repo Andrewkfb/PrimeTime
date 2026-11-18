@@ -1,8 +1,18 @@
-// Settings: channel groups, renumbering, the playout panel, server-wide TV settings and appearance.
+// Settings: health summary, section navigation, channel groups, renumbering, server-wide TV settings,
+// integrations, the Jellyfin connection, the playout panel and appearance.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatDateTime } from "./main.js";
 import { renderConnectionPanel } from "./jellyfin-connect.js";
 import { renderLogsPanel } from "./logs.js";
+import { healthItems, healthHTML, SETTINGS_TARGETS } from "./settings-health.js";
+import { renderIntegrations } from "./settings-integrations.js";
+import { renderTVSettings, hasUnsavedTVSettings } from "./settings-tv.js";
+
+/// True while server-wide TV settings have unsaved edits (the page warns before closing).
+export function hasUnsavedSettings() { return hasUnsavedTVSettings(); }
+
+const SECTIONS = [["settings-channels", "Channels"], ["settings-tv", "TV apps"], ["settings-integrations", "Integrations"],
+  ["settings-library", "Library and Jellyfin"], ["settings-system", "System"]];
 
 const THEME_KEY = "primetime.theme";
 
@@ -16,27 +26,37 @@ export function applyTheme(theme) {
   try { theme === "auto" ? localStorage.removeItem(THEME_KEY) : localStorage.setItem(THEME_KEY, theme); } catch {}
 }
 
-export function renderSettings(view) {
-  const state = { groups: [], disposed: false };
+export function renderSettings(view, query = new URLSearchParams()) {
+  const state = { groups: [], disposed: false, health: null };
+  const section = (id, title, body) => `<section class="settings-section" id="${id}" aria-labelledby="${id}-title" tabindex="-1">
+      <h2 class="settings-section-title" id="${id}-title">${h(title)}</h2>${body}</section>`;
   view.innerHTML = `
     <div class="page-head"><h1>Settings</h1></div>
-    <h2>Channels</h2>
+    <section class="panel health-panel" id="health-panel" aria-live="polite"><h2>Health</h2><p class="meta">Checking…</p></section>
+    <nav class="settings-nav" aria-label="Settings sections">${SECTIONS.map(([id, label]) =>
+      `<a href="#/settings?section=${id}" data-settings-jump="${id}">${h(label)}${id === "settings-tv" ? '<span class="unsaved-dot" data-tv-dirty hidden> · Unsaved</span>' : ""}</a>`).join("")}</nav>
+    ${section("settings-channels", "Channels", `
     <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
-    <section class="panel" id="renumber-panel"></section>
-    <h2>TV apps</h2>
-    <section class="panel" id="appletv-panel"><h2>TV apps</h2><p class="meta">Loading…</p></section>
-    <section class="panel" id="live-panel"><h2>Live creator streaming</h2><p class="meta">Loading…</p></section>
-    <h2>Library and Jellyfin</h2>
+    <section class="panel" id="renumber-panel"></section>`)}
+    ${section("settings-tv", "TV apps", `
+    <section class="panel" id="appletv-panel"><h2>TV app settings</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="live-panel"><h2>Live creator streaming</h2><p class="meta">Loading…</p></section>`)}
+    ${section("settings-integrations", "Integrations", `
+    <section class="panel" id="integrations-panel"></section>`)}
+    ${section("settings-library", "Library and Jellyfin", `
     <section class="panel" id="jellyfin-panel"><h2>Jellyfin connection</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="batches-panel"><h2>Recent metadata batches</h2><p class="meta">Loading…</p></section>
-    <section class="panel"><h2>Backup</h2><p>Download your channels, collections, schedules, settings and uploaded artwork. Keep the backup somewhere private; it contains library metadata and paths.</p>
+    <section class="panel" id="backup-panel"><h2>Backup</h2><p>Download your channels, collections, schedules, settings and uploaded artwork. Keep the backup somewhere private; it contains library metadata and paths.</p>
       <a class="btn" href="/api/system/backup" download="primetime-backup.json">Download backup</a>
-      <p class="meta">Jellyfin, media and environment credentials are backed up separately. Restoring requires stopping PrimeTime.</p></section>
-    <h2>System</h2>
+      <p class="meta">Jellyfin, media and environment credentials are backed up separately. Restoring requires stopping PrimeTime.</p></section>`)}
+    ${section("settings-system", "System", `
     <section class="panel" id="system-panel"><h2>System Status</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="logs-panel"><h2>Logs</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="playout-panel"><h2>Playout</h2><p class="meta">Loading…</p></section>
-    <section class="panel" id="appearance-panel"></section>`;
+    <section class="panel" id="appearance-panel"></section>`)}`;
+  // Section links scroll within the page without re-routing, so forms being typed in are kept.
+  view.addEventListener("click", onJump);
+  renderIntegrations(view.querySelector("#integrations-panel"), location);
   loadSystem();
   renderLogsPanel(view.querySelector("#logs-panel"), () => state.disposed);
   loadBatches();
@@ -44,9 +64,32 @@ export function renderSettings(view) {
   const statusTimer = setInterval(loadSystem, 30000);
   loadGroups();
   loadLive();
-  loadAppleTV();
+  renderTVSettings(view.querySelector("#appletv-panel"), { isDisposed: () => state.disposed, onDirtyChange: markTVDirty });
   loadPlayout();
   renderAppearance();
+  if (SETTINGS_TARGETS.includes(query.get("section"))) jumpTo(query.get("section"), false);
+
+  function markTVDirty(dirty) {
+    const marker = view.querySelector("[data-tv-dirty]");
+    if (marker) marker.hidden = !dirty;
+  }
+
+  function onJump(event) {
+    const link = event.target.closest?.("[data-settings-jump]");
+    if (!link || !SETTINGS_TARGETS.includes(link.dataset.settingsJump)) return;
+    event.preventDefault();
+    history.replaceState(null, "", link.getAttribute("href"));
+    jumpTo(link.dataset.settingsJump, true);
+  }
+
+  function jumpTo(id, smooth) {
+    const target = view.querySelector(`#${id}`);
+    if (!target) return;
+    const motion = smooth && !matchMedia("(prefers-reduced-motion: reduce)").matches ? "smooth" : "auto";
+    target.scrollIntoView({ behavior: motion, block: "start" });
+    if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+  }
 
   async function loadLive() {
     const el = view.querySelector("#live-panel");
@@ -55,7 +98,7 @@ export function renderSettings(view) {
       if (state.disposed) return;
       el.innerHTML = `<h2>Live creator streaming</h2>
         <label><input type="checkbox" role="switch" id="live-enabled" aria-describedby="live-note" ${settings.enabled ? "checked" : ""}> Enable Twitch and YouTube live channels</label>
-        <p class="meta" id="live-note">Experimental. Off by default. When disabled, channels use their fallback schedules. Saved creator settings are kept. Applies to all TV apps.</p>`;
+        <p class="meta" id="live-note">Experimental. Off by default. When disabled, channels use their fallback schedules. Saved creator settings are kept. Applies to all TV apps. Saves as soon as you switch it.</p>`;
       const toggle = el.querySelector("#live-enabled");
       toggle.addEventListener("change", async () => {
         toggle.disabled = true;
@@ -67,22 +110,39 @@ export function renderSettings(view) {
   }
 
   async function loadSystem() {
-    const el = view.querySelector("#system-panel");
+    const el = view.querySelector("#system-panel"), health = view.querySelector("#health-panel");
     try {
-      const p = await api.systemStatus();
+      const [p, live] = await Promise.all([api.systemStatus(), api.liveSettings().catch(() => null)]);
       if (state.disposed) return;
+      const liveEnabled = !!live?.enabled;
+      // Re-render only on change, so the 30-second refresh doesn't re-announce or drop focus.
+      const summary = healthHTML(healthItems(p, { liveEnabled }));
+      if (state.health !== summary) { state.health = summary; health.innerHTML = summary; }
       const run = (r) => r ? `${h(({ ok: "Succeeded", running: "Running", failed: "Failed" })[r.status] || r.status)} · ${formatDateTime(r.finishedAt || r.startedAt)}` : "Not run";
+      const credential = { "verified non-admin": "Working", missing: "Not set up", "not configured": "Jellyfin not connected" }[p.playbackCredential] || "Couldn't be verified";
+      const liveFacts = `<dt>Streamlink</dt><dd>${h(p.live?.sidecar || "Not configured")}${p.live?.streamlinkVersion ? ` · ${h(p.live.streamlinkVersion)}` : ""}</dd>
+        <dt>Twitch token</dt><dd>${h(p.live?.twitchToken || "Not configured")}</dd>
+        <dt>YouTube quota</dt><dd>${p.live ? `${p.live.youtubeUsed} / ${p.live.youtubeBudget} units · ${h(p.live.youtubeDay)} (Pacific)` : "Not configured"}</dd>`;
+      const raw = (r) => r ? h([r.status, r.startedAt, r.finishedAt].filter(Boolean).join(" · ")) : "none";
       el.innerHTML = `<h2>System Status</h2><dl class="facts">
         <dt>Full sync</dt><dd>${run(p.fullSync)}</dd><dt>Webhook sync</dt><dd>${run(p.webhookSync)}</dd>
         <dt>Nightly extension</dt><dd>${p.nightly ? formatDateTime(p.nightly) : "Not run"}</dd>
         <dt>Jellyfin</dt><dd>${h(p.jellyfinVersion || "Unavailable")}</dd>
-        <dt>Playback credential</dt><dd>${h(p.playbackCredential)}</dd>
-        <dt>Streamlink</dt><dd>${h(p.live?.sidecar || "Not configured")}${p.live?.streamlinkVersion ? ` · ${h(p.live.streamlinkVersion)}` : ""}</dd>
-        <dt>Twitch token</dt><dd>${h(p.live?.twitchToken || "Not configured")}</dd>
-        <dt>YouTube quota</dt><dd>${p.live ? `${p.live.youtubeUsed} / ${p.live.youtubeBudget} units · ${h(p.live.youtubeDay)} (Pacific)` : "Not configured"}</dd>
-        <dt>Operation logs</dt><dd>${h(p.logging)}</dd></dl>
-        <h3>Schedule remaining</h3><ul class="settings-list">${p.channels.map((c) => `<li>${h(c.name)}<span class="spacer"></span><span class="${c.warning ? "badge flagged" : "meta"}">${(c.seconds / 86400).toFixed(1)} days${c.warning ? " · below 2 days" : ""}</span></li>`).join("") || '<li class="meta">No channels yet.</li>'}</ul>`;
-    } catch (error) { if (!state.disposed) el.innerHTML = `<h2>System Status</h2><p>${h(error.message)}</p>`; }
+        <dt>TV playback</dt><dd>${h(credential)}</dd>
+        ${liveEnabled ? liveFacts : ""}
+        <dt>Operation logs</dt><dd>${p.logging === "ok" ? "Recording" : "Unavailable"}</dd></dl>
+        <h3>Schedule remaining</h3><ul class="settings-list">${p.channels.map((c) => `<li>${h(c.name)}<span class="spacer"></span><span class="${c.warning ? "badge flagged" : "meta"}">${(c.seconds / 86400).toFixed(1)} days${c.warning ? " · below 2 days" : ""}</span>${c.warning ? `<a class="btn small" href="#/channels/${encodeURIComponent(c.id)}">Open channel</a>` : ""}</li>`).join("") || '<li class="meta">No channels yet.</li>'}</ul>
+        <details><summary>Technical details</summary><dl class="facts">
+          <dt>Playback credential</dt><dd>${h(p.playbackCredential)}</dd>
+          <dt>Full sync (raw)</dt><dd>${raw(p.fullSync)}</dd><dt>Webhook sync (raw)</dt><dd>${raw(p.webhookSync)}</dd>
+          <dt>Nightly (raw)</dt><dd>${h(p.nightly || "none")}</dd><dt>Logging</dt><dd>${h(p.logging)}</dd>
+          ${liveEnabled ? "" : `<dt>Live streaming</dt><dd>Off. These experimental services aren't used while it is off.</dd>${liveFacts}`}</dl></details>`;
+    } catch (error) {
+      if (state.disposed) return;
+      el.innerHTML = `<h2>System Status</h2><p>${h(error.message)}</p>`;
+      state.health = null;
+      health.innerHTML = `<h2>Health</h2><p class="meta">Health is unavailable: ${h(error.message)}</p>`;
+    }
   }
 
   async function loadBatches() {
@@ -197,47 +257,6 @@ export function renderSettings(view) {
     }
   }
 
-  // MARK: TV apps
-
-  async function loadAppleTV() {
-    const el = document.getElementById("appletv-panel");
-    let settings, clips;
-    try { [settings, clips] = await Promise.all([api.appleTV(), api.transitionClips()]); }
-    catch (error) { el.innerHTML = `<h2>TV apps</h2><p class="meta">${h(error.message)}</p>`; return; }
-    if (state.disposed) return;
-    const select = (id, value, options) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${String(v) === String(value) ? "selected" : ""}>${h(l)}</option>`).join("")}</select>`;
-    el.innerHTML = `<h2>TV apps</h2>
-      <p class="meta">These apply to every TV app and can also be changed on any TV app. Only the server address and Reduce Motion stay per device.</p>
-      <div class="settings-grid">
-        <label><input type="checkbox" id="tv-boot" ${settings.bootToLastChannel ? "checked" : ""}> Boot into the last channel</label><span></span>
-        <span>Info banner hides after</span>${select("tv-banner", settings.bannerSeconds, [[3, "3 seconds"], [5, "5 seconds"], [8, "8 seconds"]])}
-        <span>Guide window</span>${select("tv-window", settings.guideWindowMinutes, [[120, "2 hours"], [150, "2½ hours"], [180, "3 hours"]])}
-        <span>Hold up or down to jump to the top or bottom</span>${select("tv-hold", settings.holdToJumpSeconds, [[2, "2 seconds"], [3, "3 seconds"], [0, "Off"]])}
-        <span>Channel-change transition</span>${select("tv-transition", settings.transition, [["static", "Built-in static"], ["clip", "Video clip"], ["none", "None"]])}
-        <span>Transition clip (up to 3 seconds)</span>${select("tv-clip", settings.transitionClipItemID ?? "", [["", "Choose a clip…"], ...clips.clips.map(c => [c.id, c.path || c.title])])}
-        <label><input type="checkbox" id="tv-wait" ${settings.transitionWaitForReady ? "checked" : ""}> Keep transition until video is ready (up to 4 seconds)</label><span></span>
-        <label><input type="checkbox" id="tv-sound" ${settings.transitionSound ? "checked" : ""}> Play transition clip sound</label><span></span>
-        <span>Auto Play (on-demand)</span>${select("tv-autoplay", settings.autoPlay, [["next", "Play next item"], ["prompt", "Prompt"], ["off", "Off"]])}
-      </div>
-      <p class="meta">Choose a short playable video from your Jellyfin Videos library. Each TV app downloads and caches it.</p>
-      <button type="button" class="btn primary" id="tv-save">Save TV settings</button>`;
-    el.querySelector("#tv-save").addEventListener("click", async () => {
-      const body = {
-        ...settings,
-        bootToLastChannel: el.querySelector("#tv-boot").checked,
-        bannerSeconds: Number(el.querySelector("#tv-banner").value),
-        guideWindowMinutes: Number(el.querySelector("#tv-window").value),
-        holdToJumpSeconds: Number(el.querySelector("#tv-hold").value),
-        transition: el.querySelector("#tv-transition").value,
-        transitionClipItemID: Number(el.querySelector("#tv-clip").value) || null,
-        transitionWaitForReady: el.querySelector("#tv-wait").checked,
-        transitionSound: el.querySelector("#tv-sound").checked,
-        autoPlay: el.querySelector("#tv-autoplay").value,
-      };
-      try { settings = await api.saveAppleTV(body); toast("TV settings saved"); } catch (error) { toast(error.message); }
-    });
-  }
-
   // MARK: Playout
 
   async function loadPlayout() {
@@ -274,5 +293,5 @@ export function renderSettings(view) {
     }));
   }
 
-  return () => { state.disposed = true; clearInterval(statusTimer); };
+  return () => { state.disposed = true; clearInterval(statusTimer); view.removeEventListener("click", onJump); };
 }

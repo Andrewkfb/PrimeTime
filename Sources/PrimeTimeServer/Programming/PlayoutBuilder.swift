@@ -18,6 +18,19 @@ struct AiringDraft: Sendable, Equatable {
     var guideHidden = false
     var loop = false
     var cursor: String?
+    // Preview-only provenance. Not persisted or included in TV/guide payloads.
+    var sourceTemplateID: String?
+    var sourceSlotID: String?
+    var preservedInPreview = false
+
+    // Equality is the persisted playout contract; admin-only annotations aren't scheduling state.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.start == rhs.start && lhs.end == rhs.end && lhs.itemID == rhs.itemID
+            && lhs.seqIndex == rhs.seqIndex && lhs.seqDay == rhs.seqDay && lhs.airingKind == rhs.airingKind
+            && lhs.inPoint == rhs.inPoint && lhs.outPoint == rhs.outPoint && lhs.guideGroup == rhs.guideGroup
+            && lhs.guideTitle == rhs.guideTitle && lhs.guideHidden == rhs.guideHidden
+            && lhs.loop == rhs.loop && lhs.cursor == rhs.cursor
+    }
 }
 
 /// Lays programs back to back. Sequential modes cycle through one list; Random takes a fresh
