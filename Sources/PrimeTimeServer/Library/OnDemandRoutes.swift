@@ -108,13 +108,17 @@ struct OnDemandQueries {
     }
 
     func home() throws -> OnDemandHome {
-        let select = "SELECT i.*, s.title AS series_title FROM items i LEFT JOIN items s ON s.id = i.series_id"
+        let select = """
+            SELECT i.id, i.kind, i.title, i.relative_path, i.problems, i.runtime_ticks,
+              i.position_ticks, i.played, i.favorite, i.season_number, i.episode_number, i.missing,
+              s.title AS series_title FROM items i LEFT JOIN items s ON s.id = i.series_id
+            """
         let resume = try rows("\(select) WHERE i.kind IN ('movie','episode','video') AND i.missing = 0 AND i.position_ticks > 0 AND i.played = 0 ORDER BY i.last_played DESC LIMIT 60")
         let movies = try rows("\(select) WHERE i.kind = 'movie' AND i.missing = 0 ORDER BY i.sort_title")
         let shows = try rows("\(select) WHERE i.kind = 'series' AND i.missing = 0 ORDER BY i.sort_title")
         let videos = try db.query("""
             SELECT g.id, g.name, g.numbered_course, g.favorite,
-              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+              \(LibrarySQL.firstVideo)
             FROM video_groups g WHERE g.missing = 0 AND g.parent_id IS NULL ORDER BY g.name
             """).map(group)
         let index = try RuleIndex.load(db)
@@ -147,7 +151,7 @@ struct OnDemandQueries {
 
     func detail(kind: String, id: Int) throws -> OnDemandDetail? {
         if kind == "videoGroup" {
-            guard let group = try db.query("SELECT g.*, (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video FROM video_groups g WHERE g.id = ? AND g.missing = 0", id).first else { return nil }
+            guard let group = try db.query("SELECT g.*, \(LibrarySQL.firstVideo) FROM video_groups g WHERE g.id = ? AND g.missing = 0", id).first else { return nil }
             let children = try rows("SELECT i.*, NULL AS series_title FROM items i WHERE i.id IN (SELECT item_id FROM video_group_members WHERE group_id = ?) AND i.missing = 0 ORDER BY i.group_order, i.relative_path", id)
             return OnDemandDetail(item: self.group(group), overview: nil, streamURL: nil, children: children,
                                   similar: [], channels: try channels(kind: "videoGroup", id: id),

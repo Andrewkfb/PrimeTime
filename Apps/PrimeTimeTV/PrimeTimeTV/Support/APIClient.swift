@@ -56,6 +56,9 @@ struct APIClient: Sendable {
     struct Health: Decodable { var status: String; var milestone: String }
     struct ConnectionTest: Decodable { var ok: Bool; var message: String?; var libraries: [MediaLibrary] }
 
+    func recordConnection() async {
+        _ = try? await data("POST", "api/setup/tv-connected", body: nil)
+    }
     func health() async throws -> Health { try await get("health") }
     func jellyfinStatus() async throws -> ConnectionTest { try await get("api/library/test") }
     func channels() async throws -> ChannelList { try await get("api/channels") }

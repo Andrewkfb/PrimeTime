@@ -194,10 +194,7 @@ struct LibraryQueries {
         let total = try db.query("SELECT COUNT(*) AS n FROM items WHERE \(whereClause)", values).first?.int("n") ?? 0
         let rows = try db.query("""
             SELECT items.*,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.missing = 0) AS episode_count,
-              (SELECT SUM(e.runtime_ticks) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.missing = 0) AS series_runtime,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.problems NOT IN ('', 'faststart')) AS flagged_episodes,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.problems = 'faststart') AS slow_episodes,
+              \(LibrarySQL.seriesCounts),
               (SELECT title FROM items s WHERE s.id = items.series_id) AS series_title
             FROM items WHERE \(whereClause) ORDER BY \(order) LIMIT ? OFFSET ?
             """, values + [limit, offset])
@@ -238,7 +235,7 @@ struct LibraryQueries {
               COUNT(v.id) AS videos, SUM(v.runtime_ticks) AS runtime, MAX(v.date_added) AS added,
               SUM(CASE WHEN v.problems NOT IN ('', 'faststart') THEN 1 ELSE 0 END) AS flagged,
               SUM(CASE WHEN v.problems = 'faststart' THEN 1 ELSE 0 END) AS slow,
-              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+              \(LibrarySQL.firstVideo)
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
             LEFT JOIN items v ON v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0
             WHERE \(condition) GROUP BY g.id ORDER BY g.name COLLATE NOCASE LIMIT ? OFFSET ?
@@ -298,10 +295,7 @@ struct LibraryQueries {
     func item(id: Int, provider: (any LibraryProvider)?) throws -> ItemDetail? {
         guard let row = try db.query("""
             SELECT items.*, l.name AS library_name, s.title AS series_title, g.name AS group_name,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.missing = 0) AS episode_count,
-              (SELECT SUM(e.runtime_ticks) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.missing = 0) AS series_runtime,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.problems NOT IN ('', 'faststart')) AS flagged_episodes,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = items.id AND e.kind = 'episode' AND e.problems = 'faststart') AS slow_episodes
+              \(LibrarySQL.seriesCounts)
             FROM items
             LEFT JOIN libraries l ON l.id = items.library_id
             LEFT JOIN items s ON s.id = items.series_id
@@ -351,7 +345,7 @@ struct LibraryQueries {
               COUNT(v.id) AS videos, SUM(v.runtime_ticks) AS runtime, MAX(v.date_added) AS added,
               SUM(CASE WHEN v.problems NOT IN ('', 'faststart') THEN 1 ELSE 0 END) AS flagged,
               SUM(CASE WHEN v.problems = 'faststart' THEN 1 ELSE 0 END) AS slow,
-              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+              \(LibrarySQL.firstVideo)
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
             LEFT JOIN items v ON v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0
             WHERE g.id = ? GROUP BY g.id

@@ -24,6 +24,7 @@ async function request(method, path, body) {
 }
 
 export const api = {
+  setup: () => request("GET", "/api/setup"),
   publication: (id) => request("GET", `/api/collections/${id}/publication`),
   publishCollection: (id, enabled) => request("PUT", `/api/collections/${id}/publication`, { enabled }),
   systemStatus: () => request("GET", "/api/system/status"),
@@ -62,6 +63,8 @@ export const api = {
   renumber: (body) => request("POST", "/api/channels/renumber", body),
   guide: (params) => request("GET", "/api/guide?" + new URLSearchParams(params)),
   playout: () => request("GET", "/api/playout"),
+  liveSettings: () => request("GET", "/api/settings/live"),
+  saveLiveSettings: (settings) => request("PUT", "/api/settings/live", settings),
   appleTV: () => request("GET", "/api/settings/appletv"),
   saveAppleTV: (settings) => request("PUT", "/api/settings/appletv", settings),
   transitionClips: () => request("GET", "/api/settings/transition-clips"),

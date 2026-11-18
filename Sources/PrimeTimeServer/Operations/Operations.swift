@@ -42,6 +42,8 @@ final class OperationLog: @unchecked Sendable {
     enum Outcome: String { case started, succeeded, failed, live, offline, unavailable }
 }
 
+struct SetupStatus: ResponseCodable { var tvConnected: Bool }
+
 struct SystemStatus: ResponseCodable {
     struct Run: Codable { var startedAt: String?; var finishedAt: String?; var status: String? }
     struct Horizon: Codable { var id: Int; var name: String; var seconds: Int; var warning: Bool }
@@ -56,6 +58,13 @@ struct SystemStatus: ResponseCodable {
 }
 
 func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
+    api.get("setup") { _, _ -> SetupStatus in
+        SetupStatus(tvConnected: try services.db.query("SELECT value FROM settings WHERE key = 'tvConnected'").first?.string("value") == "true")
+    }
+    api.post("setup/tv-connected") { _, _ -> SetupStatus in
+        try services.db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('tvConnected', 'true')")
+        return SetupStatus(tvConnected: true)
+    }
     api.get("system/status") { _, _ -> SystemStatus in
         let db = services.db
         func run(_ condition: String) throws -> SystemStatus.Run? {

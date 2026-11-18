@@ -27,7 +27,7 @@ struct ChannelProgramming: Codable, Sendable, Equatable {
         if mode == .programmed, templates.isEmpty {
             var slot = ProgramSlot()
             slot.id = "default"
-            slot.startMinute = 360
+            slot.startMinute = 0
             slot.order = simpleOrder == .random ? .shuffle : simpleOrder == .releaseDate ? .inOrder
                 : simpleOrder == .custom ? .custom : simpleOrder == .show ? .show
                 : simpleOrder == .season ? .season : simpleOrder == .miniMarathon ? .miniMarathon : .seasonEpisode

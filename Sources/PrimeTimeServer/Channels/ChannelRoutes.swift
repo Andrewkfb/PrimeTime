@@ -1,5 +1,6 @@
 import Foundation
 import Hummingbird
+import HTTPTypes
 import NIOCore
 import PrimeTimeCore
 
@@ -46,10 +47,7 @@ struct RenumberResponse: ResponseCodable {
 
 struct PlayoutInfo: ResponseCodable {
     var horizonDays: Int
-    var nightlyRun: String
-    var randomOrder: String
     var timeZone: String
-    var rebuildOnEdit: String
     var databasePath: String
     var schemaVersion: Int
     var channels: Int
@@ -71,6 +69,8 @@ struct PickerPage: ResponseCodable {
 }
 
 extension LiveChannelStatus: ResponseEncodable {}
+
+struct LiveFeatureSettings: ResponseCodable { var enabled: Bool }
 
 struct LiveStreamResponse: ResponseCodable { var url: String }
 
@@ -142,7 +142,11 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
 
     api.delete("channels/:id") { _, context -> Response in
         let id = try context.parameters.require("id", as: Int.self)
-        guard try services.db.run("DELETE FROM channels WHERE id = ?", id) == 1 else { throw HTTPError(.notFound) }
+        try services.db.withLock {
+            let previous = try store.logoFile(id: id)
+            guard try services.db.run("DELETE FROM channels WHERE id = ?", id) == 1 else { throw HTTPError(.notFound) }
+            try Artwork.remove(previous, folder: "logos", directory: services.configDirectory, db: services.db)
+        }
         return Response(status: .noContent)
     }
 
@@ -238,19 +242,23 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         guard body.readableBytes <= LogoUpload.maxBytes else { throw HTTPError(.contentTooLarge, message: "Logos can be up to 2 MB.") }
         guard body.readableBytes > 0 else { throw HTTPError(.badRequest, message: "The logo is empty.") }
         return try services.db.withLock {
-        try FileManager.default.createDirectory(atPath: services.logoPath(""), withIntermediateDirectories: true)
-        let file = "\(id)-\(UUID().uuidString.prefix(8).lowercased()).\(ext)"
-        try Data(buffer: body).write(to: URL(fileURLWithPath: services.logoPath(file)))
-        try store.setLogoFile(id: id, file, now: isoNow())
+        guard try store.summary(id: id) != nil else { throw HTTPError(.notFound) }
+        try Artwork.replace(data: Data(buffer: body), prefix: "\(id)", ext: ext, folder: "logos",
+                            directory: services.configDirectory, db: services.db, current: { try store.logoFile(id: id) },
+                            save: { try store.setLogoFile(id: id, $0, now: isoNow()) })
         return try store.summary(id: id)!
         }
     }
 
     api.delete("channels/:id/logo") { _, context -> ChannelSummary in
         let id = try context.parameters.require("id", as: Int.self)
-        try store.setLogoFile(id: id, nil, now: isoNow())
-        guard let summary = try store.summary(id: id) else { throw HTTPError(.notFound) }
-        return summary
+        return try services.db.withLock {
+            let previous = try store.logoFile(id: id)
+            try store.setLogoFile(id: id, nil, now: isoNow())
+            guard let summary = try store.summary(id: id) else { throw HTTPError(.notFound) }
+            try Artwork.remove(previous, folder: "logos", directory: services.configDirectory, db: services.db)
+            return summary
+        }
     }
 
     // MARK: Groups and renumbering
@@ -294,14 +302,9 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
 
     // MARK: Guide
 
-    api.get("guide") { request, _ -> GuideResponse in
-        let query = request.uri.queryParameters
+    /// Shared by the JSON guide and the XMLTV export so they filter and overlay identically.
+    @Sendable func buildGuide(query: Parameters, from: Date, to: Date, defaultLimit: Int = 500) async throws -> GuideResponse {
         let now = Date()
-        let from = query["from"].flatMap { parseTime(String($0)) } ?? now
-        let to = query["to"].flatMap { parseTime(String($0)) } ?? from.addingTimeInterval(3 * 3600)
-        guard to > from, to.timeIntervalSince(from) <= 7 * 86_400 else {
-            throw HTTPError(.badRequest, message: "The guide window must be positive and at most 7 days.")
-        }
         var channels = try store.summaries()
         if let group = query["group"].flatMap({ Int(String($0)) }) { channels = channels.filter { $0.groupIDs.contains(group) } }
         if query["favorites"] == "1" || query["favorites"] == "true" { channels = channels.filter(\.favorite) }
@@ -311,7 +314,7 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         }
         let total = channels.count
         let offset = max(0, query["offset"].flatMap { Int(String($0)) } ?? 0)
-        let limit = min(500, max(1, query["limit"].flatMap { Int(String($0)) } ?? 500))
+        let limit = min(500, max(1, query["limit"].flatMap { Int(String($0)) } ?? defaultLimit))
         channels = Array(channels.dropFirst(offset).prefix(limit))
         let airings = try guide.airings(channelIDs: channels.map(\.id), from: Int(from.timeIntervalSince1970),
                                         to: Int(to.timeIntervalSince1970), merged: query["raw"] != "1")
@@ -327,6 +330,31 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         }
         return GuideResponse(from: from, to: to, totalChannels: total,
                              channels: channels.map { GuideChannel(channel: $0, airings: shown[$0.id] ?? []) })
+    }
+
+    api.get("guide") { request, _ -> GuideResponse in
+        let query = request.uri.queryParameters
+        let from = query["from"].flatMap { parseTime(String($0)) } ?? Date()
+        let to = query["to"].flatMap { parseTime(String($0)) } ?? from.addingTimeInterval(3 * 3600)
+        guard to > from, to.timeIntervalSince(from) <= 7 * 86_400 else {
+            throw HTTPError(.badRequest, message: "The guide window must be positive and at most 7 days.")
+        }
+        return try await buildGuide(query: query, from: from, to: to)
+    }
+
+    /// XMLTV guide export for other players. `days` (1-7, default 3), `from`, and the guide's
+    /// group/favorites/numbers filters apply. Guide data only: PrimeTime has no streams to link.
+    api.get("guide.xml") { request, _ -> Response in
+        let query = request.uri.queryParameters
+        let from = query["from"].flatMap { parseTime(String($0)) } ?? Date()
+        let days = query["days"].flatMap { Int(String($0)) } ?? 3
+        guard (1...7).contains(days) else { throw HTTPError(.badRequest, message: "Days must be 1 to 7.") }
+        let guideResponse = try await buildGuide(query: query, from: from, to: from.addingTimeInterval(Double(days) * 86_400))
+        var headers = HTTPFields()
+        headers[.contentType] = "application/xml; charset=utf-8"
+        headers[.cacheControl] = "no-cache"
+        let xml = XMLTV.render(guideResponse, baseURL: requestBaseURL(request))
+        return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(string: xml)))
     }
 
     api.get("now") { request, _ -> NowResponse in
@@ -356,6 +384,14 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     }
 
     // MARK: Settings
+
+    api.get("settings/live") { _, _ in LiveFeatureSettings(enabled: try settings.liveEnabled()) }
+    api.put("settings/live") { request, context -> LiveFeatureSettings in
+        let body = try await request.decode(as: LiveFeatureSettings.self, context: context)
+        try settings.setLiveEnabled(body.enabled)
+        await services.live?.settingsChanged()
+        return body
+    }
 
     api.get("settings/appletv") { _, _ in try settings.appleTV() }
 
@@ -392,8 +428,8 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     api.get("playout") { _, _ -> PlayoutInfo in
         let counts = try services.db.query("SELECT COUNT(*) AS n, MAX(end) AS last FROM airings").first
         return PlayoutInfo(
-            horizonDays: PlayoutBuilder.horizon / 86_400, nightlyRun: "3:00 AM", randomOrder: "SplitMix64, reshuffled each day",
-            timeZone: await playout.calendar.timeZone.identifier, rebuildOnEdit: "From the end of the current airing",
+            horizonDays: PlayoutBuilder.horizon / 86_400,
+            timeZone: playout.calendar.timeZone.identifier,
             databasePath: services.databasePath, schemaVersion: services.db.schemaVersion,
             channels: try services.db.query("SELECT COUNT(*) AS n FROM channels").first?.int("n") ?? 0,
             airings: counts?.int("n") ?? 0,
@@ -403,10 +439,14 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     // MARK: Content picker
 
     api.get("library/filler-folders") { _, _ -> FillerFolderList in
-        let rows = try services.db.query("SELECT i.path, l.locations FROM items i JOIN libraries l ON l.id = i.library_id WHERE i.path IS NOT NULL AND i.missing = 0 AND i.kind IN ('movie','episode','video')")
+        let libraries = try services.db.query("SELECT id, locations FROM libraries")
+        let locations = Dictionary(uniqueKeysWithValues: libraries.map { row in
+            (row.int("id")!, (row.string("locations").flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) }) ?? [])
+        })
+        let rows = try services.db.query("SELECT path, library_id FROM items WHERE path IS NOT NULL AND missing = 0 AND kind IN ('movie','episode','video')")
         var paths = Set<String>()
         for row in rows {
-            let roots = (row.string("locations").flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) }) ?? []
+            let roots = locations[row.int("library_id") ?? -1] ?? []
             var path = (row.string("path")! as NSString).deletingLastPathComponent
             while path != "/" && !path.isEmpty {
                 paths.insert(path)
@@ -422,9 +462,13 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     api.get("library/filler-clips") { request, _ -> FillerClipList in
         let folder = request.uri.queryParameters["folder"].map(String.init) ?? ""
         let query = request.uri.queryParameters["q"].map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let rows = try services.db.query("SELECT id, title, path, runtime_ticks FROM items WHERE \(ProgramList.playable) ORDER BY path COLLATE NOCASE")
-        return FillerClipList(clips: rows.filter { (folder.isEmpty || ($0.string("path") ?? "").hasPrefix(folder + (folder.hasSuffix("/") ? "" : "/")))
-            && (query.isEmpty || ($0.string("title") ?? "").localizedCaseInsensitiveContains(query)) }.prefix(500).map {
+        let prefix = folder + (folder.hasSuffix("/") ? "" : "/")
+        let rows = try services.db.query("""
+            SELECT id, title, runtime_ticks FROM items WHERE \(ProgramList.playable)
+              AND (? = '' OR path LIKE ? ESCAPE '\\') AND (? = '' OR title LIKE ? ESCAPE '\\')
+            ORDER BY path COLLATE NOCASE LIMIT 500
+            """, folder, LibraryQueries.likeEscaped(prefix) + "%", query, "%" + LibraryQueries.likeEscaped(query) + "%")
+        return FillerClipList(clips: rows.map {
             FillerClip(id: $0.int("id")!, title: $0.string("title") ?? "", seconds: Int(($0.int64("runtime_ticks") ?? 0) / 10_000_000))
         })
     }
@@ -485,7 +529,7 @@ func pickerSearch(db: Database, kind: EntryKind, text: String, limit: Int) throw
         return try db.query("""
             SELECT g.id, g.name, g.path, l.name AS library_name,
               (SELECT COUNT(*) FROM items v WHERE v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0) AS videos,
-              (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
+              \(LibrarySQL.firstVideo)
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
             WHERE g.missing = 0 AND g.name LIKE ? ESCAPE '\\' ORDER BY g.name COLLATE NOCASE LIMIT ?
             """, pattern, limit).map { row in
@@ -535,4 +579,14 @@ func generatedLogo(number: Int, name: String) -> String {
         fill="#fff" text-anchor="middle">\(escaped)</text><text x="250" y="380" font-family="-apple-system, Helvetica, Arial, \
         sans-serif" font-size="110" font-weight="600" fill="#fff" fill-opacity="0.85" text-anchor="middle">\(number)</text></svg>
         """
+}
+
+/// `http(s)://host[:port]` as the client reached the server, for absolute artwork links in exports.
+/// Only a plain host[:port] is trusted from the Host header; anything else yields nil (relative icons are dropped).
+func requestBaseURL(_ request: Request) -> String? {
+    guard let host = request.head.authority,
+          !host.isEmpty, host.allSatisfy({ $0.isLetter || $0.isNumber || ".-:[]".contains($0) }) else { return nil }
+    let forwarded = request.headers[HTTPField.Name("X-Forwarded-Proto")!]
+    let scheme = forwarded == "https" ? "https" : (request.head.scheme ?? "http")
+    return "\(scheme)://\(host)"
 }

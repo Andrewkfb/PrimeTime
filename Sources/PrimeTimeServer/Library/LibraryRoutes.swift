@@ -128,15 +128,18 @@ func addLibraryRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let data = Data(buffer: body)
         let events = (try? JSONDecoder().decode([WebhookEvent].self, from: data))
             ?? (try? JSONDecoder().decode(WebhookEvent.self, from: data)).map { [$0] } ?? []
-        var changed: [String] = [], removed: [String] = []
+        var changed: [String] = [], removed: [String] = [], userData: [String] = []
         for event in events {
             guard let id = event.itemID.map(normalizedItemID), !id.isEmpty else { continue }
-            if event.notificationType == "ItemDeleted" { removed.append(id) } else { changed.append(id) }
+            if event.notificationType == "ItemDeleted" { removed.append(id) }
+            else if event.notificationType == "UserDataSaved" { userData.append(id) }
+            else { changed.append(id) }
         }
         if !(changed.isEmpty && removed.isEmpty) {
             await services.sync.enqueueChanges(changed: changed, removed: removed)
         }
-        return try WebhookAccepted(accepted: changed.count + removed.count).response(from: request, context: context)
+        if !userData.isEmpty { await services.sync.enqueueChanges(changed: userData, removed: [], userDataOnly: true) }
+        return try WebhookAccepted(accepted: changed.count + removed.count + userData.count).response(from: request, context: context)
     }
 }
 

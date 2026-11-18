@@ -86,7 +86,12 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
         let id = try context.parameters.require("id", as: Int.self)
         guard try store.draft(id: id) != nil else { throw HTTPError(.notFound) }
         try await services.publisher.prepareDelete(id)
-        let affected = try db.transaction { try store.delete(id: id) }
+        let affected = try db.withLock {
+            let previous = try store.imageFile(id: id)
+            let affected = try db.transaction { try store.delete(id: id) }
+            try Artwork.remove(previous, folder: "images", directory: services.configDirectory, db: db)
+            return affected
+        }
         if !affected.isEmpty { try await playout.rebuild(channelIDs: affected) }
         return CollectionDeleted(channels: affected)
     }
@@ -185,18 +190,23 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
         guard body.readableBytes <= CollectionStore.maxImageBytes else { throw HTTPError(.contentTooLarge, message: "Images can be up to 4 MB.") }
         guard body.readableBytes > 0 else { throw HTTPError(.badRequest, message: "The image is empty.") }
         return try db.withLock {
-        try FileManager.default.createDirectory(atPath: services.imagePath(""), withIntermediateDirectories: true)
-        let file = "collection-\(id)-\(UUID().uuidString.prefix(8).lowercased()).\(ext)"
-        try Data(buffer: body).write(to: URL(fileURLWithPath: services.imagePath(file)))
-        try store.setImageFile(id: id, file, now: isoNow())
+        guard try store.draft(id: id) != nil else { throw HTTPError(.notFound) }
+        try Artwork.replace(data: Data(buffer: body), prefix: "collection-\(id)", ext: ext, folder: "images",
+                            directory: services.configDirectory, db: db, current: { try store.imageFile(id: id) },
+                            save: { try store.setImageFile(id: id, $0, now: isoNow()) })
         return try detail(id)
         }
     }
 
     api.delete("collections/:id/image") { _, context -> CollectionDetail in
         let id = try context.parameters.require("id", as: Int.self)
-        try store.setImageFile(id: id, nil, now: isoNow())
-        return try detail(id)
+        return try db.withLock {
+            let previous = try store.imageFile(id: id)
+            try store.setImageFile(id: id, nil, now: isoNow())
+            let result = try detail(id)
+            try Artwork.remove(previous, folder: "images", directory: services.configDirectory, db: db)
+            return result
+        }
     }
 }
 

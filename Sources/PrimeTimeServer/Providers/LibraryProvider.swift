@@ -44,6 +44,12 @@ struct ProviderUserData: Sendable, Equatable {
     var lastPlayed: String?
 }
 
+/// A targeted user-state response, including folders that are not playable library items.
+struct ProviderUserDataChange: Sendable {
+    var id: String
+    var userData: ProviderUserData
+}
+
 /// One library item in backend-neutral form. Every item carries both the provider ID and the path.
 struct ProviderItem: Sendable, Equatable {
     var id: String
@@ -100,6 +106,7 @@ protocol LibraryProvider: Sendable {
     func items(in library: ProviderLibrary) async throws -> [ProviderItem]
     /// Items by provider ID, for incremental updates.
     func items(ids: [String]) async throws -> [ProviderItem]
+    func userData(ids: [String]) async throws -> [ProviderUserDataChange]
     func collections() async throws -> [ProviderCollection]
     func collectionPublishingInfo() async throws -> CollectionPublishingInfo
     func mirrorCollection(marker: String, remoteID: String?, title: String, itemIDs: [String]) async throws -> String
@@ -143,6 +150,10 @@ struct CollectionPublishingInfo: Sendable {
 }
 
 extension LibraryProvider {
+    func userData(ids: [String]) async throws -> [ProviderUserDataChange] {
+        try await items(ids: ids).map { ProviderUserDataChange(id: $0.id, userData: $0.userData) }
+    }
+
     func collectionPublishingInfo() async throws -> CollectionPublishingInfo {
         throw PublicationError("Collection publishing is unavailable for this provider.")
     }

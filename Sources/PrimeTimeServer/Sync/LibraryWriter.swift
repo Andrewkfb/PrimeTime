@@ -23,6 +23,19 @@ final class LibraryWriter: @unchecked Sendable {
     // MARK: Full and incremental writes
 
     func writeFull(_ libraries: [(ProviderLibrary, [ProviderItem])], collections: [ProviderCollection]) throws {
+        // Empty responses can be a provider outage or a scan in progress. Preserve the last
+        // usable cache; deliberate emptying can still arrive as explicit deletion events.
+        if libraries.isEmpty, try !db.query("SELECT id FROM libraries WHERE missing = 0 LIMIT 1").isEmpty {
+            throw ConfigurationError("Sync returned no libraries; cached library was preserved.")
+        }
+        for (library, items) in libraries where items.isEmpty {
+            if try !db.query("""
+                SELECT i.id FROM items i JOIN libraries l ON l.id = i.library_id
+                WHERE l.provider_id = ? AND i.missing = 0 LIMIT 1
+                """, library.id).isEmpty {
+                throw ConfigurationError("Sync returned an empty cached library; cache was preserved.")
+            }
+        }
         let fetchedIDs = Set(libraries.flatMap { $0.1.map(\.id) })
         var libraryIDs: [Int64] = []
         for (library, items) in libraries {
@@ -64,10 +77,25 @@ final class LibraryWriter: @unchecked Sendable {
             if let seasonID = item.seasonID, try localID(for: seasonID) == nil { return false }
             try upsertItem(item, library: library, libraryID: libraryID, fetchedIDs: fetchedIDs)
         }
+        let roots = touchedGroups
         try orderGroups()
-        try VideoHierarchy.rebuild(db)
+        try VideoHierarchy.rebuild(db, roots: roots)
         try writeCollections(collections, full: true)
         return true
+    }
+
+    /// A watch/progress event must never rewrite metadata, paths, grouping or file flags.
+    func writeUserData(_ items: [ProviderUserDataChange]) throws {
+        for item in items {
+            let data = item.userData
+            try db.run("""
+                UPDATE items SET played = ?, favorite = ?, play_count = ?, position_ticks = ?, last_played = ?,
+                  favorited_at = CASE WHEN ? THEN COALESCE(favorited_at, ?) ELSE NULL END
+                WHERE provider_id = ?
+                """, data.played, data.favorite, data.playCount, data.positionTicks, data.lastPlayed,
+                       data.favorite, stamp, item.id)
+            try db.run("UPDATE video_groups SET favorite = ? WHERE provider_id = ?", data.favorite, item.id)
+        }
     }
 
     /// The library whose folder most specifically contains `path`.
@@ -107,7 +135,7 @@ final class LibraryWriter: @unchecked Sendable {
         return db.lastInsertRowID
     }
 
-    private func cachedLibraries() throws -> [(ProviderLibrary, Int64)] {
+    func cachedLibraries() throws -> [(ProviderLibrary, Int64)] {
         try db.query("SELECT id, provider_id, name, kind, locations FROM libraries WHERE missing = 0").map { row in
             let locations = (try? JSONDecoder().decode([String].self, from: Data((row.string("locations") ?? "[]").utf8))) ?? []
             return (ProviderLibrary(id: row.string("provider_id")!, name: row.string("name")!, kind: row.string("kind"),
@@ -140,18 +168,18 @@ final class LibraryWriter: @unchecked Sendable {
     }
 
     private func upsertItem(_ item: ProviderItem, library: ProviderLibrary, libraryID: Int64, fetchedIDs: Set<String>) throws {
-        var existing = try db.query("SELECT id, faststart, faststart_size FROM items WHERE provider_id = ?", item.id).first
+        var existing = try db.query("SELECT id, faststart, faststart_size, video_group_id FROM items WHERE provider_id = ?", item.id).first
         if existing == nil, let path = item.path {
             // Jellyfin derives IDs from paths and issues new ones when a library is re-created or a file
             // moves. Keep channel references: first by the same path, then by the same file name and size
             // (a moved file).
             var candidates = try db.query(
-                "SELECT id, provider_id, faststart, faststart_size FROM items WHERE path = ? AND kind = ? AND synced_at <> ?",
+                "SELECT id, provider_id, faststart, faststart_size, video_group_id FROM items WHERE path = ? AND kind = ? AND synced_at <> ?",
                 path, item.kind.rawValue, stamp)
             if candidates.isEmpty, let size = item.fileSize {
                 let name = "%/" + LibraryQueries.likeEscaped((path as NSString).lastPathComponent)
                 candidates = try db.query("""
-                    SELECT id, provider_id, faststart, faststart_size FROM items
+                    SELECT id, provider_id, faststart, faststart_size, video_group_id FROM items
                     WHERE kind = ? AND file_size = ? AND path LIKE ? ESCAPE '\\' AND synced_at <> ?
                     """, item.kind.rawValue, size, name, stamp)
             }
@@ -161,6 +189,7 @@ final class LibraryWriter: @unchecked Sendable {
             }
         }
 
+        if let previous = existing?.int64("video_group_id") { touchedGroups.insert(previous) }
         var groupID: Int64?
         var relativePath: String?
         if item.kind == .video, library.isVideoLibrary, let path = item.path,

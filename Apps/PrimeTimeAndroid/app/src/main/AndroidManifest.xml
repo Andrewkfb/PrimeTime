@@ -5,7 +5,7 @@
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <application android:label="PrimeTime" android:icon="@drawable/icon" android:banner="@drawable/banner"
+    <application android:label="PrimeTime" android:icon="@mipmap/ic_launcher" android:banner="@drawable/banner"
         android:theme="@android:style/Theme.Material.NoActionBar" android:usesCleartextTraffic="true"
         android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape"

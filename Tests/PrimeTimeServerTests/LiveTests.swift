@@ -78,7 +78,9 @@ private actor LiveStub {
     let stub = LiveStub()
     let config = try LiveConfiguration(environment: ["TWITCH_CLIENT_ID": "client", "TWITCH_CLIENT_SECRET": "secret",
                                                   "STREAMLINK_URL": "http://streamlink:8080"])
-    let monitor = LiveMonitor(configuration: config, http: LiveHTTP(send: { try await stub.respond($0) }))
+    let liveDB = try Database(path: ":memory:"); try liveDB.migrate()
+    try SettingsStore(db: liveDB).setLiveEnabled(true)
+    let monitor = LiveMonitor(configuration: config, http: LiveHTTP(send: { try await stub.respond($0) }), db: liveDB)
     let creator = try LiveCreator(url: "https://www.twitch.tv/some_name", quality: .p720)
     await monitor.refresh(channelID: 4, creator: creator)
     let live = await monitor.status(channelID: 4, creator: creator)
@@ -94,7 +96,9 @@ private actor LiveStub {
 @Test func youtubeRSSAndVideoDetailsDetectStreamEnd() async throws {
     let stub = LiveStub()
     let config = try LiveConfiguration(environment: ["YOUTUBE_API_KEY": "key"])
-    let monitor = LiveMonitor(configuration: config, http: LiveHTTP(send: { try await stub.respond($0) }))
+    let liveDB = try Database(path: ":memory:"); try liveDB.migrate()
+    try SettingsStore(db: liveDB).setLiveEnabled(true)
+    let monitor = LiveMonitor(configuration: config, http: LiveHTTP(send: { try await stub.respond($0) }), db: liveDB)
     let creator = try LiveCreator(url: "@Creator")
     await monitor.refresh(channelID: 2, creator: creator)
     #expect(await monitor.status(channelID: 2, creator: creator).title == "Live concert")
@@ -127,7 +131,9 @@ private actor LiveStub {
     let stub = LiveStub()
     let config = try LiveConfiguration(environment: ["TWITCH_CLIENT_ID": "client", "TWITCH_CLIENT_SECRET": "secret",
                                                   "STREAMLINK_URL": "http://streamlink:8080"])
-    let monitor = LiveMonitor(configuration: config, http: LiveHTTP(send: { try await stub.respond($0) }))
+    let liveDB = try Database(path: ":memory:"); try liveDB.migrate()
+    try SettingsStore(db: liveDB).setLiveEnabled(true)
+    let monitor = LiveMonitor(configuration: config, http: LiveHTTP(send: { try await stub.respond($0) }), db: liveDB)
     let creator = try LiveCreator(url: "https://www.twitch.tv/some_name", quality: .p720)
     let db = try Database(path: ":memory:"); try db.migrate()
     let id = try ChannelStore(db: db).create(ChannelDraft(name: "Creator", liveCreator: creator), now: "now")
@@ -165,4 +171,80 @@ private actor LiveStub {
             #expect(guide.channels[0].airings[0].itemID == 9)
         }
     }
+}
+
+@Test func liveStreamingIsOptInAndDisablingClearsCachedStatus() async throws {
+    let db = try Database(path: ":memory:"); try db.migrate()
+    let settings = SettingsStore(db: db)
+    let stub = LiveStub()
+    let monitor = LiveMonitor(configuration: try LiveConfiguration(environment: [
+        "TWITCH_CLIENT_ID": "client", "TWITCH_CLIENT_SECRET": "secret", "STREAMLINK_URL": "http://streamlink:8080"
+    ]), http: LiveHTTP(send: { try await stub.respond($0) }), db: db)
+    let creator = try LiveCreator(url: "https://www.twitch.tv/some_name", quality: .p720)
+    #expect(try !settings.liveEnabled())
+    await monitor.poll([(1, creator)])
+    await monitor.refresh(channelID: 1, creator: creator)
+    #expect(await stub.requests.isEmpty)
+    #expect(await monitor.status(channelID: 1, creator: creator).state == "disabled")
+    try settings.setLiveEnabled(true)
+    #expect(try SettingsStore(db: db).liveEnabled())
+    await monitor.refresh(channelID: 1, creator: creator)
+    #expect(await monitor.status(channelID: 1, creator: creator).state == "live")
+    try settings.setLiveEnabled(false)
+    await monitor.settingsChanged()
+    let count = await stub.requests.count
+    await monitor.poll([(1, creator)])
+    await #expect(throws: LiveError.self) { try await monitor.resolve(channelID: 1, creator: creator) }
+    _ = await monitor.diagnostics()
+    #expect(await stub.requests.count == count)
+    #expect(await monitor.status(channelID: 1, creator: creator).state == "disabled")
+    try settings.setLiveEnabled(true)
+    #expect(await monitor.status(channelID: 1, creator: creator).state == "checking")
+}
+
+@Test func liveFeatureSettingsRoutesPersistToggle() async throws {
+    let db = try Database(path: ":memory:"); try db.migrate()
+    try await Application(router: makeRouter(services: AppServices(provider: nil, db: db))).test(.router) { client in
+        try await client.execute(uri: "/api/settings/live", method: .get) { response in
+            let settings = try JSONDecoder().decode(LiveFeatureSettings.self, from: Data(response.body.readableBytesView))
+            #expect(settings.enabled == false)
+        }
+        for enabled in [true, false] {
+            try await client.execute(uri: "/api/settings/live", method: .put,
+                                     body: ByteBuffer(string: "{\"enabled\":\(enabled)}")) { response in
+                #expect(response.status == .ok)
+                let saved = try SettingsStore(db: db).liveEnabled()
+                #expect(saved == enabled)
+            }
+        }
+    }
+}
+
+private actor RejectedTwitchToken {
+    var tokens = 0
+    var streams = 0
+    func send(_ request: URLRequest) throws -> Data {
+        if request.url?.host == "id.twitch.tv" {
+            tokens += 1
+            return Data("{\"access_token\":\"token\(tokens)\",\"expires_in\":3600}".utf8)
+        }
+        streams += 1
+        if streams == 1 { throw LiveError.httpStatus(401) }
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token2")
+        return Data(#"{"data":[]}"#.utf8)
+    }
+}
+
+@Test func rejectedTwitchTokenIsReplacedOnNextCheck() async throws {
+    let stub = RejectedTwitchToken()
+    let db = try testDatabase()
+    try SettingsStore(db: db).setLiveEnabled(true)
+    let monitor = LiveMonitor(configuration: try LiveConfiguration(environment: ["TWITCH_CLIENT_ID": "client", "TWITCH_CLIENT_SECRET": "secret"]),
+                              http: LiveHTTP(send: { try await stub.send($0) }), db: db)
+    let creator = try LiveCreator(url: "https://www.twitch.tv/example")
+    await monitor.refresh(channelID: 1, creator: creator)
+    #expect(await monitor.status(channelID: 1, creator: creator).state == "unavailable")
+    await monitor.refresh(channelID: 1, creator: creator)
+    #expect(await monitor.status(channelID: 1, creator: creator).state == "offline")
+    #expect(await stub.tokens == 2)
 }

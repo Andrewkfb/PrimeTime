@@ -1,3 +1,4 @@
+import { entryBody } from "./entries.js";
 import { api } from "./api.js";
 import { escapeHTML as h, toast } from "./main.js";
 import { openPicker } from "./picker.js";
@@ -9,9 +10,9 @@ const newID = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =
 const newSlot = () => ({ id: newID(), entry: null, season: null, order: "custom", startMinute: null, skipIfLate: false,
   amount: "untilNext", count: 1, minutes: 60, tail: "next", trim: false, discardAttempts: 0, rotation: "mix", guide: "each", title: "", filler: "channel", fillerFolder: null });
 const matches = [["everyDay", "Every day"], ["weekdays", "Weekdays"], ["weekends", "Weekends"], ["chosen", "Chosen days"], ["yearly", "Yearly date range"]];
-const orders = [["inOrder", "In order · release date"], ["seasonEpisode", "Season / episode"], ["shuffle", "Shuffle · no repeats"], ["random", "Random · repeats allowed"], ["shuffleShows", "Shuffle shows · episodes stay in order"], ["custom", "Custom · source order"], ["show", "Show · all episodes, then next show"], ["season", "Season · take turns by season"], ["miniMarathon", "Mini marathon · 3 episodes per show"]];
+const orders = [["inOrder", "In order · release date"], ["seasonEpisode", "Season / episode"], ["shuffle", "Shuffle · no repeats"], ["random", "Random pick (may repeat)"], ["shuffleShows", "Shuffle shows · episodes stay in order"], ["custom", "Custom · source order"], ["show", "Show · all episodes, then next show"], ["season", "Season · take turns by season"], ["miniMarathon", "Mini marathon · 3 episodes per show"]];
 const amounts = [["one", "1 item"], ["episodeParts", "1 episode with all its parts"], ["count", "A number of items"], ["all", "Everything in the source"], ["duration", "A duration"], ["untilNext", "Until the next timed slot"]];
-const entryBody = (e) => e.kind === "rule" ? { kind: e.kind, refID: 0, rule: e.rule, ruleTypes: e.ruleTypes } : { kind: e.kind, refID: e.refID };
+
 const sameEntry = (a, b) => JSON.stringify(a ? entryBody(a) : null) === JSON.stringify(b ? entryBody(b) : null);
 const options = (choices, value) => choices.map(([v, label]) => `<option value="${h(v)}" ${String(v) === String(value) ? "selected" : ""}>${h(label)}</option>`).join("");
 const select = (key, label, choices, value) => `<label class="field"><span>${label}</span><select data-field="${key}">${options(choices, value)}</select></label>`;
@@ -33,7 +34,7 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
   let dateInput = "", editingDate = null, beforeEdit = null, beforeEditIndex = 0, serverToday = "", serverZone = "";
   const mount = Symbol(); root.programmingMount = mount;
   const active = () => root.isConnected && root.programmingMount === mount;
-  const clipOptions = () => [["", "Off-air slate"], ...clips.map((c) => [c.id, `Loop ${c.title} (${c.seconds}s)`]), ...(p.filler.fallbackItemID && !clips.some((c) => c.id === p.filler.fallbackItemID) ? [[p.filler.fallbackItemID, `Selected clip ${p.filler.fallbackItemID}`]] : [])];
+  const clipOptions = () => [["", "Off air"], ...clips.map((c) => [c.id, `Loop ${c.title} (${c.seconds}s)`]), ...(p.filler.fallbackItemID && !clips.some((c) => c.id === p.filler.fallbackItemID) ? [[p.filler.fallbackItemID, `Selected clip ${p.filler.fallbackItemID}`]] : [])];
   const open = new Set();
   const folderOptions = (value) => [["", "None"], ...[...new Set([...folders, value].filter(Boolean))].map((path) => [path, path])];
   function notify() { changed(); render(); }
@@ -49,49 +50,56 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
       input.addEventListener("change", () => { update(); render(); });
     });
   }
+  const monthDay = (key, value) => {
+    const [month, day] = value.split("-").map(Number);
+    const months = Array.from({ length: 12 }, (_, i) => [i + 1, new Date(2000, i, 1).toLocaleString(undefined, { month: "long" })]);
+    const days = new Date(2000, month, 0).getDate();
+    return `<label class="field"><span>${key === "dateStart" ? "From" : "Through"}</span><select data-month="${key}">${options(months, month)}</select></label><label class="field"><span>Day</span><select data-month-day="${key}">${options(Array.from({ length: days }, (_, i) => [i + 1, i + 1]), day)}</select></label>`;
+  };
   function seed() {
     if (p.templates.length) return;
-    const slot = newSlot(); slot.startMinute = 360;
+    const slot = newSlot(); slot.startMinute = 0;
     slot.order = draft.orderMode === "random" ? "shuffle" : draft.orderMode === "releaseDate" ? "inOrder" : draft.orderMode === "custom" ? "custom" : ["show", "season", "miniMarathon"].includes(draft.orderMode) ? draft.orderMode : "seasonEpisode";
     p.templates.push({ id: newID(), name: "Every day", match: "everyDay", days: [], dateStart: "12-01", dateEnd: "12-24", slots: [slot] });
   }
   function render() {
-    root.querySelectorAll("details[data-slot-id]").forEach((details) => {
-      if (details.open) open.add(details.dataset.slotId); else open.delete(details.dataset.slotId);
+    root.querySelectorAll("details[data-options-id]").forEach((details) => {
+      if (details.open) open.add(details.dataset.optionsId); else open.delete(details.dataset.optionsId);
     });
     fillerOpen = root.querySelector("#filler-settings")?.open ?? fillerOpen;
     const override = p.overrides.find((o) => o.date === editingDate);
     const t = override?.template || p.templates[selected];
     root.innerHTML = `<section class="panel"><h2>Schedule</h2>
       <div class="field-row">${select("mode", "Mode", [["simple", "Simple"], ["programmed", "Programmed"]], p.mode)}
-        <p class="meta grow">${p.mode === "simple" ? "Play the channel's content continuously in one order." : "A dated override wins on its date; otherwise the first matching day template wins. A day with no match is off air. Times use the server's local timezone."}</p></div>
+        <p class="meta grow">${p.mode === "simple" ? "Play the channel's content continuously in one order." : "A special day wins on its date; otherwise the first matching day plan wins. A day with no match is off air. Times use the server's local timezone."}</p></div>
       <div id="channel-options">${check("randomStart", "Start at a random point when the schedule rebuilds", p.randomStart)}
         ${check("keepPartsTogether", "Keep multi-part episodes together", p.keepPartsTogether)}
         ${p.mode === "programmed" ? check("shuffleSlots", "Shuffle the slot order each day · ignore set times", p.shuffleSlots) : ""}</div>
       ${p.mode === "programmed" && t ? `<div class="template-tabs">${p.templates.map((template, i) => `<button type="button" class="btn ${!override && i === selected ? "primary" : ""}" data-template="${i}">${i + 1}. ${h(template.name)}</button>`).join("")}
-        <button type="button" class="btn" id="add-template" ${p.templates.length >= 8 || override ? "disabled" : ""}>Copy as new template</button></div>
-      <div class="template-editor" id="dated-overrides"><h3>Dated overrides</h3>
+        <button type="button" class="btn" id="new-template" ${p.templates.length >= 8 || override ? "disabled" : ""}>Add day plan</button>
+        <button type="button" class="btn" id="add-template" ${p.templates.length >= 8 || override ? "disabled" : ""}>Copy day plan</button></div>
+      <div class="template-editor" id="dated-overrides"><h3>Special days</h3>
         <p class="meta">Replace one day's slots. Dates and times use ${h(serverZone || "the server's local timezone")}. Save the channel to apply changes. Past overrides stay listed as expired and never repeat.</p>
         <div class="field-row"><label class="field"><span>Date</span><input id="override-date" type="date" value="${h(dateInput)}"></label>
           <label class="field grow"><span>Copy slots from</span><select id="override-source">${options(p.templates.map((v, i) => [i, v.name]), selected)}</select></label>
           <button class="btn" type="button" id="add-override">Create / edit date</button></div>
-        ${p.overrides.length ? `<ul class="slot-list">${[...p.overrides].sort((a, b) => a.date.localeCompare(b.date)).map((o) => `<li class="field-row"><b>${h(o.date)}</b><span class="grow">${h(o.template.name)}</span><span class="badge ${serverToday && o.date < serverToday ? "slow" : ""}">${serverToday && o.date < serverToday ? "Expired" : "Dated override"}</span>
-          <button type="button" class="btn small" data-edit-date="${h(o.date)}">Edit</button><button type="button" class="btn small" data-preview-date="${h(o.date)}">Preview</button><button type="button" class="btn small" data-remove-date="${h(o.date)}">Remove</button></li>`).join("")}</ul>` : `<p class="meta">No dated overrides.</p>`}
+        ${p.overrides.length ? `<ul class="slot-list">${[...p.overrides].sort((a, b) => a.date.localeCompare(b.date)).map((o) => `<li class="field-row"><b>${h(o.date)}</b><span class="grow">${h(o.template.name)}</span><span class="badge ${serverToday && o.date < serverToday ? "slow" : ""}">${serverToday && o.date < serverToday ? "Expired" : "Special day"}</span>
+          <button type="button" class="btn small" data-edit-date="${h(o.date)}">Edit</button><button type="button" class="btn small" data-preview-date="${h(o.date)}">Preview</button><button type="button" class="btn small" data-remove-date="${h(o.date)}">Remove</button></li>`).join("")}</ul>` : `<p class="meta">No special days.</p>`}
       </div>
       <div class="template-editor">
-        ${override ? `<h3>Override · ${h(override.date)}</h3><p class="meta">Only this date changes. The current airing finishes before a same-day edit takes effect; recurring slots keep their own progress.</p><div class="field-row"><button type="button" class="btn" id="keep-override">Keep in channel draft</button><button type="button" class="btn" id="cancel-override">Cancel date edits</button><button type="button" class="btn" id="preview-override">Preview this date</button></div>` : ""}
-        <div class="field-row"><label class="field grow"><span>${override ? "Override" : "Template"} name</span><input id="template-name" value="${h(t.name)}" maxlength="80"></label>
+        ${override ? `<h3>Override · ${h(override.date)}</h3><p class="meta">Only this date changes. The current airing finishes before a same-day edit takes effect; recurring slots keep their own progress.</p><div class="field-row"><button type="button" class="btn" id="keep-override">Done editing this day · save channel to apply</button><button type="button" class="btn" id="cancel-override">Cancel date edits</button><button type="button" class="btn" id="preview-override">Preview this date</button></div>` : ""}
+        <div class="field-row"><label class="field grow"><span>${override ? "Special day" : "Day plan"} name</span><input id="template-name" value="${h(t.name)}" maxlength="80"></label>
           ${override ? "" : `${select("match", "Applies on", matches, t.match)}
-          <button type="button" class="btn" id="template-up" ${selected === 0 ? "disabled" : ""}>↑ Priority</button>
-          <button type="button" class="btn" id="template-down" ${selected === p.templates.length - 1 ? "disabled" : ""}>↓ Priority</button>
-          <button type="button" class="btn" id="delete-template" ${p.templates.length === 1 ? "disabled" : ""}>Delete template</button>`}</div>
+          <button type="button" class="btn" id="template-up" ${p.templates.length < 2 ? "hidden" : ""} ${selected === 0 ? "disabled" : ""}>↑ Earlier in list</button>
+          <button type="button" class="btn" id="template-down" ${p.templates.length < 2 ? "hidden" : ""} ${selected === p.templates.length - 1 ? "disabled" : ""}>↓ Later in list</button>
+          <button type="button" class="btn" id="delete-template" ${p.templates.length === 1 ? "disabled" : ""}>Delete day plan</button>`}</div>
         ${!override && t.match === "chosen" ? `<div class="chips">${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((name, i) => `<label class="chip"><input type="checkbox" data-day="${i + 1}" ${t.days.includes(i + 1) ? "checked" : ""}> ${name}</label>`).join("")}</div>` : ""}
-        ${!override && t.match === "yearly" ? `<div class="field-row"><label class="field"><span>From (MM-DD)</span><input id="date-start" value="${h(t.dateStart)}" pattern="[0-9]{2}-[0-9]{2}"></label><label class="field"><span>Through (MM-DD)</span><input id="date-end" value="${h(t.dateEnd)}" pattern="[0-9]{2}-[0-9]{2}"></label><p class="meta">Inclusive, every year. A range can wrap past New Year.</p></div>` : ""}
-        <ol class="slot-list">${t.slots.map((slot, i) => `<li><details data-slot="${i}" data-slot-id="${h(slot.id)}" ${open.has(slot.id) ? "open" : ""}>
-          <summary>${h(slotSentence(slot, draft.entries))}</summary><div class="slot-fields">${slotFields(slot)}
+        ${!override && t.match === "yearly" ? `<div class="field-row">${monthDay("dateStart", t.dateStart)}${monthDay("dateEnd", t.dateEnd)}<p class="meta">Inclusive, every year. A range can wrap past New Year.</p></div>` : ""}
+        ${!p.shuffleSlots && t.slots[0]?.startMinute > 0 ? `<p class="callout">Off air 12:00 AM to ${new Date(2000, 0, 1, 0, t.slots[0].startMinute).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}. Set the first slot to midnight to fill this time.</p>` : ""}
+        <ol class="slot-list">${t.slots.map((slot, i) => `<li><div class="schedule-slot" data-slot="${i}"><p class="meta">${h(slotSentence(slot, draft.entries))}</p><div class="slot-fields">${slotFields(slot)}
           <div class="field-row"><button type="button" class="btn" data-library="${i}">Choose from the library…</button><span class="spacer"></span>
           <button type="button" class="btn" data-up="${i}" ${i === 0 ? "disabled" : ""}>↑</button><button type="button" class="btn" data-down="${i}" ${i === t.slots.length - 1 ? "disabled" : ""}>↓</button>
-          <button type="button" class="btn" data-delete="${i}" ${t.slots.length === 1 ? "disabled" : ""}>Delete slot</button></div></div></details></li>`).join("")}</ol>
+          <button type="button" class="btn" data-delete="${i}" ${t.slots.length === 1 ? "disabled" : ""}>Delete slot</button></div></div></div></li>`).join("")}</ol>
         <button type="button" class="btn" id="add-slot" ${t.slots.length >= 100 ? "disabled" : ""}>Add slot</button>
       </div>` : ""}
       <details id="filler-settings" ${fillerOpen ? "open" : ""}><summary>Filler and clean start times${p.filler.folder ? ` · ${h(p.filler.folder.split("/").pop())}` : ""}</summary>
@@ -161,22 +169,35 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
       if (t.name === old) t.name = matches.find(([v]) => v === t.match)[1]; notify();
     });
     root.querySelectorAll("[data-day]").forEach((input) => input.addEventListener("change", () => { const day = Number(input.dataset.day); t.days = input.checked ? [...t.days, day] : t.days.filter((v) => v !== day); notify(); }));
-    for (const [id, key] of [["date-start", "dateStart"], ["date-end", "dateEnd"]]) root.querySelector(`#${id}`)?.addEventListener("input", (e) => { t[key] = e.target.value; changed(); });
+    for (const key of ["dateStart", "dateEnd"]) {
+      const month = root.querySelector(`[data-month="${key}"]`), day = root.querySelector(`[data-month-day="${key}"]`);
+      const update = () => {
+        const maximum = new Date(2000, Number(month.value), 0).getDate();
+        t[key] = String(month.value).padStart(2, "0") + "-" + String(Math.min(Number(day.value), maximum)).padStart(2, "0");
+        notify();
+      };
+      month?.addEventListener("change", update); day?.addEventListener("change", update);
+    }
+    root.querySelector("#new-template").addEventListener("click", () => {
+      const slot = newSlot(); slot.startMinute = 0;
+      p.templates.unshift({ id: newID(), name: "New day plan", match: "everyDay", days: [], dateStart: "12-01", dateEnd: "12-24", slots: [slot] });
+      selected = 0; notify();
+    });
     root.querySelector("#add-template").addEventListener("click", () => { const copy = structuredClone(t); copy.id = newID(); copy.slots.forEach((s) => s.id = newID()); p.templates.unshift(copy); selected = 0; notify(); });
     root.querySelector("#delete-template")?.addEventListener("click", () => { p.templates.splice(selected, 1); selected = Math.max(0, selected - 1); notify(); });
     for (const [id, direction] of [["template-up", -1], ["template-down", 1]]) root.querySelector(`#${id}`)?.addEventListener("click", () => { const target = selected + direction; [p.templates[selected], p.templates[target]] = [p.templates[target], p.templates[selected]]; selected = target; notify(); });
-    root.querySelector("#add-slot").addEventListener("click", () => { const slot = newSlot(); t.slots.push(slot); open.add(slot.id); notify(); });
+    root.querySelector("#add-slot").addEventListener("click", () => { const slot = newSlot(); t.slots.push(slot); notify(); });
     root.querySelectorAll("[data-slot]").forEach((details) => {
       const index = Number(details.dataset.slot), slot = t.slots[index];
-      details.addEventListener("toggle", () => { if (!details.isConnected) return; if (details.open) open.add(slot.id); else open.delete(slot.id); });
+      details.querySelector("[data-options-id]").addEventListener("toggle", (e) => { if (!e.target.isConnected) return; if (e.target.open) open.add(slot.id); else open.delete(slot.id); });
       bind(details, slot);
       details.querySelector('[data-source]').addEventListener("change", (e) => { slot.entry = e.target.value === "" ? null : entryBody(draft.entries[Number(e.target.value)]); slot.season = null; notify(); });
       details.querySelector('[data-season]')?.addEventListener("input", (e) => { slot.season = e.target.value === "" ? null : Number(e.target.value); changed(); });
-      details.querySelector('[data-start]').addEventListener("change", (e) => { slot.startMinute = e.target.value === "follow" ? null : 360; notify(); });
-      details.querySelector('[data-time]')?.addEventListener("input", (e) => { const [hour, minute] = e.target.value.split(":").map(Number); slot.startMinute = Number.isFinite(hour + minute) ? hour * 60 + minute : 360; changed(); });
+      details.querySelector('[data-start]').addEventListener("change", (e) => { slot.startMinute = e.target.value === "follow" ? null : 0; notify(); });
+      details.querySelector('[data-time]')?.addEventListener("input", (e) => { const [hour, minute] = e.target.value.split(":").map(Number); slot.startMinute = Number.isFinite(hour + minute) ? hour * 60 + minute : 0; changed(); });
       details.querySelector('[data-library]').addEventListener("click", () => {
         const owner = { entries: [] };
-        openPicker({ title: "Choose a slot source · added to channel content", owner, tabs: [["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video groups"], ["collections", "Collections"]], onChange: () => {
+        openPicker({ title: "Choose a slot source · added to channel content", owner, tabs: [["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video folders"], ["collections", "Collections"]], onChange: () => {
           const added = owner.entries.at(-1); if (!added) return;
           if (!draft.entries.some((e) => sameEntry(e, added))) draft.entries.push(added);
           slot.entry = entryBody(added); slot.season = null; changed(); contentChanged(); render();
@@ -187,17 +208,20 @@ export function renderProgramming(root, draft, changed, contentChanged, previewD
     });
   }
   function slotFields(slot) {
+    const commonOrders = orders.filter(([v]) => ["custom", "inOrder", "seasonEpisode", "shuffle", "random", slot.order].includes(v));
     const sourceIndex = draft.entries.findIndex((e) => sameEntry(e, slot.entry));
-    return `<div class="field-row"><label class="field grow"><span>Source</span><select data-source>${options([["", "All channel content"], ...draft.entries.map((e, i) => [i, e.title])], slot.entry ? sourceIndex : "")}</select></label>
-      ${slot.entry?.kind === "series" ? `<label class="field"><span>Season (blank = all)</span><input type="number" min="0" data-season value="${slot.season ?? ""}"></label>` : ""}${select("order", "Order", orders, slot.order)}</div>
-      <div class="field-row"><label class="field"><span>Starts</span><select data-start>${options([["follow", "Right after the previous slot"], ["timed", "At a set time"]], slot.startMinute == null ? "follow" : "timed")}</select></label>
-      ${slot.startMinute != null ? `<label class="field"><span>Time</span><input type="time" data-time value="${timeText(slot.startMinute).slice(3)}"></label>${check("skipIfLate", "Skip it today if the previous slot runs late", slot.skipIfLate)}` : ""}</div>
-      <div class="field-row">${select("amount", "Plays", amounts, slot.amount)}${slot.amount === "count" ? number("count", "Items", slot.count, 1, 50) : slot.amount === "duration" ? number("minutes", "Minutes", slot.minutes, 15, 720) : ""}</div>
-      ${["duration", "untilNext"].includes(slot.amount) ? `<div class="field-row">${select("tail", "If time is left over", [["next", "Move on"], ["filler", "Play filler"], ["offAir", "Off-air slate"]], slot.tail)}${number("discardAttempts", "Try next items for a fit", slot.discardAttempts, 0, 10)}</div>${check("trim", "Trim the last program to fit", slot.trim)}` : ""}
+    return `<div class="field-row"><label class="field grow"><span>What</span><select data-source>${options([["", "All channel content"], ...draft.entries.map((e, i) => [i, e.title])], slot.entry ? sourceIndex : "")}</select></label>
+      ${select("order", "Order", commonOrders, slot.order)}</div>
+      <div class="field-row"><label class="field"><span>When</span><select data-start>${options([["follow", "Right after the previous slot"], ["timed", "At a set time"]], slot.startMinute == null ? "follow" : "timed")}</select></label>
+      ${slot.startMinute != null ? `<label class="field"><span>Time</span><input type="time" data-time value="${timeText(slot.startMinute).slice(3)}"></label>` : ""}</div>
+      <div class="field-row">${select("amount", "How much", amounts, slot.amount)}${slot.amount === "count" ? number("count", "Items", slot.count, 1, 50) : slot.amount === "duration" ? number("minutes", "Minutes", slot.minutes, 15, 720) : ""}</div>
+      <details data-options-id="${h(slot.id)}" ${open.has(slot.id) ? "open" : ""}><summary>More options</summary><div class="slot-fields">${select("order", "All order options", orders, slot.order)}
+      ${slot.entry?.kind === "series" ? `<label class="field"><span>Season (blank = all)</span><input type="number" min="0" data-season value="${slot.season ?? ""}"></label>` : ""}${slot.startMinute != null ? check("skipIfLate", "Skip it today if the previous slot runs late", slot.skipIfLate) : ""}
+      ${["duration", "untilNext"].includes(slot.amount) ? `<div class="field-row">${select("tail", "If time is left over", [["next", "Move on"], ["filler", "Play filler"], ["offAir", "Off air"]], slot.tail)}${number("discardAttempts", "Skip up to this many items to find one that fits", slot.discardAttempts, 0, 10)}</div>${check("trim", "Trim the last program to fit", slot.trim)}` : ""}
       <div class="field-row">${select("rotation", "Shows and folders", [["mix", "Mix them together"], ["ordered", "One per run · take turns in order"], ["shuffled", "One per run · take turns shuffled"]], slot.rotation)}
       ${select("guide", "Guide", [["each", "Show each item"], ["block", "One block with a title"], ["hidden", "Hide as filler"]], slot.guide)}</div>
       ${slot.guide === "block" ? `<label class="field"><span>Guide title</span><input data-field="title" value="${h(slot.title)}" maxlength="120"></label>` : ""}
-      <div class="field-row">${select("filler", "Filler for this slot", [["channel", "Use channel filler"], ["folder", "Use a different folder"], ["none", "None"]], slot.filler)}${slot.filler === "folder" ? select("fillerFolder", "Folder", folderOptions(slot.fillerFolder), slot.fillerFolder || "") : ""}</div>`;
+      <div class="field-row">${select("filler", "Filler for this slot", [["channel", "Use channel filler"], ["folder", "Use a different folder"], ["none", "None"]], slot.filler)}${slot.filler === "folder" ? select("fillerFolder", "Folder", folderOptions(slot.fillerFolder), slot.fillerFolder || "") : ""}</div></div></details>`;
   }
   render();
   Promise.all([api.fillerFolders(), api.fillerClips()]).then(([a, b]) => { folders = a.folders; clips = b.clips; if (active()) render(); }).catch((e) => { if (active()) toast(e.message); });

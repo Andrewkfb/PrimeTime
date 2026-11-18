@@ -128,3 +128,21 @@ private func item(_ id: Int, _ kind: String, _ title: String, series: Int? = nil
     #expect(index.evaluate(nil, types: [.movie], now: now).isEmpty)
     #expect(index.leaves(of: items[2]) == [4, 5])
 }
+
+@Test func sharedRuleIndexInvalidatesOnWritesAndRollback() throws {
+    let db = try testDatabase()
+    #expect(try RuleIndex.load(db).items.isEmpty)
+    try db.run("INSERT INTO items (provider_id, kind, title, sort_title, synced_at) VALUES ('cache-test', 'movie', 'Before', 'before', 'test')")
+    #expect(try RuleIndex.load(db).items.first?.title == "Before")
+    enum Rollback: Error { case test }
+    #expect(throws: Rollback.self) {
+        try db.transaction {
+            try db.run("UPDATE items SET title = 'During'")
+            #expect(try RuleIndex.load(db).items.first?.title == "During")
+            throw Rollback.test
+        }
+    }
+    #expect(try RuleIndex.load(db).items.first?.title == "Before")
+    try db.run("UPDATE items SET favorite = 1")
+    #expect(try RuleIndex.load(db).items.first?.favorite == true)
+}

@@ -267,6 +267,8 @@ struct BannerButton: View {
         case .returnToLive: "dot.radiowaves.left.and.right"
         case .favorite: channel.favorite ? "star.fill" : "star"
         case .guide: "list.bullet.rectangle"
+        case .library: "books.vertical"
+        case .settings: "gearshape"
         case .keypad: "circle.grid.3x3"
         case .lastChannel: "arrow.uturn.backward"
         case .tracks: "captions.bubble"
@@ -278,6 +280,8 @@ struct BannerButton: View {
         case .startOver: "Start Over"
         case .returnToLive: "Return to Live"
         case .keypad: "123"
+        case .library: "Library"
+        case .settings: "Settings"
         case .lastChannel: lastChannel.map(String.init)
         default: nil
         }

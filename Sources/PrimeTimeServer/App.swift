@@ -46,7 +46,7 @@ struct AppServices: Sendable {
         self.playout = playout
         self.live = live
         // A sync can add, remove or fix items; rebuild only the channels whose program list changed.
-        self.sync = LibrarySync(db: db, provider: provider, log: log, afterSync: { try? await playout.refreshAll(); await publisher.refreshAll() })
+        self.sync = LibrarySync(db: db, provider: provider, log: log, afterUserData: { try? await playout.refreshAll() }, afterSync: { try? await playout.refreshAll(); await publisher.refreshAll() })
         self.webhookSecret = webhookSecret
         self.publicDirectory = publicDirectory
         self.configDirectory = configDirectory
@@ -70,7 +70,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     let provider = services.provider
     router.get("health") { _, _ in
-        HealthResponse(status: "ok", milestone: "M7.5", sqliteVersion: String(cString: sqlite3_libversion()),
+        HealthResponse(status: "ok", milestone: "Phase 1", sqliteVersion: String(cString: sqlite3_libversion()),
                        schemaVersion: services.db.schemaVersion, jellyfinConfigured: provider != nil)
     }
     router.get("jellyfin/ping") { _, _ -> PingResponse in
@@ -166,7 +166,10 @@ enum PrimeTimeServer {
                 await services.sync.runFull(trigger: "schedule")
                 log.record(.nightly, outcome: .started)
                 do {
-                    try await services.playout.refreshAll()
+                    // Successful full sync already refreshed playout through afterSync. Keep
+                    // extending the last usable cache when the provider is absent/unavailable.
+                    let syncFailed = await services.sync.status.state == "failed"
+                    if provider == nil || syncFailed { try await services.playout.refreshAll() }
                     try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastNightly', ?)", isoNow())
                     log.record(.nightly, outcome: .succeeded)
                 } catch { log.record(.nightly, outcome: .failed) }

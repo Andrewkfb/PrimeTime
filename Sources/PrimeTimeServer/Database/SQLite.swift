@@ -36,6 +36,7 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 final class Database: @unchecked Sendable {
     private let handle: OpaquePointer
     private let lock = NSRecursiveLock()
+    var cachedRuleIndex: RuleIndex?
 
     init(path: String) throws {
         var db: OpaquePointer?
@@ -56,6 +57,7 @@ final class Database: @unchecked Sendable {
 
     func execute(_ sql: String) throws {
         try locked {
+            defer { cachedRuleIndex = nil }
             var error: UnsafeMutablePointer<CChar>?
             let status = sqlite3_exec(handle, sql, nil, nil, &error)
             if status != SQLITE_OK {
@@ -79,7 +81,9 @@ final class Database: @unchecked Sendable {
             defer { sqlite3_finalize(statement) }
             let status = sqlite3_step(statement)
             guard status == SQLITE_DONE || status == SQLITE_ROW else { throw lastError(status) }
-            return Int(sqlite3_changes(handle))
+            let changed = Int(sqlite3_changes(handle))
+            if changed > 0 { cachedRuleIndex = nil }
+            return changed
         }
     }
 
@@ -99,6 +103,14 @@ final class Database: @unchecked Sendable {
                 rows.append(Row(statement: statement!))
             }
             return rows
+        }
+    }
+
+    /// Insert and retrieve its ID under one lock acquisition.
+    func insert(_ sql: String, _ values: SQLBindable...) throws -> Int64 {
+        try withLock {
+            try run(sql, values)
+            return lastInsertRowID
         }
     }
 

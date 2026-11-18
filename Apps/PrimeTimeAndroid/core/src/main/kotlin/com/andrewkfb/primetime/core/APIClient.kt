@@ -27,6 +27,7 @@ class APIClient(val base: URI, private val transport: suspend (String, URI, Stri
     }
     private suspend inline fun <reified T> get(path: String): T = wireJSON.decodeFromString(transport("GET", base.resolve(path), null))
     private suspend fun send(method: String, path: String, body: String? = null) = transport(method, base.resolve(path), body)
+    suspend fun recordConnection() { runCatching { send("POST", "api/setup/tv-connected") } }
     suspend fun health() = get<Health>("health")
     suspend fun channels() = get<ChannelList>("api/channels")
     suspend fun settings() = get<TVSettings>("api/settings/appletv")

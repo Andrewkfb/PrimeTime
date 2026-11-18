@@ -3,8 +3,11 @@ import Foundation
 /// Retains the original top-level membership/order for existing courses and creates path identities
 /// for deeper folders. Run inside the sync/migration transaction, never against provider metadata.
 enum VideoHierarchy {
-    static func rebuild(_ db: Database) throws {
-        let roots = try db.query("SELECT * FROM video_groups WHERE id IN (SELECT DISTINCT video_group_id FROM items)")
+    static func rebuild(_ db: Database, roots rootIDs: Set<Int64>? = nil) throws {
+        if rootIDs?.isEmpty == true { return }
+        let filter = rootIDs.map { "id IN (" + $0.sorted().map(String.init).joined(separator: ",") + ")" }
+            ?? "id IN (SELECT DISTINCT video_group_id FROM items)"
+        let roots = try db.query("SELECT * FROM video_groups WHERE \(filter)")
         for root in roots {
             guard let path = root.string("path"), let library = root.int("library_id") else { continue }
             let videos = try db.query("SELECT path FROM items WHERE video_group_id = ? AND missing = 0", root.int("id"))
@@ -23,10 +26,11 @@ enum VideoHierarchy {
         }
         // Library-root loose files remain their original separate group. Never absorb sibling
         // top-level courses into it: existing channel and collection membership must not expand.
+        let scope = rootIDs.map { "WHERE root_id IN (" + $0.sorted().map(String.init).joined(separator: ",") + ") OR " + filter } ?? ""
         try db.execute("""
             UPDATE video_groups SET missing = NOT EXISTS (
               SELECT 1 FROM video_group_members m JOIN items i ON i.id = m.item_id
-              WHERE m.group_id = video_groups.id AND i.missing = 0);
+              WHERE m.group_id = video_groups.id AND i.missing = 0) \(scope);
             """)
     }
 }

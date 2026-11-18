@@ -134,6 +134,14 @@ struct GuideQueries {
 struct SettingsStore {
     let db: Database
 
+    func liveEnabled() throws -> Bool {
+        try db.query("SELECT value FROM settings WHERE key = 'liveEnabled'").first?.string("value") == "true"
+    }
+
+    func setLiveEnabled(_ enabled: Bool) throws {
+        try db.run("INSERT INTO settings (key, value) VALUES ('liveEnabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", enabled ? "true" : "false")
+    }
+
     func appleTV() throws -> AppleTVSettings {
         guard let text = try db.query("SELECT value FROM settings WHERE key = 'appletv'").first?.string("value"),
               let settings = try? JSONDecoder().decode(AppleTVSettings.self, from: Data(text.utf8)) else {

@@ -288,6 +288,7 @@ private actor QuotaFixture {
 @Test func fiftyCreatorsStayWithinDailyQuota() async throws {
     let fixture = QuotaFixture()
     let db = try Database(path: ":memory:"); try db.migrate()
+    try SettingsStore(db: db).setLiveEnabled(true)
     let monitor = LiveMonitor(configuration: try LiveConfiguration(environment: ["YOUTUBE_API_KEY": "test"]), http: LiveHTTP(send: { try await fixture.send($0) }), db: db)
     let creators = try (0..<50).map { try LiveCreator(url: "UC12345678901234567890" + String(format: "%02d", $0)) }
     // Execute a full day of two-minute refreshes; avoid wall-clock sleeps between polling rounds.
@@ -321,4 +322,41 @@ private actor QuotaFixture {
             #expect(backup.schemaVersion == migrations.count)
         }
     }
+}
+
+@Test func artworkMutationsRemoveOnlyUnreferencedFilesAndBackupsKeepTheirCopy() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let db = try testDatabase()
+    let channel = try db.transaction { try ChannelStore(db: db).create(ChannelDraft(name: "Artwork"), now: isoNow()) }
+    let collection = try db.transaction { try CollectionStore(db: db).create(CollectionDraft(title: "Artwork"), now: isoNow()) }
+    let services = AppServices(provider: nil, db: db, configDirectory: root.path)
+    try await Application(router: makeRouter(services: services)).test(.router) { client in
+        for (route, folder, table, column, id) in [
+            ("channels/\(channel)/logo", "logos", "channels", "logo_file", channel),
+            ("collections/\(collection)/image", "images", "collections", "image_file", collection),
+        ] {
+            var previous: String?
+            for _ in 0..<2 {
+                try await client.execute(uri: "/api/\(route)", method: .put, headers: [.contentType: "image/png"], body: ByteBuffer(bytes: [137,80,78,71])) { response in
+                    #expect(response.status == .ok)
+                }
+                if let previous { #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(folder)/\(previous)").path)) }
+                previous = try #require(try db.query("SELECT \(column) AS file FROM \(table) WHERE id = ?", id).first?.string("file"))
+            }
+            let archive = try JSONDecoder().decode(BackupArchive.self, from: Backups.export(db: db, directory: root.path))
+            try await client.execute(uri: "/api/\(route)", method: .delete) { #expect($0.status == .ok) }
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(folder)/\(previous!)").path))
+            #expect(archive.files.contains { $0.path == "\(folder)/\(previous!)" && $0.data == Data([137,80,78,71]) })
+            try await client.execute(uri: "/api/\(route)", method: .put, headers: [.contentType: "image/png"], body: ByteBuffer(bytes: [137,80,78,71])) { #expect($0.status == .ok) }
+            let file = try #require(try db.query("SELECT \(column) AS file FROM \(table) WHERE id = ?", id).first?.string("file"))
+            try await client.execute(uri: "/api/\(table)/\(id)", method: .delete) { #expect([.ok, .noContent].contains($0.status)) }
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(folder)/\(file)").path))
+        }
+    }
+    let outside = root.appendingPathComponent("keep.png")
+    try Data([1]).write(to: outside)
+    try Artwork.remove("../keep.png", folder: "logos", directory: root.path, db: db)
+    #expect(FileManager.default.fileExists(atPath: outside.path))
 }

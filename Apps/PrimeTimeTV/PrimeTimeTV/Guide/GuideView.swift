@@ -30,6 +30,9 @@ struct GuideView: View {
                 ruler.offset(x: Self.left, y: 484)
                 grid(now: now).offset(x: Self.left, y: Self.gridTop)
                 nowLine(now: now)
+                Text("Hold Select: favorite  ·  Play/Pause: channel number  ·  Hold ↑/↓: jump (if enabled)")
+                    .font(.system(size: 20)).foregroundStyle(Theme.ink3)
+                    .frame(width: Self.width, alignment: .leading).offset(x: Self.left, y: 1032)
             }
             .frame(width: 1920, height: 1080, alignment: .topLeading)
             .foregroundStyle(Theme.ink)
@@ -55,7 +58,7 @@ struct GuideView: View {
             HStack(spacing: 30) {
                 HStack(spacing: 10) {
                     KeyCap(text: "⏯")
-                    Text("Number")
+                    Text("Number · ↑ to Library and Settings")
                     if let channel = model.live.channel {
                         KeyCap(text: "Menu").padding(.leading, 14)
                         Text("Back to \(channel.number)")

@@ -196,6 +196,18 @@ func itemID(_ db: Database, _ providerID: String) throws -> Int {
             #expect(airings.dropFirst().first?.title == "Lost")
             #expect(airings.dropFirst().first?.subtitle == "S1 E1 · Pilot")
         }
+        try await client.execute(uri: "/api/guide.xml?favorites=1&from=1800000000&days=1", method: .get,
+                                 headers: [.init("Host")!: "nas:8080"]) { response in
+            #expect(response.status == .ok)
+            #expect(response.headers[.contentType] == "application/xml; charset=utf-8")
+            let xml = String(buffer: response.body)
+            #expect(xml.contains(#"<channel id="primetime.\#(channelID)">"#) && xml.contains(#"<channel id="primetime.\#(copyID)">"#))
+            #expect(xml.contains("<title>Heat</title>") && xml.contains("<title>Lost</title>"))
+            #expect(xml.contains("<sub-title>S1 E1 · Pilot</sub-title>"))
+            #expect(xml.contains("Heat &amp; Lost"))
+            #expect(!xml.contains("http://fake/")) // direct-play URLs never leave through the export
+        }
+        try await client.execute(uri: "/api/guide.xml?days=8", method: .get) { response in #expect(response.status == .badRequest) }
         try await client.execute(uri: "/api/guide?group=\(groupID)&offset=1&limit=1", method: .get) { response in
             let guide = try decoder.decode(GuideResponse.self, from: Data(response.body.readableBytesView))
             #expect(guide.totalChannels == 2 && guide.channels.map(\.channel.id) == [copyID])

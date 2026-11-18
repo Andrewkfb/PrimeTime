@@ -29,15 +29,6 @@ struct HTTPResult: Sendable {
     }
 }
 
-// Never forward the dedicated API key to a redirect destination.
-private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) { completionHandler(nil) }
-}
-
 /// The resolved Jellyfin user, looked up once when JELLYFIN_USER_ID isn't set.
 private actor UserCache {
     var userID: String?
@@ -114,10 +105,10 @@ struct JellyfinClient: LibraryProvider {
     }
 
     /// Fetches every page of an `/Items` query.
-    private func allItems(_ query: [String: String]) async throws -> [JellyfinItem] {
+    private func allItems(_ query: [String: String], fields: String = Self.fields) async throws -> [JellyfinItem] {
         var query = query
         query["userId"] = try await userID()
-        query["fields"] = Self.fields
+        query["fields"] = fields
         query["enableImageTypes"] = "Primary"
         query["imageTypeLimit"] = "1"
         query["limit"] = String(Self.pageSize)
@@ -157,6 +148,22 @@ struct JellyfinClient: LibraryProvider {
         for start in stride(from: 0, to: ids.count, by: Self.pageSize) {
             let batch = ids[start..<min(start + Self.pageSize, ids.count)]
             result += try await allItems(["ids": batch.joined(separator: ",")]).compactMap(\.providerItem)
+        }
+        return result
+    }
+
+    func userData(ids: [String]) async throws -> [ProviderUserDataChange] {
+        var result: [ProviderUserDataChange] = []
+        for start in stride(from: 0, to: ids.count, by: Self.pageSize) {
+            let batch = ids[start..<min(start + Self.pageSize, ids.count)]
+            let items = try await allItems(["ids": batch.joined(separator: ","), "enableUserData": "true"], fields: "")
+            result += items.compactMap { item in
+                guard let data = item.userData else { return nil }
+                return ProviderUserDataChange(id: item.id, userData: ProviderUserData(
+                    played: data.played ?? false, favorite: data.isFavorite ?? false,
+                    playCount: data.playCount ?? 0, positionTicks: data.playbackPositionTicks ?? 0,
+                    lastPlayed: data.lastPlayedDate))
+            }
         }
         return result
     }

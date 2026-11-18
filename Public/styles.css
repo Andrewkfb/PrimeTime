@@ -453,3 +453,12 @@ tbody tr.picked { background: var(--surface-2); }
   .channel-sidebar { position: static; max-height: none; }
   .channel-list { max-height: 180px; }
 }
+
+/* Setup and the basic questions of each programmed slot. */
+.setup-list { padding-left: 24px; }
+.setup-list > li { padding: 8px 0; }
+.setup-list p { margin: 6px 0 0; }
+.schedule-slot { border: 1px solid var(--line, #363640); border-radius: 10px; padding-top: 12px; }
+.schedule-slot > p { margin: 0 14px 12px; }
+.connection > details { grid-column: 1 / -1; min-width: 0; }
+.connection > details > summary { cursor: pointer; }

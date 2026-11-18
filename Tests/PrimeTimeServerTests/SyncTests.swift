@@ -270,7 +270,9 @@ func sampleLibrary(_ provider: FakeProvider) {
     episode.kind = .episode
     episode.seriesID = "s2"
     provider.set(libraries: [moviesLibrary, showsLibrary, videosLibrary],
-                 items: ["lib-shows": [series, episode]], files: ["e2": fastFile])
+                 items: ["lib-shows": [series, episode],
+                         "lib-movies": try await provider.items(in: moviesLibrary),
+                         "lib-videos": try await provider.items(in: videosLibrary)], files: ["e2": fastFile])
     await sync.enqueueChanges(changed: ["e2"], removed: [], delay: .milliseconds(1))
     await sync.flushChanges()
     let row = try #require(try db.query("SELECT series_id FROM items WHERE provider_id = 'e2'").first)
@@ -382,4 +384,93 @@ func sampleLibrary(_ provider: FakeProvider) {
     #expect(secondsUntilNextNightlyRun(from: evening, calendar: calendar) == 5 * 3600)
     let early = calendar.date(from: DateComponents(year: 2026, month: 10, day: 21, hour: 2, minute: 30))!
     #expect(secondsUntilNextNightlyRun(from: early, calendar: calendar) == 30 * 60)
+}
+
+@Test func emptyFullSyncPreservesCacheAndDoesNotRefreshPlayout() async throws {
+    let db = try testDatabase()
+    let provider = FakeProvider()
+    sampleLibrary(provider)
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "test")
+    let before = try db.query("SELECT * FROM items")
+    let stamp = before.first?.string("synced_at")
+    for libraries in [[], [moviesLibrary]] {
+        provider.set(libraries: libraries, items: [:])
+        await sync.runFull(trigger: "test")
+        #expect(await sync.status.state == "failed")
+        #expect(try db.query("SELECT id FROM items WHERE missing = 1").isEmpty)
+        #expect(try db.query("SELECT id FROM libraries WHERE missing = 1").isEmpty)
+        #expect(try db.query("SELECT synced_at FROM items").allSatisfy { $0.string("synced_at") == stamp })
+    }
+    sampleLibrary(provider)
+    await sync.runFull(trigger: "test")
+    #expect(await sync.status.state == "idle")
+}
+
+@Test func userDataSyncPreservesStructureAndSkipsFileProbes() async throws {
+    let db = try testDatabase()
+    let provider = FakeProvider()
+    sampleLibrary(provider)
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "test")
+    let reads = provider.rangeReads
+    var movie = video("m1", "/incorrect/metadata.mp4")
+    movie.kind = .movie
+    movie.title = "Must not replace metadata"
+    movie.userData.played = true
+    movie.userData.favorite = true
+    movie.userData.positionTicks = 123
+    // Empty libraries/collections would destroy the cache on the structural path.
+    provider.set(libraries: [], items: ["lib-movies": [movie]])
+    await sync.enqueueChanges(changed: ["m1"], removed: [], userDataOnly: true)
+    await sync.flushChanges()
+    #expect(await sync.status.state == "idle")
+    let row = try #require(try db.query("SELECT * FROM items WHERE provider_id = 'm1'").first)
+    #expect(row.string("title") == "Heat")
+    #expect(row.bool("played") == true && row.bool("favorite") == true)
+    #expect(row.int64("position_ticks") == 123)
+    #expect(row.string("favorited_at") != nil)
+    #expect(try db.query("SELECT id FROM provider_collections WHERE missing = 0").count == 1)
+    #expect(provider.rangeReads == reads)
+}
+
+@Test func structuralVideoSyncLeavesUntouchedRootsAloneAndRetiresMovedRoot() async throws {
+    let db = try testDatabase(), provider = FakeProvider()
+    sampleLibrary(provider)
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "test")
+    let untouched = try #require(try db.query("SELECT video_group_id FROM items WHERE provider_id = 'vr'").first?.int64("video_group_id"))
+    try db.execute("""
+        CREATE TRIGGER protect_untouched_root BEFORE UPDATE ON video_groups
+        WHEN OLD.id = \(untouched) BEGIN SELECT RAISE(ABORT, 'Untouched root rebuilt'); END;
+        """)
+    provider.set(libraries: [videosLibrary], items: [videosLibrary.id: [video("v2", "/media/Videos/Course/2 Two.mp4")]])
+    await sync.enqueueChanges(changed: ["v2"], removed: [], delay: .zero)
+    await sync.flushChanges()
+    #expect(await sync.status.state == "idle")
+    // Move every remaining Course item into another root. The old root and its child must retire.
+    let moved = [video("v2", "/media/Videos/New/2 Two.mp4"), video("v1", "/media/Videos/New/1 One.mp4"), video("v10", "/media/Videos/New/10 Ten.mp4")]
+    provider.set(libraries: [videosLibrary], items: [videosLibrary.id: moved])
+    await sync.enqueueChanges(changed: moved.map(\.id), removed: [], delay: .zero)
+    await sync.flushChanges()
+    #expect(await sync.status.state == "idle")
+    #expect(try db.query("SELECT name FROM video_groups WHERE name IN ('Course', 'Extras') AND missing = 0").isEmpty)
+}
+
+@Test func targetedUserDataIncludesJellyfinFolderFavoritesWithoutStructuralFetches() async throws {
+    let db = try testDatabase()
+    try db.run("INSERT INTO libraries (id, provider_id, name, locations) VALUES (1, 'videos', 'Videos', '[]')")
+    try db.run("INSERT INTO video_groups (library_id, name, path, provider_id) VALUES (1, 'Course', '/videos/Course', 'folder')")
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { request in
+        #expect(request.url?.path == "/Items")
+        let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+        #expect(parts?.queryItems?.contains { $0.name == "ids" && $0.value == "folder" } == true)
+        #expect(parts?.queryItems?.contains { $0.name == "fields" && $0.value == "" } == true)
+        return HTTPResult(status: 200, data: Data(#"{"Items":[{"Id":"folder","Name":"Course","Type":"Folder","UserData":{"IsFavorite":true}}],"TotalRecordCount":1}"#.utf8))
+    })
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.enqueueChanges(changed: ["folder"], removed: [], userDataOnly: true)
+    await sync.flushChanges()
+    #expect(await sync.status.state == "idle")
+    #expect(try db.query("SELECT favorite FROM video_groups WHERE provider_id = 'folder'").first?.bool("favorite") == true)
 }

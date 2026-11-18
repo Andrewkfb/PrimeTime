@@ -139,9 +139,10 @@ struct ChannelStore {
         let groups = try db.query("SELECT group_id FROM channel_group_members WHERE channel_id = ? ORDER BY group_id", id)
             .compactMap { $0.int("group_id") }
         let channel = summary(row, groups: groups)
+        let context = ExpansionContext(db: db)
         return ChannelDetail(
             channel: channel, customLogoURL: row.string("logo_url"), hasUploadedLogo: row.string("logo_file") != nil,
-            entries: try entries(channelID: id).map { try describe($0, follow: row.bool("follow_collection_order") ?? true) },
+            entries: try entries(channelID: id).map { try describe($0, follow: row.bool("follow_collection_order") ?? true, context: context) },
             followCollectionOrder: row.bool("follow_collection_order") ?? true,
             randomSeed: channel.orderMode == .random ? seedDay.map { String(dailySeed(channelID: id, day: $0), radix: 16) } : nil,
             programming: try programming(row), liveCreator: liveCreator(row), liveStatus: nil)
@@ -195,8 +196,7 @@ struct ChannelStore {
             return info(row.string("title") ?? "", subtitle, image: row.int("id"), missing: row.bool("missing") ?? false)
         case .videoGroup:
             guard let row = try db.query("""
-                SELECT g.name, g.missing, (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0
-                  ORDER BY f.group_order LIMIT 1) AS first_video
+                SELECT g.name, g.missing, \(LibrarySQL.firstVideo)
                 FROM video_groups g WHERE g.id = ?
                 """, entry.refID).first else { return info("Removed group", nil, image: nil, missing: true) }
             return info(row.string("name") ?? "", "\(playable) videos", image: row.int("first_video"), missing: row.bool("missing") ?? false)
@@ -367,11 +367,13 @@ struct ChannelStore {
         guard !name.isEmpty, name.count <= 40 else {
             throw ChannelValidationError(description: "A group needs a name of up to 40 characters.")
         }
+        return try db.withLock {
         if let existing = try db.query("SELECT id, name FROM channel_groups WHERE name = ? COLLATE NOCASE", name).first {
             return ChannelGroupInfo(id: existing.int("id")!, name: existing.string("name")!, channelCount: 0)
         }
-        try db.run("INSERT INTO channel_groups (name) VALUES (?)", name)
-        return ChannelGroupInfo(id: Int(db.lastInsertRowID), name: name, channelCount: 0)
+        let id = try db.insert("INSERT INTO channel_groups (name) VALUES (?)", name)
+        return ChannelGroupInfo(id: Int(id), name: name, channelCount: 0)
+        }
     }
 
     // MARK: Renumbering

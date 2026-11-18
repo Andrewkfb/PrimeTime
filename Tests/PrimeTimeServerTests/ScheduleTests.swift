@@ -31,7 +31,7 @@ private func programs(_ airings: [AiringDraft]) -> [AiringDraft] { airings.filte
     var p = ChannelProgramming(); p.mode = .programmed
     try p.validate(entries: [], simpleOrder: .random)
     #expect(p.templates.count == 1 && p.templates[0].name == "Every day")
-    #expect(p.templates[0].slots[0].startMinute == 360 && p.templates[0].slots[0].order == .shuffle)
+    #expect(p.templates[0].slots[0].startMinute == 0 && p.templates[0].slots[0].order == .shuffle)
     for (simple, expected) in [(OrderMode.show, ProgramSlot.Order.show), (.season, .season), (.miniMarathon, .miniMarathon)] {
         var seeded = ChannelProgramming(); seeded.mode = .programmed
         try seeded.validate(entries: [], simpleOrder: simple)
@@ -504,4 +504,11 @@ private func programs(_ airings: [AiringDraft]) -> [AiringDraft] { airings.filte
         chunks += e.build(from: chunks.last?.end ?? monday, until: monday + (day + 1) * 86400, resume: chunks.last)
     }
     #expect(chunks == whole)
+}
+
+@Test func sixAMDayPlanLeavesMidnightOffAir() {
+    let s = slot(amount: .untilNext, minute: 360)
+    let airings = engine([s], programs: [candidate(1)]).build(from: monday, until: monday + 7 * 3600, resume: nil)
+    #expect(airings.first?.airingKind == "offAir")
+    #expect(airings.first?.start == monday && airings.first?.end == monday + 6 * 3600)
 }

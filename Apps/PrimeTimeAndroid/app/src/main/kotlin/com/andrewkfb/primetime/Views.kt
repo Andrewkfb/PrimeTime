@@ -267,7 +267,7 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
         LazyColumn(verticalArrangement = Arrangement.spacedBy(24.dp)) {
             items(model.home.shelves, key = { it.title }) { shelf ->
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(shelf.title, fontSize = 24.sp)
+                    Text(if (shelf.title == "Videos") "Video folders" else shelf.title, fontSize = 24.sp)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(15.dp)) {
                         items(shelf.items, key = { "${it.kind}:${it.id}" }) { item -> ItemCard(item, model) }
                     }
@@ -353,16 +353,16 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
         Navigation(model)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item { Text("Server-wide TV settings", color = gold, fontSize = 25.sp); Text("Changes apply to Apple TV, Android TV and Fire TV.", color = muted) }
-            item { Action("Boot to last channel: ${settings.bootToLastChannel}", autoFocus = true) { model.saveSettings(settings.copy(bootToLastChannel = !settings.bootToLastChannel)) } }
+            item { Action("Boot to last channel: ${if (settings.bootToLastChannel) "On" else "Off"}", autoFocus = true) { model.saveSettings(settings.copy(bootToLastChannel = !settings.bootToLastChannel)) } }
             item { Action("Info banner: ${settings.bannerSeconds} seconds") { model.saveSettings(settings.copy(bannerSeconds = cycle(settings.bannerSeconds, listOf(3, 5, 8)))) } }
-            item { Action("Guide window: ${settings.guideWindowMinutes} minutes") { model.saveSettings(settings.copy(guideWindowMinutes = cycle(settings.guideWindowMinutes, listOf(120, 150, 180)))) } }
-            item { Action("Hold to jump: ${settings.holdToJumpSeconds} seconds (0 = off)") { model.saveSettings(settings.copy(holdToJumpSeconds = cycle(settings.holdToJumpSeconds, listOf(2, 3, 0)))) } }
-            item { Action("Auto Play: ${settings.autoPlay}") { model.saveSettings(settings.copy(autoPlay = cycle(settings.autoPlay, listOf("next", "prompt", "off")))) } }
-            item { Action("Transition: ${settings.transition}") { model.saveSettings(settings.copy(transition = cycle(settings.transition, if (settings.transitionClipItemID != null) listOf("static", "clip", "none") else listOf("static", "none")))) } }
-            item { Action("Wait for picture: ${settings.transitionWaitForReady}") { model.saveSettings(settings.copy(transitionWaitForReady = !settings.transitionWaitForReady)) } }
-            item { Action("Transition clip sound: ${settings.transitionSound}") { model.saveSettings(settings.copy(transitionSound = !settings.transitionSound)) } }
+            item { Action("Guide window: ${when (settings.guideWindowMinutes) { 120 -> "2 hours"; 150 -> "2½ hours"; else -> "3 hours" }}") { model.saveSettings(settings.copy(guideWindowMinutes = cycle(settings.guideWindowMinutes, listOf(120, 150, 180)))) } }
+            item { Action("Hold to jump: ${if (settings.holdToJumpSeconds == 0) "Off" else "After ${settings.holdToJumpSeconds} seconds"}") { model.saveSettings(settings.copy(holdToJumpSeconds = cycle(settings.holdToJumpSeconds, listOf(2, 3, 0)))) } }
+            item { Action("Auto Play: ${when (settings.autoPlay) { "next" -> "Play Next Item"; "prompt" -> "Prompt"; else -> "Off" }}") { model.saveSettings(settings.copy(autoPlay = cycle(settings.autoPlay, listOf("next", "prompt", "off")))) } }
+            item { Action("Transition: ${when (settings.transition) { "clip" -> "Video clip"; "none" -> "None"; else -> "Static" }}") { model.saveSettings(settings.copy(transition = cycle(settings.transition, if (settings.transitionClipItemID != null) listOf("static", "clip", "none") else listOf("static", "none")))) } }
+            item { Action("Wait for picture: ${if (settings.transitionWaitForReady) "On" else "Off"}") { model.saveSettings(settings.copy(transitionWaitForReady = !settings.transitionWaitForReady)) } }
+            item { Action("Transition clip sound: ${if (settings.transitionSound) "On" else "Off"}") { model.saveSettings(settings.copy(transitionSound = !settings.transitionSound)) } }
             item { Text("This TV", color = gold, fontSize = 25.sp) }
-            item { Action("Reduce Motion: ${model.reduceMotion}") { model.setMotion(!model.reduceMotion) } }
+            item { Action("Reduce Motion: ${if (model.reduceMotion) "On" else "Off"}") { model.setMotion(!model.reduceMotion) } }
             item { Text(model.address, color = muted); Action("Change server") { model.disconnect() } }
             item { Text("Credits", fontSize = 24.sp); Text("Jellyfin · TMDB · Jellyfin Auto Collections (KeksBombe) · ErsatzTV · Tunarr\nAndroidX Media3 · Jetpack Compose for TV\nPrimeTime plays media directly from Jellyfin.", color = muted) }
         }

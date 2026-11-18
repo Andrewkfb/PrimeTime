@@ -55,7 +55,7 @@ struct RuleItem: Sendable {
     }
 }
 
-/// A snapshot of the cache for evaluating rules. Load once per request or sync; evaluating is in memory.
+/// A shared immutable snapshot, invalidated by database writes; evaluating is in memory.
 struct RuleIndex: Sendable {
     var items: [RuleItem]
     var byID: [Int: Int]
@@ -70,6 +70,15 @@ struct RuleIndex: Sendable {
     func item(_ id: Int) -> RuleItem? { byID[id].map { items[$0] } }
 
     static func load(_ db: Database) throws -> RuleIndex {
+        try db.withLock {
+            if let cached = db.cachedRuleIndex { return cached }
+            let index = try loadUncached(db)
+            db.cachedRuleIndex = index
+            return index
+        }
+    }
+
+    private static func loadUncached(_ db: Database) throws -> RuleIndex {
         let rows = try db.query("""
             SELECT i.*, s.title AS s_title, s.sort_title AS s_sort, s.genres AS s_genres, s.tags AS s_tags, s.studios AS s_studios,
               s.official_rating AS s_rating, s.community_rating AS s_score, s.critic_rating AS s_critic, s.people AS s_people,
@@ -79,6 +88,12 @@ struct RuleIndex: Sendable {
             LEFT JOIN libraries l ON l.id = i.library_id
             WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')
             """)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        func parseDate(_ text: String) -> Date? {
+            let trimmed = text.count > 19 ? String(text.prefix(19)) + "Z" : text
+            return formatter.date(from: trimmed) ?? formatter.date(from: text)
+        }
         let decoder = JSONDecoder()
         func strings(_ text: String?) -> [String] {
             guard let text, let list = try? decoder.decode([String].self, from: Data(text.utf8)) else { return [] }
@@ -183,14 +198,6 @@ struct RuleIndex: Sendable {
             episodesBySeries: allEpisodes.mapValues { $0.filter(\.playable).map(\.id) },
             videosByGroup: allVideos.mapValues { $0.filter(\.playable).map(\.id) },
             allEpisodesBySeries: allEpisodes.mapValues { $0.map(\.id) }, allVideosByGroup: allVideos.mapValues { $0.map(\.id) })
-    }
-
-    /// Jellyfin dates look like 2024-03-17T05:29:00.0000000Z; only the date and time matter.
-    private static func parseDate(_ text: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        let trimmed = text.count > 19 ? String(text.prefix(19)) + "Z" : text
-        return formatter.date(from: trimmed) ?? formatter.date(from: text)
     }
 
     // MARK: Evaluating

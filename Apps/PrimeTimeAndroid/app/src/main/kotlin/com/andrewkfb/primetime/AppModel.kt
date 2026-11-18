@@ -80,6 +80,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 val client = APIClient(APIClient.serverAddress(address))
                 check(client.health().status == "ok") { "The server is not ready." }
                 val list = client.channels(); val shared = client.settings()
+                viewModelScope.launch { client.recordConnection() }
                 if (token != connectionRun) return@launch
                 api = client; address = client.base.toString().trimEnd('/')
                 preferences.edit().putString("server", address).apply()

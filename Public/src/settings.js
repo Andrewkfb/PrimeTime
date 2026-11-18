@@ -18,33 +18,57 @@ export function renderSettings(view) {
   const state = { groups: [], disposed: false };
   view.innerHTML = `
     <div class="page-head"><h1>Settings</h1></div>
-    <section class="panel" id="system-panel"><h2>System Status</h2><p class="meta">Loading…</p></section>
+    <h2>Channels</h2>
+    <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="renumber-panel"></section>
+    <h2>TV apps</h2>
+    <section class="panel" id="appletv-panel"><h2>TV apps</h2><p class="meta">Loading…</p></section>
+    <section class="panel" id="live-panel"><h2>Live creator streaming</h2><p class="meta">Loading…</p></section>
+    <h2>Library and Jellyfin</h2>
+    <section class="panel" id="batches-panel"><h2>Recent metadata batches</h2><p class="meta">Loading…</p></section>
     <section class="panel"><h2>Backup</h2><p>Download your channels, collections, schedules, settings and uploaded artwork. Keep the backup somewhere private; it contains library metadata and paths.</p>
       <a class="btn" href="/api/system/backup" download="primetime-backup.json">Download backup</a>
       <p class="meta">Jellyfin, media and environment credentials are backed up separately. Restoring requires stopping PrimeTime.</p></section>
-    <section class="panel" id="batches-panel"><h2>Recent metadata batches</h2><p class="meta">Loading…</p></section>
-    <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
-    <section class="panel" id="renumber-panel"></section>
-    <section class="panel" id="appletv-panel"><h2>TV clients</h2><p class="meta">Loading…</p></section>
+    <h2>System</h2>
+    <section class="panel" id="system-panel"><h2>System Status</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="playout-panel"><h2>Playout</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="appearance-panel"></section>`;
   loadSystem();
   loadBatches();
   const statusTimer = setInterval(loadSystem, 30000);
   loadGroups();
+  loadLive();
   loadAppleTV();
   loadPlayout();
   renderAppearance();
+
+  async function loadLive() {
+    const el = view.querySelector("#live-panel");
+    try {
+      const settings = await api.liveSettings();
+      if (state.disposed) return;
+      el.innerHTML = `<h2>Live creator streaming</h2>
+        <label><input type="checkbox" role="switch" id="live-enabled" aria-describedby="live-note" ${settings.enabled ? "checked" : ""}> Enable Twitch and YouTube live channels</label>
+        <p class="meta" id="live-note">Experimental. Off by default. When disabled, channels use their fallback schedules. Saved creator settings are kept. Applies to all TV apps.</p>`;
+      const toggle = el.querySelector("#live-enabled");
+      toggle.addEventListener("change", async () => {
+        toggle.disabled = true;
+        try { await api.saveLiveSettings({ enabled: toggle.checked }); toast("Live streaming settings saved"); loadSystem(); }
+        catch (error) { toggle.checked = !toggle.checked; toast(error.message); }
+        finally { toggle.disabled = false; }
+      });
+    } catch (error) { if (!state.disposed) el.innerHTML = `<h2>Live creator streaming</h2><p>${h(error.message)}</p>`; }
+  }
 
   async function loadSystem() {
     const el = view.querySelector("#system-panel");
     try {
       const p = await api.systemStatus();
       if (state.disposed) return;
-      const run = (r) => r ? `${h(r.status)} · ${h(r.finishedAt || r.startedAt || "")}` : "Not run";
+      const run = (r) => r ? `${h(({ ok: "Succeeded", running: "Running", failed: "Failed" })[r.status] || r.status)} · ${formatDateTime(r.finishedAt || r.startedAt)}` : "Not run";
       el.innerHTML = `<h2>System Status</h2><dl class="facts">
         <dt>Full sync</dt><dd>${run(p.fullSync)}</dd><dt>Webhook sync</dt><dd>${run(p.webhookSync)}</dd>
-        <dt>Nightly extension</dt><dd>${h(p.nightly || "Not run")}</dd>
+        <dt>Nightly extension</dt><dd>${p.nightly ? formatDateTime(p.nightly) : "Not run"}</dd>
         <dt>Jellyfin</dt><dd>${h(p.jellyfinVersion || "Unavailable")}</dd>
         <dt>Playback credential</dt><dd>${h(p.playbackCredential)}</dd>
         <dt>Streamlink</dt><dd>${h(p.live?.sidecar || "Not configured")}${p.live?.streamlinkVersion ? ` · ${h(p.live.streamlinkVersion)}` : ""}</dd>
@@ -61,7 +85,7 @@ export function renderSettings(view) {
       const { batches } = await api.recentBatches();
       if (state.disposed) return;
       el.innerHTML = `<h2>Recent metadata batches</h2><p class="meta">Revert restores the fields changed by a batch in Jellyfin. Items edited again since that batch are skipped.</p>
-        <ul class="settings-list">${batches.map((b) => `<li>${h(b.createdAt)} · ${b.remaining} remaining<span class="spacer"></span><button class="btn small" data-revert="${h(b.id)}" ${b.remaining ? "" : "disabled"}>Revert</button></li>`).join("") || '<li class="meta">No recent batches.</li>'}</ul><div id="revert-result"></div>`;
+        <ul class="settings-list">${batches.map((b) => `<li>${formatDateTime(b.createdAt)} · ${b.remaining} remaining<span class="spacer"></span><button class="btn small" data-revert="${h(b.id)}" ${b.remaining ? "" : "disabled"}>Revert</button></li>`).join("") || '<li class="meta">No recent batches.</li>'}</ul><div id="revert-result"></div>`;
       el.querySelectorAll("[data-revert]").forEach((button) => button.addEventListener("click", async () => {
         if (button.dataset.confirm !== "yes") { button.dataset.confirm = "yes"; button.textContent = "Confirm revert"; return; }
         button.disabled = true;
@@ -93,10 +117,10 @@ export function renderSettings(view) {
   function renderGroups() {
     const el = document.getElementById("groups-panel");
     el.innerHTML = `<h2>Channel groups</h2>
-      <p class="meta">Groups filter the guide on TV clients and here. A channel can be in several. Deleting a group keeps its channels.</p>
+      <p class="meta">Groups filter the guide on TV apps and here. A channel can be in several. Deleting a group keeps its channels.</p>
       <ul class="settings-list">${state.groups.map((g) => `
         <li data-id="${g.id}"><input value="${h(g.name)}" maxlength="40" aria-label="Group name"><span class="meta">${g.channelCount} ${g.channelCount === 1 ? "channel" : "channels"}</span>
-          <span class="spacer"></span><button type="button" class="btn small" data-rename>Rename</button><button type="button" class="btn small" data-delete>Delete</button></li>`).join("")
+          <span class="spacer"></span><button type="button" class="btn small" data-rename>Rename</button><button type="button" class="btn small" data-delete>Delete</button><button type="button" class="btn small" data-cancel-delete hidden>Cancel</button></li>`).join("")
         || `<li class="meta">No groups yet.</li>`}</ul>
       <div class="field-row"><input id="group-name" placeholder="New group, e.g. Sitcoms" maxlength="40" aria-label="New group name">
         <button type="button" class="btn" id="group-add">Add group</button></div>`;
@@ -107,9 +131,14 @@ export function renderSettings(view) {
       li.querySelector("[data-rename]").addEventListener("click", async () => {
         try { await api.renameGroup(id, li.querySelector("input").value); toast("Renamed"); loadGroups(); } catch (error) { toast(error.message); }
       });
+      li.querySelector("[data-cancel-delete]").addEventListener("click", () => {
+        const button = li.querySelector("[data-delete]");
+        delete button.dataset.armed; button.textContent = "Delete"; button.classList.remove("danger");
+        li.querySelector("[data-cancel-delete]").hidden = true;
+      });
       li.querySelector("[data-delete]").addEventListener("click", async (event) => {
         const button = event.currentTarget;
-        if (button.dataset.armed !== "1") { button.dataset.armed = "1"; button.textContent = "Confirm delete"; button.classList.add("danger"); return; }
+        if (button.dataset.armed !== "1") { button.dataset.armed = "1"; button.textContent = "Confirm delete"; button.classList.add("danger"); li.querySelector("[data-cancel-delete]").hidden = false; return; }
         try { await api.deleteGroup(id); toast("Group deleted; its channels stay"); loadGroups(); } catch (error) { toast(error.message); }
       });
     });
@@ -162,17 +191,17 @@ export function renderSettings(view) {
     }
   }
 
-  // MARK: TV clients
+  // MARK: TV apps
 
   async function loadAppleTV() {
     const el = document.getElementById("appletv-panel");
     let settings, clips;
     try { [settings, clips] = await Promise.all([api.appleTV(), api.transitionClips()]); }
-    catch (error) { el.innerHTML = `<h2>TV clients</h2><p class="meta">${h(error.message)}</p>`; return; }
+    catch (error) { el.innerHTML = `<h2>TV apps</h2><p class="meta">${h(error.message)}</p>`; return; }
     if (state.disposed) return;
     const select = (id, value, options) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${String(v) === String(value) ? "selected" : ""}>${h(l)}</option>`).join("")}</select>`;
-    el.innerHTML = `<h2>TV clients</h2>
-      <p class="meta">These apply to every TV client and can also be changed on any TV client. Only the server address and Reduce Motion stay per device.</p>
+    el.innerHTML = `<h2>TV apps</h2>
+      <p class="meta">These apply to every TV app and can also be changed on any TV app. Only the server address and Reduce Motion stay per device.</p>
       <div class="settings-grid">
         <label><input type="checkbox" id="tv-boot" ${settings.bootToLastChannel ? "checked" : ""}> Boot into the last channel</label><span></span>
         <span>Info banner hides after</span>${select("tv-banner", settings.bannerSeconds, [[3, "3 seconds"], [5, "5 seconds"], [8, "8 seconds"]])}
@@ -182,9 +211,9 @@ export function renderSettings(view) {
         <span>Transition clip (up to 3 seconds)</span>${select("tv-clip", settings.transitionClipItemID ?? "", [["", "Choose a clip…"], ...clips.clips.map(c => [c.id, c.path || c.title])])}
         <label><input type="checkbox" id="tv-wait" ${settings.transitionWaitForReady ? "checked" : ""}> Keep transition until video is ready (up to 4 seconds)</label><span></span>
         <label><input type="checkbox" id="tv-sound" ${settings.transitionSound ? "checked" : ""}> Play transition clip sound</label><span></span>
-        <span>Auto Play (on-demand, Milestone 5)</span>${select("tv-autoplay", settings.autoPlay, [["next", "Play next item"], ["prompt", "Prompt"], ["off", "Off"]])}
+        <span>Auto Play (on-demand)</span>${select("tv-autoplay", settings.autoPlay, [["next", "Play next item"], ["prompt", "Prompt"], ["off", "Off"]])}
       </div>
-      <p class="meta">Choose a short playable video from your Jellyfin Videos library. Each TV client downloads and caches it.</p>
+      <p class="meta">Choose a short playable video from your Jellyfin Videos library. Each TV app downloads and caches it.</p>
       <button type="button" class="btn primary" id="tv-save">Save TV settings</button>`;
     el.querySelector("#tv-save").addEventListener("click", async () => {
       const body = {
@@ -211,12 +240,12 @@ export function renderSettings(view) {
       const p = await api.playout();
       if (state.disposed) return;
       el.innerHTML = `<h2>Playout</h2><dl class="facts">
-        <dt>Horizon</dt><dd>${p.horizonDays} days, extended nightly at ${h(p.nightlyRun)}</dd>
-        <dt>Random order</dt><dd>${h(p.randomOrder)}</dd>
+        <dt>Horizon</dt><dd>${p.horizonDays} days, extended nightly at 3:00 AM</dd>
+
         <dt>Time zone</dt><dd>${h(p.timeZone)}</dd>
-        <dt>On save</dt><dd>Rebuilds ${h(p.rebuildOnEdit.toLowerCase())}</dd>
+        <dt>On save</dt><dd>Rebuilds from the end of the current airing</dd>
         <dt>Scheduled</dt><dd>${p.airings} airings on ${p.channels} channels${p.lastAiringEnd ? `, through ${formatDateTime(p.lastAiringEnd)}` : ""}</dd>
-        <dt>Database</dt><dd class="path">${h(p.databasePath)} (schema ${p.schemaVersion})</dd></dl>`;
+        </dl><details><summary>Technical details</summary><dl class="facts"><dt>Database</dt><dd class="path">${h(p.databasePath)}</dd><dt>Schema version</dt><dd>${p.schemaVersion}</dd><dt>Shuffle</dt><dd>SplitMix64, reshuffled each day</dd></dl></details>`;
     } catch (error) {
       el.innerHTML = `<h2>Playout</h2><p class="meta">${h(error.message)}</p>`;
     }

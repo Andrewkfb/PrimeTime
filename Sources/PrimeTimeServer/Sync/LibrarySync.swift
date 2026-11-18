@@ -42,16 +42,20 @@ actor LibrarySync {
     private(set) var status = SyncStatus()
     private var queue: Task<Void, Never>?
     private var fullSyncQueued = false
+    private var pendingUserData: Set<String> = []
+    private var userDebounce: Task<Void, Never>?
     private var pendingChanged: Set<String> = []
     private var pendingRemoved: Set<String> = []
     private var debounce: Task<Void, Never>?
     private var runCounter = 0
+    private let afterUserData: (@Sendable () async -> Void)?
     private let afterSync: (@Sendable () async -> Void)?
 
-    init(db: Database, provider: (any LibraryProvider)?, log: OperationLog? = nil, afterSync: (@Sendable () async -> Void)? = nil) {
+    init(db: Database, provider: (any LibraryProvider)?, log: OperationLog? = nil, afterUserData: (@Sendable () async -> Void)? = nil, afterSync: (@Sendable () async -> Void)? = nil) {
         self.log = log
         self.db = db
         self.provider = provider
+        self.afterUserData = afterUserData
         self.afterSync = afterSync
         if let row = try? db.query("SELECT finished_at FROM sync_runs WHERE status = 'ok' ORDER BY id DESC LIMIT 1").first,
            let finished = row.string("finished_at") {
@@ -80,13 +84,25 @@ actor LibrarySync {
 
     /// Webhook entry point: collects item IDs and syncs them after a quiet period, so a library scan's
     /// burst of events becomes one batch.
-    func enqueueChanges(changed: [String], removed: [String], delay: Duration = .seconds(5)) {
+    func enqueueChanges(changed: [String], removed: [String], delay: Duration? = nil, userDataOnly: Bool = false) {
+        if userDataOnly && removed.isEmpty {
+            pendingUserData.formUnion(changed)
+            // A fixed window also makes progress during continuous playback events.
+            if userDebounce == nil {
+                userDebounce = Task { [weak self] in
+                    try? await Task.sleep(for: delay ?? .seconds(60))
+                    guard !Task.isCancelled else { return }
+                    await self?.flushUserData()
+                }
+            }
+            return
+        }
         pendingChanged.formUnion(changed)
         pendingRemoved.formUnion(removed)
         pendingChanged.subtract(pendingRemoved)
         debounce?.cancel()
         debounce = Task { [weak self] in
-            try? await Task.sleep(for: delay)
+            try? await Task.sleep(for: delay ?? .seconds(5))
             guard !Task.isCancelled else { return }
             await self?.flushChanges()
         }
@@ -96,11 +112,37 @@ actor LibrarySync {
         let changed = Array(pendingChanged), removed = Array(pendingRemoved)
         pendingChanged = []
         pendingRemoved = []
+        pendingUserData.subtract(changed)
+        pendingUserData.subtract(removed)
         if provider != nil, !(changed.isEmpty && removed.isEmpty) {
             enqueue { await $0.performIncremental(changed: changed, removed: removed) }
         }
         // Wait even with nothing pending: the debounce may have started this batch already.
+        await flushUserData()
         await queue?.value
+    }
+
+    private func flushUserData() async {
+        userDebounce?.cancel()
+        userDebounce = nil
+        let ids = Array(pendingUserData.subtracting(pendingChanged).subtracting(pendingRemoved))
+        pendingUserData = []
+        if provider != nil, !ids.isEmpty {
+            enqueue { await $0.performUserData(ids) }
+        }
+        await queue?.value
+    }
+
+    private func performUserData(_ ids: [String]) async {
+        guard let provider else { return }
+        let (stamp, runID) = begin(trigger: "webhook")
+        do {
+            let items = try await provider.userData(ids: ids)
+            let writer = LibraryWriter(db: db, stamp: stamp)
+            try db.transaction { try writer.writeUserData(items) }
+            finish(runID: runID, summary: try writer.counts(writer.summary), error: nil)
+            await afterUserData?()
+        } catch { finish(runID: runID, summary: nil, error: error) }
     }
 
     private func enqueue(_ work: @escaping @Sendable (LibrarySync) async -> Void) {
@@ -120,8 +162,8 @@ actor LibrarySync {
         status = SyncStatus(state: "running", trigger: trigger, step: Self.steps[0], stepIndex: 0,
                             startedAt: started, lastSuccessAt: status.lastSuccessAt)
         let iso = ISO8601DateFormatter().string(from: started)
-        _ = try? db.run("INSERT INTO sync_runs (trigger, started_at, status) VALUES (?, ?, 'running')", trigger, iso)
-        return (iso + "#\(runCounter)", db.lastInsertRowID)
+        let runID = try? db.insert("INSERT INTO sync_runs (trigger, started_at, status) VALUES (?, ?, 'running')", trigger, iso)
+        return (iso + "#\(runCounter)", runID ?? 0)
     }
 
     private func step(_ index: Int, _ detail: String? = nil) {
@@ -202,7 +244,11 @@ actor LibrarySync {
                 await performFull(trigger: "webhook", recheck: false)
                 return
             }
-            let libraries = try await provider.libraries()
+            let cachedLibraries = try writer.cachedLibraries()
+            let touchedLibraryIDs = Set(items.compactMap { $0.path }.compactMap {
+                LibraryWriter.library(containing: $0, in: cachedLibraries)?.0.id
+            })
+            let libraries = cachedLibraries.map(\.0).filter { touchedLibraryIDs.contains($0.id) }
             try await refreshVideoFolders(provider: provider, libraries: libraries)
             step(4)
             var summary = writer.summary

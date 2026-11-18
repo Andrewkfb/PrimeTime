@@ -18,7 +18,7 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     BrandMark(size: 300).shadow(color: Color(red: 1, green: 0.18, blue: 0.44).opacity(0.25), radius: 45, y: 40)
                     Text("PrimeTime").font(.system(size: 52, weight: .heavy)).padding(.top, 44)
-                    Text("Version \(Self.version) · Milestone 5").font(.system(size: 24)).foregroundStyle(Theme.ink3).padding(.top, 10)
+                    Text("Version \(Self.version)").font(.system(size: 24)).foregroundStyle(Theme.ink3).padding(.top, 10)
                 }
                 .frame(width: 460)
                 if showCredits { credits } else { rows }
@@ -48,44 +48,46 @@ struct SettingsView: View {
     private var rows: some View {
         ScrollView {
             VStack(spacing: 10) {
+                Text("Settings apply to all TV apps · select a row to cycle its choices")
+                    .font(.system(size: 20)).foregroundStyle(Theme.ink3)
                 row("Server", value: model.api?.base.host() ?? model.serverAddress, note: "Connected", ok: true) {
                     model.screen = .setup
                 }
                 row("Jellyfin", value: jellyfinOK ? "Connected" : "Not connected", note: jellyfin, ok: jellyfinOK) {
                     Task { await checkJellyfin() }
                 }
-                row("Boot into last channel", value: settings.bootToLastChannel ? "On" : "Off", server: true) {
+                row("Boot into last channel", value: settings.bootToLastChannel ? "On" : "Off", server: true, note: "Choose: On · Off") {
                     var changed = settings
                     changed.bootToLastChannel.toggle()
                     model.save(changed, describing: "Boot into last channel: \(changed.bootToLastChannel ? "On" : "Off")")
                 }
-                row("Info banner", value: "\(settings.bannerSeconds) seconds", server: true) {
+                row("Info banner", value: "\(settings.bannerSeconds) seconds", server: true, note: "Choose: 3 · 5 · 8 seconds") {
                     var changed = settings
                     changed.bannerSeconds = next(after: settings.bannerSeconds, in: AppleTVSettings.bannerChoices)
                     model.save(changed, describing: "Info banner: \(changed.bannerSeconds) seconds")
                 }
                 row("Channel change transition", value: settings.transition == .none ? "None" :
                     settings.transition == .clip ? "Video clip" : "Static", server: true,
-                    note: "Choose the clip in the web admin") {
+                    note: "Choose: Static · Video clip (set in web admin) · None") {
                     var changed = settings
                     switch settings.transition {
                     case .static: changed.transition = settings.transitionClipItemID == nil ? .none : .clip
                     case .clip: changed.transition = .none
                     case .none: changed.transition = .static
                     }
-                    model.save(changed, describing: "Transition: \(changed.transition.rawValue)")
+                    model.save(changed, describing: "Transition: \(changed.transition == .none ? "None" : changed.transition == .clip ? "Video clip" : "Static")")
                 }
-                row("Auto Play", value: settings.autoPlay == .next ? "Play Next Item" : settings.autoPlay == .prompt ? "Prompt" : "Off", server: true) {
+                row("Auto Play", value: settings.autoPlay == .next ? "Play Next Item" : settings.autoPlay == .prompt ? "Prompt" : "Off", server: true, note: "Choose: Play Next Item · Prompt · Off") {
                     var changed = settings
                     changed.autoPlay = settings.autoPlay == .next ? .prompt : settings.autoPlay == .prompt ? .off : .next
-                    model.save(changed, describing: "Auto Play: \(changed.autoPlay.rawValue)")
+                    model.save(changed, describing: "Auto Play: \(changed.autoPlay == .next ? "Play Next Item" : changed.autoPlay == .prompt ? "Prompt" : "Off")")
                 }
-                row("Hold ↑ ↓ in guide to jump", value: holdText(settings.holdToJumpSeconds), server: true) {
+                row("Hold ↑ ↓ in guide to jump", value: holdText(settings.holdToJumpSeconds), server: true, note: "Choose: 2 seconds · 3 seconds · Off") {
                     var changed = settings
                     changed.holdToJumpSeconds = next(after: settings.holdToJumpSeconds, in: [2, 3, 0])
                     model.save(changed, describing: "Hold to jump: \(holdText(changed.holdToJumpSeconds))")
                 }
-                row("Guide window", value: windowText(settings.guideWindowMinutes), server: true) {
+                row("Guide window", value: windowText(settings.guideWindowMinutes), server: true, note: "Choose: 2 hours · 2½ hours · 3 hours") {
                     var changed = settings
                     changed.guideWindowMinutes = next(after: settings.guideWindowMinutes, in: AppleTVSettings.guideWindowChoices)
                     model.save(changed, describing: "Guide window: \(windowText(changed.guideWindowMinutes))")
@@ -126,7 +128,7 @@ struct SettingsView: View {
     private func row(_ title: String, value: String, server: Bool = false, note: String? = nil, ok: Bool = false,
                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            SettingsRow(title: title, value: value, note: note ?? (server ? "Server setting · every Apple TV" : nil), ok: ok)
+            SettingsRow(title: title, value: value, note: note ?? (server ? "Server setting · all TV apps" : nil), ok: ok)
         }
         .buttonStyle(SettingsRowStyle())
         .focused($focusedRow, equals: title)

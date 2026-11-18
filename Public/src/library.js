@@ -1,13 +1,14 @@
 // Library page: Jellyfin connection and sync, library grids and tables, item drawer, flagged items.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatRuntime, formatDate, formatDateTime } from "./main.js";
+import { renderSetup } from "./setup.js";
 import { openModal, closeModal } from "./picker.js";
 
 const TABS = [
   { id: "movies", label: "Movies", count: (c) => c.movies },
   { id: "shows", label: "TV Shows", count: (c) => c.series },
-  { id: "videos", label: "Videos", count: (c) => c.videoGroups },
-  { id: "flagged", label: "Flagged", count: (c) => c.flagged + c.slow },
+  { id: "videos", label: "Video folders", count: (c) => c.videoGroups },
+  { id: "flagged", label: "Playback issues", count: (c) => c.flagged + c.slow },
 ];
 const SORTS = [["title", "Title"], ["added", "Date added"], ["year", "Year"], ["runtime", "Runtime"], ["rating", "Rating"]];
 const STEPS = ["Connecting", "Reading libraries", "Reading collections", "Saving", "Checking files"];
@@ -34,6 +35,7 @@ export function renderLibrary(view, sub, query) {
 
   view.innerHTML = `
     <div class="page-head"><h1>Library</h1></div>
+    <section class="panel" id="setup-checklist" hidden></section>
     <section class="panel connection" id="connection"><p class="meta">Loading…</p></section>
     <div id="callout"></div>
     <nav class="tabs" id="tabs" aria-label="Library sections"></nav>
@@ -41,6 +43,8 @@ export function renderLibrary(view, sub, query) {
     <div id="results"></div>
     <div id="batch-bar" class="batch-bar" hidden></div>`;
 
+  view.querySelector("#setup-checklist").addEventListener("setupstate", () => { if (state.overview) renderConnection(); });
+  const stopSetup = renderSetup(view.querySelector("#setup-checklist"));
   renderToolbar();
   loadOverview();
   loadEntries(false);
@@ -85,7 +89,8 @@ export function renderLibrary(view, sub, query) {
     const last = sync.lastSuccessAt ? formatDateTime(sync.lastSuccessAt) : "Never";
     const result = sync.state === "failed" ? `<span class="badge flagged">Failed</span> ${h(sync.error || "")}`
       : sync.summary ? h(summaryText(sync.summary)) : "";
-    el.innerHTML = `
+    const collapsed = view.querySelector("#setup-checklist")?.dataset.complete === "true" && !running && sync.state !== "failed";
+    el.innerHTML = `<details ${collapsed ? "" : "open"}><summary>Jellyfin · ${collapsed ? "Connected · " : ""}${h(last)}${sync.state === "failed" ? " · Sync failed" : ""}</summary><div class="field-row">
       <div>
         <h2>Jellyfin</h2>
         <dl class="facts">
@@ -101,7 +106,7 @@ export function renderLibrary(view, sub, query) {
       <div class="actions">
         <button type="button" class="btn" id="test-connection">Test connection</button>
         <button type="button" class="btn primary" id="sync-now" ${running ? "disabled" : ""}>${running ? "Syncing…" : "Sync now"}</button>
-      </div>`;
+      </div></div></details>`;
     el.querySelector("#test-connection").addEventListener("click", testConnection);
     el.querySelector("#sync-now").addEventListener("click", startSync);
   }
@@ -292,7 +297,7 @@ export function renderLibrary(view, sub, query) {
     if (!state.overview?.configured) return "Connect Jellyfin to see your library.";
     if (state.tab === "flagged") return "Nothing flagged. Every file can direct-play and starts quickly.";
     if (!state.overview?.sync.lastSuccessAt) return "Run a sync to load your library.";
-    return { movies: "No movies.", shows: "No shows.", videos: "No video groups." }[state.tab];
+    return { movies: "No movies.", shows: "No shows.", videos: "No video folders." }[state.tab];
   }
 
   function cardHTML(entry) {
@@ -310,7 +315,7 @@ export function renderLibrary(view, sub, query) {
   function tableHTML() {
     if (state.tab === "videos") {
       return `<div class="table-wrap"><table><thead><tr><th>Group</th><th>Library</th><th class="num">Videos</th><th class="num">Runtime</th><th>Latest added</th><th>Status</th></tr></thead><tbody>
-        ${state.entries.map((e) => `<tr data-open="${e.id}" data-kind="${e.kind}" class="${state.picked.has(e.id) ? "picked" : ""}">${box(e)}<td class="title-cell">${h(e.title)}</td><td>${h(e.subtitle)}</td>
+        ${state.entries.map((e) => `<tr data-open="${e.id}" data-kind="${e.kind}" class="${state.picked.has(e.id) ? "picked" : ""}"><td class="title-cell">${h(e.title)}</td><td>${h(e.subtitle)}</td>
           <td class="num">${e.count}</td><td class="num">${formatRuntime(e.runtimeTicks)}</td><td>${formatDate(e.dateAdded)}</td><td>${statusBadge(e.status)}</td></tr>`).join("")}
         </tbody></table></div>`;
     }
@@ -369,7 +374,7 @@ export function renderLibrary(view, sub, query) {
   }
 
   return () => {
-    state.disposed = true;
+    state.disposed = true; stopSetup();
     clearTimeout(state.pollTimer);
     clearTimeout(state.searchTimer);
     closeDrawer();
@@ -428,7 +433,7 @@ function renderItemDrawer(drawer, d) {
       ${d.videoGroupName ? `<dt>Video group</dt><dd><a href="javascript:void 0" data-open="${d.videoGroupID}" data-kind="videoGroup">${h(d.videoGroupName)}</a></dd>` : ""}
       ${d.premiereDate ? `<dt>Released</dt><dd>${formatDate(d.premiereDate)}</dd>` : ""}
       ${e.dateAdded ? `<dt>Added</dt><dd>${formatDate(e.dateAdded)}</dd>` : ""}
-      ${e.kind !== "series" ? `<dt>Faststart</dt><dd>${d.faststart === true ? "Yes" : d.faststart === false ? "No (slow to start)" : "Not checked"}</dd>` : ""}
+      ${e.kind !== "series" ? `<dt>Startup</dt><dd>${d.faststart === true ? "Ready for quick starts" : d.faststart === false ? "Slow to start" : "Not checked"}</dd>` : ""}
       ${d.fileSize ? `<dt>File size</dt><dd>${formatBytes(d.fileSize)}</dd>` : ""}
       ${directors.length ? `<dt>Directors</dt><dd>${h(directors.join(", "))}</dd>` : ""}
       ${e.kind !== "series" ? `<dt>Watched</dt><dd>${d.played ? "Yes" : "No"}${d.favorite ? " · ★ Favorite" : ""}</dd>` : ""}

@@ -33,10 +33,7 @@ struct PlayoutBuilder {
 
     static let horizon = 7 * 86_400
 
-    func day(of time: Int) -> String {
-        let parts = calendar.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: TimeInterval(time)))
-        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
-    }
+    func day(of time: Int) -> String { scheduleDay(time, calendar: calendar) }
 
     func sequence(day: String?) -> [ProgramCandidate] {
         guard mode == .random, let day else { return ProgramList.playUnits(programs, keepParts: keepPartsTogether).flatMap { $0 } }

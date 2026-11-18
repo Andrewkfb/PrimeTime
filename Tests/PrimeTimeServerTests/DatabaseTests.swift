@@ -44,3 +44,18 @@ import Testing
     let rows = try db.query("SELECT value FROM json_each(?)", #"["Drama","Comedy"]"#)
     #expect(rows.compactMap { $0.string("value") } == ["Drama", "Comedy"])
 }
+
+@Test func concurrentInsertReturnsItsOwnRowID() async throws {
+    let db = try testDatabase()
+    try db.execute("CREATE TABLE insert_probe (id INTEGER PRIMARY KEY, name TEXT)")
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for n in 0..<100 {
+            group.addTask {
+                let name = "row-\(n)"
+                let id = try db.insert("INSERT INTO insert_probe (name) VALUES (?)", name)
+                #expect(try db.query("SELECT name FROM insert_probe WHERE id = ?", id).first?.string("name") == name)
+            }
+        }
+        try await group.waitForAll()
+    }
+}

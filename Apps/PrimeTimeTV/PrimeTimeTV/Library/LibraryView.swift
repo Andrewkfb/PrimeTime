@@ -49,7 +49,7 @@ struct LibraryView: View {
                 }
                 ForEach(Array(model.onDemand.home.shelves.enumerated()), id: \.offset) { _, shelf in
                     VStack(alignment: .leading, spacing: 18) {
-                        Text(shelf.title).font(.system(size: 34, weight: .semibold))
+                        Text(shelf.title == "Videos" ? "Video folders" : shelf.title).font(.system(size: 34, weight: .semibold))
                         if shelf.items.isEmpty {
                             Text(shelf.title == "Continue Watching" ? "Nothing in progress yet" : "Nothing here yet")
                                 .font(.system(size: 24)).foregroundStyle(Theme.ink3)

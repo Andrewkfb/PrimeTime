@@ -1,3 +1,4 @@
+import { entryBody } from "./entries.js";
 // Channel list and editor: drafts with Save/Revert, content picker, drag-to-reorder, groups,
 // favorites, logos and the Up next preview.
 import { api } from "./api.js";
@@ -8,7 +9,7 @@ import { defaultProgramming, renderProgramming } from "./programming.js";
 
 const ORDER_MODES = [
   ["custom", "Custom", "Plays your entries in the order you arrange them."],
-  ["random", "Random", "Shuffles everything, reshuffled every night."],
+  ["random", "Shuffle", "Shuffles everything, reshuffled every night."],
   ["releaseDate", "Release Date", "Oldest release first."],
   ["show", "Show", "All episodes of a show before cycling to the next show."],
   ["season", "Season", "A full season of a show, then a season of the next show."],
@@ -16,14 +17,12 @@ const ORDER_MODES = [
   ["miniMarathon", "Mini Marathon", "Blocks of three episodes per show, taking turns."],
 ];
 const PICKER_TABS = [
-  ["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video groups"], ["collections", "Collections"],
+  ["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video folders"], ["collections", "Collections"],
 ];
 const COLLECTION_KINDS = ["collection", "pcollection"];
 
 /// What the server stores for an entry (rule entries carry their rule).
-function entryBody(e) {
-  return e.kind === "rule" ? { kind: e.kind, refID: 0, rule: e.rule, ruleTypes: e.ruleTypes } : { kind: e.kind, refID: e.refID };
-}
+
 
 /// Unsaved drafts by channel ID ("new" for an unsaved new channel). They survive switching channels.
 const drafts = new Map();
@@ -62,7 +61,7 @@ function fromDetail(detail) {
 
 export function renderChannels(view, sub, query) {
   const state = {
-    channels: [], groups: [], filter: query.get("group") || "all", search: "",
+    channels: [], groups: [], liveEnabled: false, filter: query.get("group") || "all", search: "",
     selected: sub[0] === "new" ? "new" : sub[0] ? Number(sub[0]) : null,
     previewTimer: null, liveTimer: null, disposed: false, confirmDelete: false, dragIndex: null, previewDate: "", previewRun: 0,
   };
@@ -87,7 +86,8 @@ export function renderChannels(view, sub, query) {
 
   async function load() {
     try {
-      const data = await api.channels();
+      const [data, live] = await Promise.all([api.channels(), api.liveSettings()]);
+      state.liveEnabled = live.enabled;
       if (state.disposed) return;
       state.channels = data.channels;
       state.groups = data.groups;
@@ -213,7 +213,7 @@ export function renderChannels(view, sub, query) {
           ${d.id ? `<button type="button" class="btn" id="duplicate">Duplicate</button><span id="delete-area"></span>` : `<button type="button" class="btn" id="discard">Discard</button>`}
         </div>
 
-        <section class="panel">
+        <section class="panel" ${state.liveEnabled || d.source === "live" ? "" : "hidden"}>
           <h2>Source</h2>
           <div class="field-row">
             <label class="field"><span>Channel source</span><select id="f-source"><option value="library" ${d.source === "library" ? "selected" : ""}>Library</option><option value="live" ${d.source === "live" ? "selected" : ""}>Live creator</option></select></label>
@@ -450,7 +450,7 @@ export function renderChannels(view, sub, query) {
     const custom = d.orderMode === "custom" || d.programming.mode === "programmed";
     renderFollow();
     if (!d.entries.length) {
-      el.innerHTML = `<li class="empty">No content yet. Add movies, shows, episodes, video groups, collections or a Smart Rule.</li>`;
+      el.innerHTML = `<li class="empty">No content yet. Add movies, shows, episodes, video folders, collections or a Smart Rule.</li>`;
       return;
     }
     el.innerHTML = d.entries.map((e, i) => `
@@ -515,11 +515,12 @@ export function renderChannels(view, sub, query) {
       const previewTime = (date) => result.timeZone ? new Date(date).toLocaleTimeString(undefined, { timeZone: result.timeZone, hour: "numeric", minute: "2-digit" }) : formatTime(date);
       el.innerHTML = `${d.dirty ? `<p class="badge slow">Preview of unsaved changes</p>` : ""}
         ${result.timeZone ? `<p class="meta">Times in ${h(result.timeZone)}${state.previewDate ? ` · ${h(state.previewDate)}` : ""}</p>` : ""}
-        ${d.programming.mode === "simple" && result.randomSeed ? `<p class="meta">Today's shuffle seed <code>${h(result.randomSeed)}</code></p>` : ""}
+
+        ${result.airings.filter(a => a.airingKind === "offAir").map(a => `<p class="callout">Off air ${previewTime(a.start)} to ${previewTime(a.end)}</p>`).join("")}
         ${result.airings.length ? `<ol class="upnext-list">${result.airings.map((a) => {
           const live = new Date(a.start).getTime() <= now && new Date(a.end).getTime() > now;
           return `<li class="${live ? "live" : ""}"><span class="time">${live ? "Now" : previewTime(a.start)}</span>
-            <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}${a.airingKind && a.airingKind !== "program" ? `<span class="badge">${h(a.airingKind)}</span>` : ""}${a.outPoint != null && !a.loop ? `<span class="meta">Trimmed to ${a.outPoint}s</span>` : ""}${a.loop ? `<span class="meta">Looped to fill the gap</span>` : ""}</span>
+            <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}${a.airingKind && a.airingKind !== "program" ? `<span class="badge">${h(({ filler: "Break", fallback: "Between programs", offAir: "Off air" })[a.airingKind] || "Program")}</span>` : ""}${a.outPoint != null && !a.loop ? `<span class="meta">Plays ${formatRuntime(a.outPoint * 10000000)}</span>` : ""}${a.loop ? `<span class="meta">Looped to fill the gap</span>` : ""}</span>
             <span class="meta">${a.airingKind === "live" ? "Live now" : formatRuntime((new Date(a.end) - new Date(a.start)) * 10_000)}</span></li>`;
         }).join("")}</ol>` : `<p class="meta">Nothing to schedule. Add content that can play.</p>`}`;
     } catch (error) {

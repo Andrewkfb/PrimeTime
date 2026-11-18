@@ -30,14 +30,9 @@ struct LiveConfiguration: Sendable {
     }
 }
 
-enum LiveError: Error, Equatable { case notConfigured, invalidResponse, upstream, quotaExhausted }
+enum LiveError: Error, Equatable { case notConfigured, invalidResponse, upstream, quotaExhausted, httpStatus(Int) }
 
-private final class LiveNoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
+
 
 struct LiveHTTP: Sendable {
     var send: @Sendable (URLRequest) async throws -> Data
@@ -46,12 +41,12 @@ struct LiveHTTP: Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 25
-        let session = URLSession(configuration: config, delegate: LiveNoRedirects(), delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), data.count <= 2_000_000 else {
-            throw LiveError.upstream
-        }
+        guard let http = response as? HTTPURLResponse else { throw LiveError.upstream }
+        guard (200..<300).contains(http.statusCode) else { throw LiveError.httpStatus(http.statusCode) }
+        guard data.count <= 2_000_000 else { throw LiveError.upstream }
         return data
     }
 }
@@ -99,6 +94,15 @@ actor LiveMonitor {
     private var channelIDs: [String: String] = [:]
     private var token: (value: String, expires: Date)?
     private var checking: Set<Int> = []
+    private let settings: SettingsStore
+    private var generation = 0
+    private var enabled: Bool { (try? settings.liveEnabled()) == true }
+
+    func settingsChanged() {
+        generation += 1
+        values.removeAll()
+    }
+
     private let budget: YouTubeBudget
     private let log: OperationLog?
     private var terminalVideos: Set<String> = []
@@ -110,6 +114,7 @@ actor LiveMonitor {
         // Tests get an isolated budget; production always supplies its persistent database.
         let storage = db ?? (try! Database(path: ":memory:"))
         if db == nil { try! storage.migrate() }
+        self.settings = SettingsStore(db: storage)
         self.budget = YouTubeBudget(db: storage)
         self.log = log
         self.configuration = configuration
@@ -117,6 +122,7 @@ actor LiveMonitor {
     }
 
     func status(channelID: Int, creator: LiveCreator) -> LiveStatus {
+        guard enabled else { return LiveStatus(state: "disabled", title: nil, watchURL: nil, startedAt: nil, checkedAt: nil, message: "Live creator streaming is disabled in Settings.") }
         guard let entry = values[channelID], entry.url == creator.url else { return .checking }
         let interval: TimeInterval = creator.platform == .twitch ? 60 : 120
         if let checked = entry.status.checkedAt, Date().timeIntervalSince(checked) > interval * 3 {
@@ -127,6 +133,7 @@ actor LiveMonitor {
     }
 
     func poll(_ channels: [(Int, LiveCreator)]) async {
+        guard enabled else { values.removeAll(); return }
         let ids = Set(channels.map(\.0))
         values = values.filter { ids.contains($0.key) }
         await withTaskGroup(of: Void.self) { group in
@@ -141,7 +148,8 @@ actor LiveMonitor {
     }
 
     func refresh(channelID: Int, creator: LiveCreator) async {
-        guard checking.insert(channelID).inserted else { return }
+        guard enabled, checking.insert(channelID).inserted else { return }
+        let startedGeneration = generation
         defer { checking.remove(channelID) }
         var status: LiveStatus
         do {
@@ -151,6 +159,7 @@ actor LiveMonitor {
                                 checkedAt: Date(), message: (error as? LiveError) == .notConfigured
                                     ? "Set the platform API credentials on the server." : "Live status check failed.")
         }
+        guard enabled, generation == startedGeneration else { return }
         if status.state == "live", status.startedAt == nil {
             status.startedAt = values[channelID]?.url == creator.url && values[channelID]?.status.state == "live"
                 ? values[channelID]?.status.startedAt ?? values[channelID]?.status.checkedAt : status.checkedAt
@@ -173,12 +182,22 @@ actor LiveMonitor {
             let response = try JSONDecoder().decode(TwitchToken.self, from: try await http.send(request))
             token = (response.access_token, Date().addingTimeInterval(TimeInterval(response.expires_in)))
         }
+        guard enabled else { throw LiveError.notConfigured }
         var parts = URLComponents(string: "https://api.twitch.tv/helix/streams")!
         parts.queryItems = [URLQueryItem(name: "user_login", value: creator.twitchLogin)]
         var request = URLRequest(url: parts.url!)
         request.setValue("Bearer \(token!.value)", forHTTPHeaderField: "Authorization")
         request.setValue(id, forHTTPHeaderField: "Client-Id")
-        let streams = try JSONDecoder().decode(TwitchStreams.self, from: try await http.send(request))
+        let usedToken = token?.value
+        let data: Data
+        do { data = try await http.send(request) }
+        catch {
+            if let error = error as? LiveError, [LiveError.httpStatus(401), .httpStatus(403)].contains(error), token?.value == usedToken {
+                token = nil
+            }
+            throw error
+        }
+        let streams = try JSONDecoder().decode(TwitchStreams.self, from: data)
         guard let stream = streams.data.first(where: { $0.type == "live" }) else { return offline() }
         return LiveStatus(state: "live", title: stream.title, watchURL: creator.url,
                           startedAt: Self.parseDate(stream.started_at), checkedAt: Date(), message: nil)
@@ -199,6 +218,7 @@ actor LiveMonitor {
                 if let id { channelIDs[handle] = id }
             }
         }
+        guard enabled else { throw LiveError.notConfigured }
         guard let id else { throw LiveError.invalidResponse }
         var rss = URLComponents(string: "https://www.youtube.com/feeds/videos.xml")!
         rss.queryItems = [URLQueryItem(name: "channel_id", value: id)]
@@ -240,6 +260,7 @@ actor LiveMonitor {
         do {
             var result: [YouTubeVideos.Video] = []
             for offset in stride(from: 0, to: ids.count, by: 50) {
+                guard enabled else { throw LiveError.notConfigured }
                 let batch = Array(ids[offset..<min(offset + 50, ids.count)])
                 var parts = URLComponents(string: "https://www.googleapis.com/youtube/v3/videos")!
                 parts.queryItems = [URLQueryItem(name: "part", value: "snippet,liveStreamingDetails"),
@@ -262,9 +283,9 @@ actor LiveMonitor {
     }
 
     func diagnostics() async -> LiveDiagnostics {
-        var state = "not configured"
+        var state = enabled ? "not configured" : "disabled"
         var version: String?
-        if let base = configuration.resolverURL {
+        if enabled, let base = configuration.resolverURL {
             struct Health: Decodable { var version: String }
             do {
                 version = try JSONDecoder().decode(Health.self, from: try await http.send(URLRequest(url: base.appendingPathComponent("health")))).version
@@ -289,12 +310,14 @@ actor LiveMonitor {
     }
 
     func resolve(channelID: Int, creator: LiveCreator) async throws -> URL {
-        guard let base = configuration.resolverURL, status(channelID: channelID, creator: creator).state == "live",
+        let startedGeneration = generation
+        guard enabled, let base = configuration.resolverURL, status(channelID: channelID, creator: creator).state == "live",
               let watchURL = values[channelID]?.status.watchURL else { throw LiveError.notConfigured }
         var parts = URLComponents(url: base.appendingPathComponent("resolve"), resolvingAgainstBaseURL: false)!
         parts.queryItems = [URLQueryItem(name: "url", value: watchURL), URLQueryItem(name: "quality", value: creator.quality.rawValue)]
         struct Result: Decodable { var url: String }
         let result = try JSONDecoder().decode(Result.self, from: try await http.send(URLRequest(url: parts.url!)))
+        guard enabled, generation == startedGeneration else { throw LiveError.notConfigured }
         guard let url = URL(string: result.url), url.scheme == "https", url.host != nil else { throw LiveError.invalidResponse }
         return url
     }

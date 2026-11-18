@@ -18,7 +18,7 @@ struct Toast: Equatable {
 }
 
 enum BannerAction: Equatable {
-    case startOver, returnToLive, favorite, guide, keypad, lastChannel, tracks
+    case startOver, returnToLive, favorite, guide, keypad, lastChannel, tracks, library, settings
 }
 
 /// The on-screen keypad (the Siri Remote has no number keys).
@@ -131,6 +131,7 @@ final class AppModel {
                 UserDefaults.standard.set(url.absoluteString, forKey: Self.serverKey)
                 apply(list)
                 self.settings = loaded
+                Task { await api.recordConnection() }
                 prepareTransitionClip()
                 if boot { bootChannel() } else { screen = live.channel == nil ? .guide : .player }
             } catch {
@@ -279,7 +280,7 @@ final class AppModel {
         if live.status == .playing, live.current?.airingKind == "live" {
             if live.isBehindLive { actions.append(.returnToLive) }
         } else if live.status == .playing { actions.append(live.isBehindLive ? .returnToLive : .startOver) }
-        actions += [.favorite, .guide, .keypad]
+        actions += [.favorite, .guide, .library, .settings, .keypad]
         if live.status == .playing { actions.append(.tracks) }
         if previousChannelNumber != nil { actions.append(.lastChannel) }
         return actions
@@ -325,6 +326,10 @@ final class AppModel {
             showBanner()
         case .guide:
             openGuide()
+        case .library:
+            openLibrary()
+        case .settings:
+            openSettings()
         case .keypad:
             openKeypad()
         case .lastChannel:
@@ -586,7 +591,7 @@ final class AppModel {
             do {
                 settings = try await api.save(changed)
                 prepareTransitionClip()
-                show(Toast(text: "\(change) · saved for every Apple TV", icon: .check))
+                show(Toast(text: "\(change) · saved for all TV apps", icon: .check))
             } catch {
                 settings = previous
                 show(Toast(text: "Couldn't save: \(error.localizedDescription)", icon: .warning))

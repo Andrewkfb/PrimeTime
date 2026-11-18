@@ -1,0 +1,44 @@
+# Pulls both prebuilt images from GHCR (no local build, no repo checkout needed).
+# Update: docker compose pull && docker compose up -d
+services:
+  primetime:
+    image: ghcr.io/andrewkfb/primetime:${PRIMETIME_TAG:-latest}
+    pull_policy: always
+    platform: linux/amd64
+    restart: unless-stopped
+    ports:
+      - "${PRIMETIME_BIND_IP:?Set the NAS LAN IP}:8090:8090"
+    environment:
+      PRIMETIME_HOST: 0.0.0.0
+      PRIMETIME_PORT: "8090"
+      TZ: ${TZ:-America/New_York}
+      JELLYFIN_URL: ${JELLYFIN_URL:-}
+      JELLYFIN_PLAYBACK_URL: ${JELLYFIN_PLAYBACK_URL:-}
+      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      JELLYFIN_PLAYBACK_TOKEN: ${JELLYFIN_PLAYBACK_TOKEN:-}
+      JELLYFIN_USER_ID: ${JELLYFIN_USER_ID:-}
+      PRIMETIME_WEBHOOK_SECRET: ${PRIMETIME_WEBHOOK_SECRET:-}
+      TWITCH_CLIENT_ID: ${TWITCH_CLIENT_ID:-}
+      TWITCH_CLIENT_SECRET: ${TWITCH_CLIENT_SECRET:-}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      STREAMLINK_URL: http://streamlink:8080
+    volumes:
+      - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+  streamlink:
+    image: ghcr.io/andrewkfb/primetime-streamlink:${PRIMETIME_TAG:-latest}
+    pull_policy: always
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777

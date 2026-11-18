@@ -62,11 +62,7 @@ struct ScheduleEngine {
             + folders.keys.sorted().map { $0 + keys(folders[$0]!) }.joined() + (fallback.map { keys([$0]) } ?? "")), radix: 16)
     }
 
-    func day(_ time: Int) -> String {
-        let date = Date(timeIntervalSince1970: Double(time))
-        let c = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!)
-    }
+    func day(_ time: Int) -> String { scheduleDay(time, calendar: calendar) }
 
     func build(from start: Int, until: Int, resume: AiringDraft?, resetStart: Bool = false) -> [AiringDraft] {
         guard start < until else { return [] }

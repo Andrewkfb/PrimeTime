@@ -21,12 +21,12 @@ const SORT_HELP = {
 const FILTERS = [["all", "All"], ["movie", "Movies"], ["tv", "TV"], ["video", "Videos"], ["mixed", "Mixed"], ["smart", "Smart"], ["order", "Play in order"]];
 const TYPE_LABEL = { movie: "Movies", tv: "TV", video: "Videos", mixed: "Mixed", empty: "Empty" };
 const AUTOPLAY_HELP = {
-  default: "Follows the Auto Play setting in Settings → Apple TV, which applies to every Apple TV.",
+  default: "Follows the Auto Play setting in Settings → TV apps, which applies to all TV apps.",
   next: "When an item ends, the next one starts on its own.",
   prompt: "When an item ends, a card shows what's next. Nothing plays until you pick it.",
   off: "Playback stops after each item and returns to the collection.",
 };
-const PICKER_TABS = [["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video groups"], ["video", "Videos"]];
+const PICKER_TABS = [["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video folders"], ["video", "Videos"]];
 const RULE_TYPE_LABEL = { movie: "Movies", show: "Shows", episode: "Episodes", video: "Videos" };
 
 /// Unsaved drafts by collection ID ("new" for an unsaved new one). They survive switching collections.
@@ -240,7 +240,7 @@ export function renderCollections(view, sub) {
           <section class="panel"><h2>Collection</h2>
             <label class="field"><span>Name</span><input id="co-name" maxlength="80" value="${h(d.title)}"></label>
             <label class="field"><span>Sort Name</span><input id="co-sortname" maxlength="80" value="${h(d.sortName || "")}" placeholder="Same as the name"></label>
-            <p class="meta">Only used to sort the list of collections. It isn't shown on the Apple TV.</p>
+            <p class="meta">Only used to sort the list of collections. It isn't shown in TV apps.</p>
             <div class="field"><span>Image</span>
               <div class="co-image">${artHTML(d.title, c.hasImage ? det?.summary.imageURL : d.imageURL, det?.summary.countText || "", "preview-art")}
                 <div class="co-image-controls">
@@ -270,10 +270,10 @@ export function renderCollections(view, sub) {
               <button type="button" data-playback="browse" aria-pressed="${d.playback === "browse"}">Browse only</button></div>
             ${d.playback === "order" ? `<label class="field" style="margin-top:10px"><span>Auto Play</span><select id="co-autoplay">
                 ${[["default", "Default (server setting)"], ["next", "Play Next Item"], ["prompt", "Prompt"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${v === d.autoplay ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-              <p class="meta">${h(AUTOPLAY_HELP[d.autoplay])} On-demand playback arrives on the Apple TV in Milestone 5.</p>`
+              <p class="meta">${h(AUTOPLAY_HELP[d.autoplay])}</p>`
               : `<p class="meta">Shows as a shelf to pick from; nothing auto-plays.</p>`}
           </section>
-          <section class="panel"><h2>Where it appears on the Apple TV</h2>
+          <section class="panel"><h2>Where it appears in TV apps</h2>
             <p><span class="chip">${h(TYPE_LABEL[type])}</span> <span class="meta">Type, set by what it holds.</span></p>
             ${type === "movie" ? `<label class="switch-row"><input type="checkbox" id="co-inmovies" ${d.inMovies ? "checked" : ""}>
               <span><b>Also show in the Movies section</b><span class="meta">${d.inMovies ? "Appears on the Collections shelf and in Movies." : "Appears on the Collections shelf only."}</span></span></label>`
@@ -296,7 +296,7 @@ export function renderCollections(view, sub) {
         </div>
         <section class="panel co-content"><div class="field-row"><h2 class="grow">Content <span class="meta">${det ? det.items.length : ""}</span></h2>
             <button type="button" class="btn primary small" id="co-add">Add content</button></div>
-          <p class="meta">${custom ? (canDrag ? `Drag hand-added items to set the order, or use the arrow buttons. Whole shows and video groups stay live.${d.rule ? " Smart Rule matches follow, A to Z." : ""}`
+          <p class="meta">${custom ? (canDrag ? `Drag hand-added items to set the order, or use the arrow buttons. Whole shows and video folders stay live.${d.rule ? " Smart Rule matches follow, A to Z." : ""}`
             : "Order is Reverse, so the custom order plays back to front. Switch Order to Forward to rearrange.")
             : `Sorted by ${SORTS.find(([v]) => v === d.sortBy)[1]}${d.direction === "reverse" ? ", reversed" : ""}. Switch Sort to Custom to arrange items by hand.`}</p>
           <ul class="co-tiles" id="co-tiles"></ul>

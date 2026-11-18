@@ -108,3 +108,18 @@ func testDatabase() throws -> Database {
     try db.migrate()
     return db
 }
+
+@Test func setupTracksSuccessfulTVConnection() async throws {
+    let services = AppServices(provider: nil, db: try testDatabase())
+    try await Application(router: makeRouter(services: services)).test(.router) { client in
+        try await client.execute(uri: "/api/setup", method: .get) { response in
+            #expect(String(buffer: response.body).contains("false"))
+        }
+        try await client.execute(uri: "/api/setup/tv-connected", method: .post) { response in
+            #expect(response.status == .ok)
+        }
+        try await client.execute(uri: "/api/setup", method: .get) { response in
+            #expect(String(buffer: response.body).contains("true"))
+        }
+    }
+}
