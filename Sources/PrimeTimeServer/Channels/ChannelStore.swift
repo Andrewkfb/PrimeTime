@@ -298,7 +298,8 @@ struct ChannelStore {
         return id
     }
 
-    func update(id: Int, _ draft: ChannelDraft, now: String) throws {
+    @discardableResult
+    func update(id: Int, _ draft: ChannelDraft, now: String) throws -> ChannelDraft {
         let draft = try validate(draft, id: id)
         let changed = try db.run("""
             UPDATE channels SET number = ?, name = ?, logo_url = ?, order_mode = ?, favorite = ?, follow_collection_order = ?,
@@ -308,6 +309,7 @@ struct ChannelStore {
             draft.liveCreator?.platform.rawValue, draft.liveCreator?.quality.rawValue ?? "best", id)
         guard changed == 1 else { throw HTTPError(.notFound) }
         try writeRelations(id: id, draft: draft)
+        return draft
     }
 
     private func writeRelations(id: Int, draft: ChannelDraft) throws {

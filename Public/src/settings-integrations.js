@@ -1,50 +1,108 @@
-// Settings → Integrations: the existing XMLTV guide export, and the optional Jellyfin Live TV adapter's
-// setup steps (docker/jellyfin-live-tv/README.md). The page cannot detect the adapter, so it shows
-// instructions only, never a status. Neither URL carries credentials: the XMLTV guide holds no stream
-// or playback URLs, and the adapter's discovery and playlist hold no media credentials.
+// Jellyfin Live TV setup and the independent XMLTV listing export.
+import { api } from "./api.js";
 import { escapeHTML as h, toast } from "./main.js";
 
 const LOCAL_HOSTS = /^(localhost|127\.|\[?::1\]?$|0\.0\.0\.0$)/i;
+const VIEWING_INSTALL = "docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv up -d";
 
 export function guideURL(origin) { return `${origin}/api/guide.xml?days=7`; }
 
-export function integrationsHTML({ origin, hostname }) {
-  const local = LOCAL_HOSTS.test(hostname || "");
-  const guide = guideURL(origin);
-  const host = hostname && !local ? hostname : "NAS-LAN-IP";
-  const tuner = `http://${host}:8091`;
-  const compose = "docker compose -f docker-compose.yml -f docker-compose.live-tv.yml \\\n  --profile jellyfin-live-tv up -d --build jellyfin-live-tv";
+function suggestedTuner(hostname) {
+  return `http://${hostname && !LOCAL_HOSTS.test(hostname) ? hostname : "NAS-LAN-IP"}:8091`;
+}
+
+export function integrationsHTML({ origin, hostname, showViewing = false }) {
+  const guide = guideURL(origin), tuner = suggestedTuner(hostname);
   const copyField = (label, value, name) => `<label class="field integration-url"><span>${h(label)}</span>
       <span class="integration-copy"><input readonly value="${h(value)}" data-copy-source="${name}" aria-label="${h(label)}" spellcheck="false">
       <button type="button" class="btn small" data-copy="${name}">Copy</button></span></label>`;
   return `<h2>Integrations</h2>
     <h3>XMLTV guide <span class="badge ok">Available</span></h3>
-    <p>PrimeTime already publishes its guide as XMLTV for Jellyfin Live TV, Channels-style players and other EPG tools. It holds listings only: no streams and no passwords or keys.</p>
+    <p>PrimeTime publishes seven days of channel listings in XMLTV. Channel IDs stay the same when you renumber.</p>
     ${copyField("XMLTV guide address", guide, "xmltv")}
-    ${local ? `<p class="badge flagged">This page is open on ${h(hostname)}. Other devices can't use that address: open Settings from the server's network address, or replace it by hand.</p>` : ""}
-    <p class="meta">Covers 7 days (1–7 allowed; 3 without <code>days</code>). Channel IDs are <code>primetime.&lt;channel ID&gt;</code> and stay the same when channels are renumbered. <a href="${h(guide)}" target="_blank" rel="noopener">Open the guide file</a></p>
-    <h3>Jellyfin Live TV <span class="badge">Optional add-on</span></h3>
-    <p>To watch PrimeTime channels inside Jellyfin's own Live TV section, run the separate PrimeTime Live TV adapter next to PrimeTime. It is <b>not part of this server</b> and this page can't tell whether it is installed or running. PrimeTime's Apple TV, Android TV and Fire TV apps don't need it.</p>
-    <details class="integration-steps"><summary>Set up the Live TV adapter</summary>
+    ${LOCAL_HOSTS.test(hostname || "") ? `<p class="meta">This page is open on ${h(hostname)}. Use PrimeTime's network address for Jellyfin on another device.</p>` : ""}
+    <p class="meta"><a href="${h(guide)}" target="_blank" rel="noopener">Open the guide file</a></p>
+
+    <details class="integration-steps"${showViewing ? " open" : ""}><summary><b>Watch in Jellyfin</b></summary>
+      <p>Run the Live TV adapter alongside PrimeTime. If you installed using the prebuilt Compose images, start the adapter with this command.</p>
+      <pre><code>${h(VIEWING_INSTALL)}</code></pre>
+      <p class="meta">The adapter encodes one 720p H.264 / stereo stream at a time by default. Keep the adapter port on your trusted network.</p>
+      <div class="field-row">
+        <div data-tuner-status role="status" class="meta"></div>
+        <button type="button" class="btn small" data-check-viewing>Check setup status</button>
+      </div>
       <ol>
-        <li>Set up PrimeTime first: connect Jellyfin, enable TV playback, sync and create channels. The adapter only plays what TV apps can play.</li>
-        <li>On the server, from the PrimeTime <code>docker</code> folder with your usual Compose environment loaded, start the adapter:
-          <pre><code>${h(compose)}</code></pre>
-          Never give the adapter <code>JELLYFIN_API_KEY</code> or any admin credential.</li>
-        <li>In Jellyfin, open <b>Dashboard → Live TV → Tuner Devices → Add</b>, choose <b>HDHomeRun</b> and enter the adapter's address by hand (automatic detection isn't supported). Leave hardware transcoding off.
-          ${copyField("Adapter tuner address (default port, not checked)", tuner, "tuner")}</li>
-        <li>Under <b>TV Guide Data Providers</b>, add <b>XMLTV</b> with the guide address above. Assign it to the PrimeTime tuner, refresh guide data and check the channel mappings.</li>
-        <li>Open <b>Home → Live TV</b> in Jellyfin and play a channel across a program change.</li>
+        <li><b>Verify the playback user.</b> In <a href="#/settings?section=jellyfin-panel" data-settings-jump="jellyfin-panel">Jellyfin connection</a>, choose a non-admin Jellyfin user with media playback access.
+          <p class="meta" data-playback-status role="status"></p></li>
+        <li><b>Import the tuner.</b> In Jellyfin, open Dashboard → Live TV → Tuner Devices → Add. Choose HDHomeRun, enter the address by hand, then check that the PrimeTime channels appear.
+          ${copyField("Adapter tuner address", tuner, "tuner")}
+          <p class="meta" data-tuner-address-note>The suggested address uses port 8091 on the PrimeTime host. Use the address Jellyfin can reach.</p></li>
+        <li><b>Add the guide.</b> In TV Guide Data Providers, choose XMLTV, use the XMLTV address above, assign it to the PrimeTime tuner and refresh guide data.</li>
+        <li><b>Check the channel mappings.</b> In Jellyfin Live TV, verify each tuner channel is paired with the matching PrimeTime listing. Check again after renumbering.</li>
+        <li><b>Check playback.</b> Open Home → Live TV in Jellyfin and tune a PrimeTime channel. Watch until the next program begins.</li>
       </ol>
-      <p class="meta">Alternative: an <b>M3U Tuner</b> with <code>${h(tuner)}/channels.m3u</code> and the same guide. HDHomeRun is preferred. The adapter encodes in software (720p H.264, stereo) only while someone watches, one stream at a time by default (<code>LIVETV_TUNERS</code>, up to 4). Anyone who can reach port 8091 can watch. Stop it with the same Compose files and <code>stop jellyfin-live-tv</code>, then remove its tuner in Jellyfin. Full details: <code>docker/jellyfin-live-tv/README.md</code> in the PrimeTime source.</p>
+      <details><summary>Use an M3U tuner instead</summary>
+        <p>Choose M3U Tuner and enter the playlist address. Use the same XMLTV guide and check the mappings in Jellyfin.</p>
+        ${copyField("M3U playlist address", `${tuner}/channels.m3u`, "m3u")}
+      </details>
     </details>`;
 }
 
-export function renderIntegrations(el, location) {
-  el.innerHTML = integrationsHTML({ origin: location.origin, hostname: location.hostname });
+export function renderIntegrations(el, location, { isDisposed = () => false, showViewing = false } = {}) {
+  el.innerHTML = integrationsHTML({ origin: location.origin, hostname: location.hostname, showViewing });
+  const tunerStatus = el.querySelector("[data-tuner-status]");
+  const playbackStatus = el.querySelector("[data-playback-status]");
+  const refresh = el.querySelector("[data-check-viewing]");
+  const details = el.querySelector("details");
+  let checked = false;
+  refresh.addEventListener("click", check);
+  details.addEventListener("toggle", () => { if (details.open && !checked) check(); });
+  if (showViewing) check();
+
   el.querySelectorAll("[data-copy]").forEach((button) => button.addEventListener("click", async () => {
     const input = el.querySelector(`[data-copy-source="${button.dataset.copy}"]`);
     try { await navigator.clipboard.writeText(input.value); toast("Copied"); }
     catch { input.select?.(); toast("Select the address and copy it"); }
   }));
+
+  async function check() {
+    if (refresh.disabled || isDisposed()) return;
+    checked = true;
+    refresh.disabled = true;
+    tunerStatus.textContent = "Checking adapter…";
+    playbackStatus.textContent = "Checking playback user…";
+    try {
+      const status = await api.jellyfinViewing();
+      if (isDisposed()) return;
+      tunerStatus.textContent = adapterMessage(status);
+      playbackStatus.textContent = {
+        "verified non-admin": "PrimeTime verified a regular playback user with media playback access.",
+        "missing": "Choose a playback user to stream your channels.",
+        "unverified or unavailable": "Playback access is unverified. Check the playback user and Jellyfin connection.",
+        "not configured": "Connect Jellyfin and choose a playback user.",
+      }[status.playbackCredential] || "Playback user status is unavailable.";
+      const tuner = status.tunerURL || suggestedTuner(location.hostname);
+      el.querySelector('[data-copy-source="tuner"]').value = tuner;
+      el.querySelector('[data-copy-source="m3u"]').value = `${tuner}/channels.m3u`;
+      el.querySelector("[data-tuner-address-note]").textContent = status.tunerURL
+        ? "The adapter advertises this address. Jellyfin must be able to reach it."
+        : "The suggested address uses port 8091 on the PrimeTime host. Use the address Jellyfin can reach.";
+    } catch {
+      if (isDisposed()) return;
+      tunerStatus.textContent = "Adapter status is unavailable. Retry the check or use the manual steps below.";
+      playbackStatus.textContent = "Playback user status is unavailable.";
+    } finally {
+      if (!isDisposed()) refresh.disabled = false;
+    }
+  }
+}
+
+function adapterMessage({ adapter, tunerCount, channelCount }) {
+  if (adapter === "notConfigured") return "PrimeTime has no adapter address configured for status checks. Use the manual steps below.";
+  if (adapter !== "reachable") return "PrimeTime couldn't reach the adapter. Check that it is running, then retry.";
+  const capacity = tunerCount == null ? "Configured capacity unavailable."
+    : `Configured for ${tunerCount} concurrent ${tunerCount === 1 ? "stream" : "streams"}.`;
+  const lineup = channelCount == null ? "Adapter lineup unavailable."
+    : `The adapter lists ${channelCount} ${channelCount === 1 ? "channel" : "channels"}.`;
+  return `Adapter reachable from PrimeTime. ${capacity} ${lineup}`;
 }

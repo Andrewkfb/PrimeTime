@@ -1,8 +1,8 @@
 import { api } from "./api.js";
 import { escapeHTML as h } from "./main.js";
-import { renderConnectForm, renderViewerForm } from "./jellyfin-connect.js";
+import { renderConnectForm } from "./jellyfin-connect.js";
 
-// Library-page checklist. Jellyfin credentials are entered here (and saved by the server) unless the
+// Channels first-run and Library setup checklist. Jellyfin credentials are entered here unless the
 // container's environment variables provide them, in which case the steps are read-only guidance.
 //
 // The next step to do is expanded; finished steps are one-line summaries and later steps are collapsed
@@ -10,22 +10,29 @@ import { renderConnectForm, renderViewerForm } from "./jellyfin-connect.js";
 // disclosure. Root attributes other modules read: dataset.complete and the setupstate/jellyfinchanged events.
 const ENV_NOTE = "Configured by container environment variables.";
 const SYNC_POLL_MS = 1500;
-const REFRESH_MS = 30000;
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+async function testLibraryConnection() {
+  try {
+    return await api.testConnection();
+  } catch (error) {
+    return { ok: false, message: error.message, failure: error.status === 503 ? "unavailable" : "unchecked" };
+  }
+}
+
 function when(value) {
   if (!value) return "";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-// Honest checks over existing read-only endpoints. Neither plays a video or changes anything.
+// Explicit check, separate from the sync progress requests.
 export const SETUP_CHECKS = {
   library: {
     title: "Library access",
-    explain: "Asks Jellyfin for its libraries with PrimeTime's API key and confirms the TV viewing user can be found.",
+    explain: "Asks Jellyfin for its libraries with PrimeTime's API key.",
     async run() {
-      const [test, library] = await Promise.all([api.testConnection(), api.library().catch(() => null)]);
+      const [test, library] = await Promise.all([testLibraryConnection(), api.library().catch(() => null)]);
       if (!test.ok) return { ok: false, text: test.message || "Jellyfin didn't answer." };
       const names = (test.libraries || []).map((l) => l.name);
       const counts = library?.counts;
@@ -36,33 +43,39 @@ export const SETUP_CHECKS = {
         : { ok: false, text: "Jellyfin answered but lists no libraries. Add a library in Jellyfin → Dashboard → Libraries." };
     },
   },
-  playback: {
-    title: "TV playback readiness",
-    explain: "Reads the TV viewing user's sign-in status, which PrimeTime rechecks with Jellyfin every minute. It doesn't play a video: play a channel on a TV to confirm that.",
-    async run({ editable }) {
-      const [system, library] = await Promise.all([api.systemStatus(), api.library().catch(() => null)]);
-      const credential = system.playbackCredential;
-      if (credential === "verified non-admin") {
-        const flagged = library?.counts?.flagged || 0;
-        return { ok: true, text: `TV sign-in verified for a regular (non-administrator) Jellyfin user.${flagged ? ` ${plural(flagged, "file")} can't play on channels; see Playback issues.` : ""}` };
-      }
-      if (credential === "missing") return { ok: false, text: editable ? "No TV viewing user is set yet." : "JELLYFIN_PLAYBACK_TOKEN is not set." };
-      if (credential === "not configured") return { ok: false, text: "Jellyfin is not connected." };
-      return { ok: false, text: `PrimeTime couldn't verify the TV sign-in yet (${credential}). It rechecks every minute, so try again shortly. If it keeps failing, ${editable ? "choose the TV viewing user again" : "check JELLYFIN_PLAYBACK_TOKEN and JELLYFIN_USER_ID"}.` };
-    },
-  },
 };
 
-export function renderSetup(root) {
-  let disposed = false, timer, syncTimer, editing = false, latest = null;
+export function renderSetup(root, { channelCount: initialChannelCount = null } = {}) {
+  let disposed = false, syncTimer, editing = false, latest = null;
+  let refreshRun = 0;
   const opened = new Set();                       // disclosures the person opened; kept across refreshes
-  const checks = { library: { state: "idle" }, playback: { state: "idle" } };
+  const checks = { library: { state: "idle" } };
   let syncError = "";
-  const schedule = () => { clearTimeout(timer); timer = setTimeout(refresh, REFRESH_MS); };
   async function changed() {
     editing = false;
     root.dispatchEvent(new Event("jellyfinchanged"));
     await refresh();
+  }
+
+  function paintConnectionStatus(connection, jellyfin) {
+    const slot = root.querySelector?.('[data-slot="connection-status"]');
+    if (!slot) return;
+    const unconfigured = jellyfin?.source === "none";
+    const message = connection.ok ? "Jellyfin is reachable."
+      : unconfigured ? "Jellyfin is not connected yet."
+      : connection.failure === "unavailable" || connection.failure === "unchecked"
+        ? "Could not check the connection. Try again."
+        : connection.message || "Could not check the connection.";
+    const retry = !unconfigured && !["credentials", "userRequired"].includes(connection.failure);
+    slot.innerHTML = `<p class="setup-state ${connection.ok ? "ok" : unconfigured ? "" : "bad"}" role="status">${h(message)}</p>
+      ${retry ? `<button type="button" class="btn small" data-setup-retry>${connection.ok ? "Continue setup" : "Retry connection"}</button>` : ""}`;
+    const button = slot.querySelector?.("[data-setup-retry]");
+    button?.addEventListener("click", async () => {
+      button.disabled = true;
+      if (connection.ok) editing = false;
+      await refresh();
+      button.disabled = false;
+    });
   }
 
   // MARK: Sync step
@@ -161,7 +174,7 @@ export function renderSetup(root) {
     checks[key] = { state: "running" };
     paintCheck(key);
     let result;
-    try { result = await SETUP_CHECKS[key].run({ editable: latest?.editable ?? false }); }
+    try { result = await SETUP_CHECKS[key].run(); }
     catch (error) { result = { ok: false, text: error.message || "The check didn't finish." }; }
     if (disposed) return;
     checks[key] = { state: "done", ok: result.ok, text: result.text, at: new Date().toISOString() };
@@ -189,82 +202,72 @@ export function renderSetup(root) {
   }
 
   async function refresh() {
-    clearTimeout(timer);
+    const run = ++refreshRun;
+    clearTimeout(syncTimer);
     try {
-      const [library, system, channels, setup, connection, jellyfin] = await Promise.all([
-        api.library(), api.systemStatus(), api.channels(), api.setup(), api.testConnection(),
+      const [library, channelCount, connection, jellyfin] = await Promise.all([
+        api.library(),
+        initialChannelCount ?? api.channels().then((data) => data.channels.length),
+        testLibraryConnection(),
         api.jellyfinConnection().catch(() => null),
       ]);
-      if (disposed) return;
+      if (disposed || run !== refreshRun) return;
       const connected = connection.ok;
-      const playback = system.playbackCredential === "verified non-admin";
       const sync = library.sync || {};
       const synced = !!sync.lastSuccessAt;
-      const channelCount = channels.channels.length;
       const hasChannel = channelCount > 0;
-      const complete = connected && playback && synced && hasChannel && setup.tvConnected;
+      const complete = connected && synced && hasChannel;
       // Without a readable connection status, show the read-only guidance rather than forms.
       const editable = !!jellyfin && jellyfin.source !== "environment";
-      let users = null;
-      if (editable && connected && !playback) users = await api.jellyfinUsers().catch((error) => ({ error: error.message }));
-      if (disposed) return;
-      latest = { sync, editable };
+      latest = { sync };
       // Never replace a form the person is typing in. A running sync is still followed in its own step.
-      if (editing && root.querySelector?.("form")) { if (sync.state === "running") followSync(); schedule(); return; }
+      if (editing && root.querySelector?.("form")) {
+        paintConnectionStatus(connection, jellyfin);
+        if (!complete && sync.state === "running") followSync();
+        return;
+      }
 
-      const envStep1 = `<p class="meta">${ENV_NOTE}</p><p>Set <code>JELLYFIN_URL</code> and <code>JELLYFIN_API_KEY</code>; set <code>JELLYFIN_USER_ID</code> when there are several users. Restart PrimeTime. ${h(connection.message || "")}</p>`;
-      const envStep2 = `<p class="meta">${ENV_NOTE}</p><p>Set <code>JELLYFIN_PLAYBACK_TOKEN</code> to a session token for the same non-admin <code>JELLYFIN_USER_ID</code>, then restart. Current state: ${h(system.playbackCredential)}.</p>`;
-      const adminIntro = `<p class="meta">A Jellyfin <b>administrator</b> signs in once so PrimeTime can create its own API key for reading your library. The password is used once and not stored. TVs never use this account.</p>`;
-      const viewerIntro = `<p class="meta">TVs play videos as a separate <b>regular (non-administrator)</b> Jellyfin user, and PrimeTime reads that user's watch history and favorites.</p>`;
+      const envStep1 = jellyfin
+        ? `<p class="meta">${ENV_NOTE}</p><p>Set <code>JELLYFIN_URL</code> and <code>JELLYFIN_API_KEY</code>; set <code>JELLYFIN_USER_ID</code> when there are several users. Restart PrimeTime.</p>`
+        : '<p class="meta">Connection settings could not be loaded. Retry the connection check or open Settings → Library and Jellyfin.</p>';
+      const adminIntro = '<p class="meta">A Jellyfin <b>administrator</b> signs in once so PrimeTime can create its own API key for reading your library. PrimeTime uses the password once and discards it.</p>';
       const step1 = editable
-        ? adminIntro + (jellyfin.source === "saved" && connection.message ? `<p class="meta">${h(connection.message)}</p>` : "") + '<div data-slot="connect"></div>'
+        ? adminIntro + '<div data-slot="connect"></div>'
         : envStep1;
-      const step2 = !editable ? envStep2
-        : !connected ? `${viewerIntro}<p class="meta">Connect Jellyfin first.</p>`
-        : '<div data-slot="viewer"></div>';
       const changeHint = editable ? '<p class="meta">To change it, open Settings → Library and Jellyfin → Jellyfin connection.</p>'
         : `<p class="meta">${ENV_NOTE} To change it, edit the container's variables and restart it.</p>`;
-      const tvBody = `<p>Open PrimeTime on Apple TV, Fire TV or Google TV and enter <code>${h(location.origin)}</code>.</p>
-        <p class="meta">This step is done when a TV app connects to PrimeTime successfully. It confirms the app reached PrimeTime, not that a video played.</p>`;
-      const viewerName = jellyfin?.viewerName ? h(jellyfin.viewerName) : "";
 
       const steps = [
-        { id: "connect", title: "Connect Jellyfin (administrator)", done: connected, body: step1,
+        { id: "connect", title: "Connect Jellyfin (administrator)", done: connected, body: '<div data-slot="connection-status"></div>' + step1,
           summary: jellyfin?.url ? `${h(jellyfin.url)}${jellyfin.source === "environment" ? " · from environment variables" : ""}` : "Connected",
           doneBody: `<p class="meta">PrimeTime reads your library with its own API key, created when an administrator signed in. No password is stored.</p>${changeHint}` },
-        { id: "viewer", title: "Choose the TV viewing user", done: playback, body: step2,
-          summary: viewerName ? `${viewerName} · TVs play as this user; their watch history is read` : "Verified regular (non-administrator) user",
-          doneBody: `<p class="meta">TVs sign in as this regular Jellyfin user to play videos, and PrimeTime reads this user's watch history and favorites.</p>${changeHint}` },
         { id: "sync", title: "Sync your library", done: synced && sync.state !== "running", body: '<div data-slot="sync"></div>',
           summary: synced ? `Last synced ${h(when(sync.lastSuccessAt))}${sync.state === "failed" ? " · latest sync failed" : ""}` : "",
           doneBody: '<div data-slot="sync"></div>' },
         { id: "channel", title: "Create your first channel", done: hasChannel,
-          body: '<p><a href="#/channels/new">Create a channel</a>, add content, then save.</p>',
+          body: !synced ? '<p>Sync your library first so you have content to add.</p>'
+            : '<p>Add content to your first channel, then save it.</p><a class="btn primary" href="#/channels/new">Create a channel</a>',
           summary: plural(channelCount, "channel") },
-        { id: "tv", title: "Connect a TV app", done: !!setup.tvConnected, body: tvBody,
-          summary: "A TV app has connected (this doesn't confirm playback)", doneBody: tvBody },
       ];
       const current = steps.find((step) => !step.done);
       const list = `<ol class="setup-list">${steps.map((step) => stepHTML(step, step.done ? "done" : step === current ? "current" : "later")).join("")}</ol>`;
-      const optional = '<p class="meta">Optional: enable automatic updates with the Jellyfin webhook instructions below. Set <code>FANART_API_KEY</code> and restart for channel logo suggestions.</p>';
 
       root.dataset.complete = String(complete);
       root.hidden = false;
       if (complete) {
         const reviewOpen = opened.has("review");
-        root.innerHTML = `<div class="setup-summary"><h2>Setup</h2>
-          <p><b>✓ Ready to watch.</b> <span class="meta">Jellyfin connected${viewerName ? ` · TV viewing user ${viewerName}` : ""} · Last synced ${h(when(sync.lastSuccessAt))} · ${plural(channelCount, "channel")} · A TV app has connected</span></p>
-          <details data-disclosure="review"${reviewOpen ? " open" : ""}><summary>Review setup</summary>${list}${checksHTML()}${optional}</details></div>`;
+        root.innerHTML = `<div class="setup-summary"><h2>Channel setup complete</h2>
+          <p class="meta">Last synced ${h(when(sync.lastSuccessAt))} · ${plural(channelCount, "channel")}</p>
+          <a class="btn small" href="#/settings?section=integrations-panel">Watch in Jellyfin</a>
+          <details data-disclosure="review"${reviewOpen ? " open" : ""}><summary>Review channel setup</summary>${list}${checksHTML()}</details></div>`;
       } else {
-        root.innerHTML = `<h2>Get ready to watch</h2>${list}${connected ? checksHTML() : ""}${optional}`;
+        root.innerHTML = `<h2>Set up your channels</h2>${list}${connected ? checksHTML() : ""}`;
       }
 
       const onInput = () => { editing = true; };
+      paintConnectionStatus(connection, jellyfin);
       const connectSlot = root.querySelector?.('[data-slot="connect"]');
       if (connectSlot) renderConnectForm(connectSlot, { url: jellyfin.url || "", onInput, onDone: changed });
-      const viewerSlot = root.querySelector?.('[data-slot="viewer"]');
-      if (viewerSlot && users?.error) viewerSlot.innerHTML = `${viewerIntro}<p class="meta">Couldn't load Jellyfin users: ${h(users.error)}</p>`;
-      else if (viewerSlot) renderViewerForm(viewerSlot, { users: users?.users, viewerUserId: jellyfin.viewerUserId, onInput, onDone: changed });
       for (const slot of root.querySelectorAll?.('[data-slot="sync"]') || []) { slot.innerHTML = syncBody(sync, connected); bindSync(slot); }
       for (const key of Object.keys(checks)) for (const slot of root.querySelectorAll?.(`[data-check="${key}"]`) || []) bindCheck(slot, key);
       const disclosures = ["review", ...steps.flatMap((step) => [`done-${step.id}`, `later-${step.id}`])];
@@ -273,15 +276,19 @@ export function renderSetup(root) {
         details?.addEventListener("toggle", () => { if (details.open) opened.add(key); else opened.delete(key); });
       }
       root.dispatchEvent(new Event("setupstate"));
-      if (sync.state === "running") followSync();
-      if (!complete) schedule();
+      if (!complete && sync.state === "running") followSync();
     } catch (error) {
-      if (disposed) return;
+      if (disposed || run !== refreshRun) return;
       root.hidden = false;
-      root.innerHTML = `<h2>Get ready to watch</h2><p>Setup status is unavailable: ${h(error.message)}</p>`;
-      schedule();
+      if (!editing) {
+        root.innerHTML = `<h2>Set up your channels</h2><p role="status">Setup status is unavailable. ${h(error.message)}</p>
+          <button type="button" class="btn small" data-retry-setup>Retry setup</button>`;
+        root.querySelector("[data-retry-setup]").addEventListener("click", refresh);
+      } else {
+        paintConnectionStatus({ ok: false, failure: "unchecked" }, null);
+      }
     }
   }
   refresh();
-  return () => { disposed = true; clearTimeout(timer); clearTimeout(syncTimer); };
+  return () => { disposed = true; clearTimeout(syncTimer); };
 }

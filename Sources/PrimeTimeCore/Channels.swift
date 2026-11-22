@@ -155,12 +155,14 @@ public struct GuideResponse: Codable, Sendable, Equatable {
     /// Channels matching the filter, before the channel window was applied.
     public var totalChannels: Int
     public var channels: [GuideChannel]
+    public var timeZone: String?
 
-    public init(from: Date, to: Date, totalChannels: Int, channels: [GuideChannel]) {
+    public init(from: Date, to: Date, totalChannels: Int, channels: [GuideChannel], timeZone: String? = nil) {
         self.from = from
         self.to = to
         self.totalChannels = totalChannels
         self.channels = channels
+        self.timeZone = timeZone
     }
 }
 

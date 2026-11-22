@@ -2,13 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Element, load, tick } from './fixture.mjs';
 
-function module(api = {}) {
+function module() {
   const tasks = new Map(); let serial = 0;
   const result = load(['schedule-timeline.js'], {
-    api, entryBody: e => ({ kind: e.kind, refID: e.refID }),
     setTimeout: fn => { const id = ++serial; tasks.set(id, fn); return id; },
     clearTimeout: id => tasks.delete(id),
-  }, '({timelineGeometry,timelineHTML,createScheduleTimeline})');
+  }, '({timelineGeometry,timelineHTML,createSchedulePreview})');
   return { ...result, flush: async () => { const work = [...tasks.values()]; tasks.clear(); await Promise.all(work.map(fn => fn())); await tick(); } };
 }
 const day = () => ({
@@ -25,6 +24,24 @@ const day = () => ({
 const draft = () => ({ id: 4, orderMode: 'custom', entries: [{ kind: 'movie', refID: 7, title: 'Movie' }], programming: {mode:'programmed'}, dirty: true });
 const dataset = el => { el.dataset = Object.fromEntries(Object.entries(el.attrs).filter(([k]) => k.startsWith('data-')).map(([k,v]) => [k.slice(5).replace(/-([a-z])/g, (_,c) => c.toUpperCase()),v])); return el; };
 
+function mount(loadDay, options = {}) {
+  const m = module(), root = new Element('dialog'), current = draft();
+  root.showModal = () => { root.open = true; };
+  root.close = () => { root.open = false; };
+  const controller = m.createSchedulePreview(root, {
+    trigger: new Element('button'), getDraft: () => current,
+    getRequest: (draft, date) => ({ scope: 'day', source: 'draft', key: JSON.stringify([draft.orderMode, date]),
+      load: () => loadDay(date) }),
+    renderList: () => '<p>List</p>', ...options,
+  });
+  for (const selector of ['[data-preview-list]', '[data-preview-timeline]']) {
+    const button = root.querySelector(selector);
+    button.setAttribute = (key, value) => { button.attrs[key] = value; };
+  }
+  controller.open();
+  return { ...m, root, current, controller, timeline: () => root.querySelector('[data-preview-timeline]').fire('click') };
+}
+
 test('timeline widths use elapsed time on a 25-hour day and clip cross-midnight blocks', () => {
   const geometry = module().timelineGeometry(day());
   assert.equal(geometry.span, 25 * 3600);
@@ -38,30 +55,33 @@ test('timeline widths use elapsed time on a 25-hour day and clip cross-midnight 
 
 test('forecast distinguishes cuts, filler, current airing, partial coverage, historical reconstruction and live fallback', () => {
   const data = day(); data.truncated = true; data.historical = true;
-  const html = module().timelineHTML(data, { dirty: true, live: true });
-  for (const text of ['Cut to fit', 'Kept when saving', 'timeline-filler', 'timeline-offAir', 'Requested', 'First forecast block', 'Striped areas have not been previewed', 'not off air', 'not a recording', 'fallback schedule', 'unsaved changes']) assert.ok(html.includes(text), text);
+  const html = module().timelineHTML(data, { live: true });
+  for (const text of ['Cut to fit', 'Kept when saving', 'timeline-filler', 'timeline-offAir', 'Requested', 'First forecast block', 'Striped areas have no forecast', 'not off air', 'not a recording', 'fallback schedule']) assert.ok(html.includes(text), text);
   assert.ok(html.includes('&#60;A movie&#62;'));
   assert.ok(!html.includes('<A movie>'));
 });
 
 test('block selection and requested-time markers navigate to the correct slot; preserved blocks do not', async () => {
-  const edits = [], root = new Element(); root.isConnected = true;
-  const m = module({ timeline: async () => day() });
-  m.createScheduleTimeline(root, { getDraft: draft, onEditSlot: edit => edits.push(edit) });
+  const edits = [];
+  const m = mount(async () => day(), { onEditSlot: edit => edits.push(edit) });
+  const { root } = m;
+  await m.timeline();
   await m.flush();
   const blocks = root.querySelectorAll('[data-timeline-block]'); blocks.forEach(dataset);
   await blocks[0].fire('click'); assert.equal(edits.length, 0);
   await blocks[1].fire('click');
   assert.deepEqual(JSON.parse(JSON.stringify(edits[0])), {templateID:'day',slotID:'one',date:'2026-11-01'});
+  assert.equal(root.open, false);
+  m.controller.open();
   const marker = dataset(root.querySelector('[data-timeline-slot]')); await marker.fire('click');
   assert.equal(edits.length, 2);
 });
 
 test('editing invalidates in-flight results; failures remove stale forecasts and dispose rejects late responses', async () => {
-  const pending = [], root = new Element(); root.isConnected = true;
-  const m = module({ timeline: () => new Promise((resolve,reject) => pending.push({resolve,reject})) });
-  const current = draft();
-  const controller = m.createScheduleTimeline(root, {getDraft:() => current});
+  const pending = [];
+  const m = mount(() => new Promise((resolve,reject) => pending.push({resolve,reject})));
+  const { root, current, controller } = m;
+  await m.timeline();
   const first = m.flush(); await tick();
   current.orderMode = 'random'; controller.update(); const second = m.flush(); await tick();
   pending[1].reject(new Error('Invalid slot')); await second;
@@ -69,19 +89,21 @@ test('editing invalidates in-flight results; failures remove stale forecasts and
   pending[0].resolve(day()); await first;
   assert.ok(root.text.includes('Invalid slot'));
   assert.ok(!root.all.includes('data-timeline-block'));
-  controller.update({immediate:true}); const third = m.flush(); await tick(); controller.dispose();
+  current.dirty = false;
+  controller.update();
+  await m.flush();
+  assert.equal(pending.length, 2, 'a cosmetic edit must not retry a failed forecast');
+  controller.update({refresh:true}); const third = m.flush(); await tick(); controller.dispose();
   pending[2].resolve(day()); await third;
   assert.ok(!root.all.includes('data-timeline-block'));
 });
 
-test('date changes synchronize the preview date and send only draft references to the server', async () => {
-  const requests = [], changes = [], root = new Element(); root.isConnected = true;
-  const m = module({timeline: async body => {requests.push(body); return day();}});
-  m.createScheduleTimeline(root, {getDraft:draft,onDateChange:d => changes.push(d)});
-  const date = root.querySelector('[data-timeline-date]'); date.value = '2026-11-02'; await date.fire('change');
+test('updating the one preview date invalidates an older queued forecast', async () => {
+  const requests = [], changes = [];
+  const m = mount(async date => { requests.push(date); return day(); }, { onDateChange: date => changes.push(date) });
+  const date = m.root.querySelector('[data-preview-date]'); date.value = '2026-11-02'; await date.fire('change');
   await m.flush();
   assert.deepEqual(changes, ['2026-11-02']);
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].date, '2026-11-02');
-  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].entries)), [{kind:'movie',refID:7}]);
+  assert.equal(requests[0], '2026-11-02');
 });

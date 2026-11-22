@@ -2,8 +2,10 @@
 // a playback mode) and Jellyfin's, which are read-only here. Edits stay a draft until Save; the server previews them.
 import { api } from "./api.js";
 import { escapeHTML as h, toast, navigate } from "./main.js";
-import { openPicker, KIND_LABELS } from "./picker.js";
+import { openPicker, closeModal, KIND_LABELS } from "./picker.js";
 import { openRuleEditor } from "./rules.js";
+import { openJellyfinTagPicker } from "./jellyfin-tag.js";
+import { openCollectionImport } from "./collection-import.js";
 
 const SORTS = [["custom", "Custom"], ["alpha", "Alphabetical"], ["release", "Date Released"], ["added", "Date Added"], ["updated", "Date Updated"],
   ["watched", "Date Watched"], ["favorited", "Date Favorited"], ["rating", "Rating"], ["duration", "Duration"]];
@@ -79,6 +81,7 @@ export function renderCollections(view, sub) {
 
   view.innerHTML = `
     <div class="page-head"><h1>Collections <span class="meta" id="co-count"></span></h1><span class="spacer"></span>
+      <button type="button" class="btn" id="co-import-jellyfin" disabled>Import from Jellyfin</button>
       <button type="button" class="btn primary" id="co-new">New collection</button></div>
     <div class="channels-layout co-layout">
       <aside class="channel-sidebar">
@@ -89,6 +92,7 @@ export function renderCollections(view, sub) {
       <section class="co-editor" id="co-editor"><p class="empty">Loading…</p></section>
     </div>`;
   view.querySelector("#co-new").addEventListener("click", () => navigate(["collections", "new"]));
+  view.querySelector("#co-import-jellyfin").addEventListener("click", () => showImport());
   view.querySelector("#co-search").addEventListener("input", (e) => { state.q = e.target.value.trim().toLowerCase(); renderList(); });
   renderFilter();
   load();
@@ -99,6 +103,7 @@ export function renderCollections(view, sub) {
       if (state.disposed) return;
       state.list = data.collections;
       state.jellyfin = data.jellyfin;
+      view.querySelector("#co-import-jellyfin").disabled = false;
     } catch (error) {
       document.getElementById("co-editor").innerHTML = `<p class="empty">${h(error.message)}</p>`;
       return;
@@ -237,7 +242,8 @@ export function renderCollections(view, sub) {
         <p class="meta">Save changes before publishing. Stopping publishing or deleting this collection retains the Jellyfin copy.</p></section>` : ""}
       <div class="co-grid">
         <div class="co-main">
-          <section class="panel"><h2>Collection</h2>
+          <section class="panel"><div class="field-row"><h2 class="grow">Collection</h2>
+            ${c.id == null && !d.rule ? '<button type="button" class="btn small" id="co-rule-tag">Start from a Jellyfin tag</button>' : ""}</div>
             <label class="field"><span>Name</span><input id="co-name" maxlength="80" value="${h(d.title)}"></label>
             <label class="field"><span>Sort Name</span><input id="co-sortname" maxlength="80" value="${h(d.sortName || "")}" placeholder="Same as the name"></label>
             <p class="meta">Only used to sort the list of collections. It isn't shown in TV apps.</p>
@@ -461,6 +467,7 @@ export function renderCollections(view, sub) {
     el.querySelectorAll("[data-playback]").forEach((b) => b.addEventListener("click", () => { d.playback = b.dataset.playback; changed(); }));
     on("#co-add", "click", addContent);
     on("#co-rule-add", "click", editRule);
+    on("#co-rule-tag", "click", startFromTag);
     on("#co-rule-edit", "click", editRule);
     on("#co-rule-remove", "click", () => { d.rule = null; changed(); toast("Smart Rule removed. Save to keep the change."); });
     on("#co-make-channel", "click", makeChannel);
@@ -477,15 +484,24 @@ export function renderCollections(view, sub) {
     const c = current();
     openRuleEditor({
       rule: c.draft.rule, types: c.draft.ruleTypes, title: `Smart Rule for ${c.draft.title || "this collection"}`,
-      onSave: ({ rule, types }) => {
-        if (current() !== c) return;
-        const added = !c.draft.rule;
-        c.draft.rule = rule;
-        c.draft.ruleTypes = types;
-        changed();
-        toast(added ? "Smart Rule added. Save to keep it." : "Smart Rule updated. Save to keep it.");
-      },
+      onSave: (selection) => applyRule(c, selection),
     });
+  }
+
+  function startFromTag() {
+    const c = current();
+    openJellyfinTagPicker((selection) => {
+      if (c.id == null && !c.draft.rule) applyRule(c, selection);
+    });
+  }
+
+  function applyRule(c, { rule, types }) {
+    if (state.disposed || current() !== c) return;
+    const added = !c.draft.rule;
+    c.draft.rule = rule;
+    c.draft.ruleTypes = types;
+    changed();
+    toast(added ? "Smart Rule added. Save to keep it." : "Smart Rule updated. Save to keep it.");
   }
 
   // MARK: Actions
@@ -589,6 +605,19 @@ export function renderCollections(view, sub) {
 
   // MARK: Jellyfin collections
 
+  function showImport(select) {
+    openCollectionImport(state.jellyfin, { select, refresh: async () => {
+      if (state.disposed) return;
+      try {
+        const { collections, jellyfin } = await api.collections();
+        if (state.disposed) return;
+        state.list = collections;
+        state.jellyfin = jellyfin;
+        renderList();
+      } catch { /* The dialog retains the import results and links. */ }
+    } });
+  }
+
   async function openJellyfin(id) {
     const el = document.getElementById("co-editor");
     el.innerHTML = `<p class="empty">Loading…</p>`;
@@ -605,7 +634,7 @@ export function renderCollections(view, sub) {
         <div class="grow"><div class="co-kick">Jellyfin collection</div><h2 class="co-name">${h(detail.title)}</h2>
           <div class="meta">${plural(detail.items.length, "item")} · <span class="chip">Managed in Jellyfin</span></div></div>
         <div class="actions">${detail.webURL ? `<a class="btn" href="${h(detail.webURL)}" target="_blank" rel="noopener">Open in Jellyfin</a>` : ""}
-          <button type="button" class="btn" id="jf-copy">Copy as PrimeTime collection</button>
+          <button type="button" class="btn" id="jf-copy">Import from Jellyfin</button>
           <button type="button" class="btn primary" id="jf-channel">Create channel</button></div></div>
         <p class="meta">Read-only here. Change its items, name or artwork in Jellyfin, then sync the library. To sort it, add a Smart Rule, mix in other content or play it in order, make a PrimeTime copy.</p></div>
       <section class="panel"><h2>Used by channels</h2>${detail.usedBy.length ? `<p>${detail.usedBy.map((u) => `<a href="#/channels/${u.id}" class="chip">${u.number} ${h(u.name)}</a>`).join(" ")}</p>`
@@ -614,16 +643,7 @@ export function renderCollections(view, sub) {
         <li class="co-tile"><div class="art ${item.kind === "movie" || item.kind === "series" ? "" : "wide-art"}">${item.imageURL ? `<img src="${h(item.imageURL)}?h=240" alt="" loading="lazy" onerror="this.remove()">` : ""}
           <span class="type-badge">${h(KIND_LABELS[item.kind] || item.kind)}</span></div>
           <div class="title">${h(item.title)}</div><div class="sub">${h(item.subtitle || "")}</div></li>`).join("")}</ul></section>`;
-    el.querySelector("#jf-copy").addEventListener("click", async () => {
-      try {
-        const copy = await api.copyJellyfinCollection(id);
-        toast(`Copied ${detail.title} as a PrimeTime collection. Jellyfin's copy is unchanged.`);
-        state.list = (await api.collections()).collections;
-        navigate(["collections", String(copy.id)]);
-      } catch (error) {
-        toast(error.message);
-      }
-    });
+    el.querySelector("#jf-copy").addEventListener("click", () => showImport(id));
     el.querySelector("#jf-channel").addEventListener("click", async () => {
       try {
         const channel = await api.channelFromCollection(id, "collection");
@@ -638,5 +658,6 @@ export function renderCollections(view, sub) {
   return () => {
     state.disposed = true;
     clearTimeout(state.previewTimer);
+    closeModal();
   };
 }

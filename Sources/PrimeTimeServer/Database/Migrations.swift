@@ -254,6 +254,11 @@ let migrations: [String] = [
       message TEXT NOT NULL DEFAULT 'Not published'
     );
     """,
+    // 10: One-time Jellyfin imports keep their source identity across edits and retries.
+    """
+    ALTER TABLE collections ADD COLUMN jellyfin_import_id TEXT REFERENCES provider_collections(provider_id) ON DELETE SET NULL;
+    CREATE UNIQUE INDEX collections_jellyfin_import ON collections(jellyfin_import_id);
+    """,
 ]
 
 extension Database {

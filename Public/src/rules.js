@@ -3,6 +3,7 @@
 import { api } from "./api.js";
 import { escapeHTML as h, toast } from "./main.js";
 import { openModal, closeModal, KIND_LABELS } from "./picker.js";
+import { playbackRuleSource } from "./jellyfin-connect.js";
 
 const TYPES = [["movie", "Movies"], ["show", "Shows"], ["episode", "Episodes"], ["video", "Videos"]];
 const KEYWORDS = ["TITLE", "SHOWNAME", "EPISODETITLE", "GENRE", "LABEL", "TAG", "RATING", "SCORE", "CRITICSRATING", "RUNTIME", "YEAR",
@@ -64,6 +65,7 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
     <div class="rule-types"><span class="meta">Looks at</span><div class="segmented" role="group" aria-label="Item types" id="rl-types"></div></div>
     <div class="rule-top" id="rl-top"></div>
     <div id="rl-body"></div>
+    <p id="rl-playback-user" class="meta">Checking the Jellyfin account for Watched and Favorited conditions…</p>
     <div class="rule-preview"><div class="rule-preview-head"><h3>Preview</h3><span class="meta" id="rl-count" aria-live="polite"></span></div>
       <div id="rl-results"></div></div>`, { wide: true });
   modal.querySelector("[data-cancel]").addEventListener("click", closeModal);
@@ -72,6 +74,11 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
   renderTop();
   renderBody();
   refresh(0);
+  const accountNote = modal.querySelector("#rl-playback-user");
+  api.jellyfinConnection().then(
+    (info) => { accountNote.textContent = playbackRuleSource(info); },
+    () => { accountNote.textContent = playbackRuleSource(null); },
+  );
 
   function current() {
     return model.adv ? { match: model.match, rows: model.rows, expr: model.text } : { match: model.match, rows: model.rows.map(cleanRow) };

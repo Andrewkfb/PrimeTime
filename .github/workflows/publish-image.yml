@@ -1,6 +1,6 @@
 name: Publish images
-# Builds the static linux/amd64 server and the Streamlink sidecar, smoke-tests
-# the server image, and pushes both to GHCR. Uses the built-in GITHUB_TOKEN, so
+# Builds the linux/amd64 server and both sidecars, smoke-tests the source-free
+# Compose stack, and pushes the images to GHCR. Uses the built-in GITHUB_TOKEN, so
 # no personal access token is needed. Package visibility (private/public) is
 # set once in the GitHub package settings; it is not changed by this workflow.
 on:
@@ -14,6 +14,8 @@ on:
       - "Package.resolved"
       - "Scripts/build-linux.sh"
       - "docker/Dockerfile"
+      - "docker/docker-compose.ghcr.yml"
+      - "docker/jellyfin-live-tv/**"
       - "docker/streamlink/**"
       - ".github/workflows/publish-image.yml"
 concurrency:
@@ -59,50 +61,114 @@ jobs:
       - name: Compute image names
         run: |
           owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          echo "SERVER_IMAGE=ghcr.io/$owner/primetime" >> "$GITHUB_ENV"
-          echo "SIDECAR_IMAGE=ghcr.io/$owner/primetime-streamlink" >> "$GITHUB_ENV"
+          prefix="ghcr.io/$owner"
+          echo "PRIMETIME_IMAGE_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "SERVER_IMAGE=$prefix/primetime" >> "$GITHUB_ENV"
+          echo "SIDECAR_IMAGE=$prefix/primetime-streamlink" >> "$GITHUB_ENV"
+          echo "LIVETV_IMAGE=$prefix/primetime-jellyfin-live-tv" >> "$GITHUB_ENV"
           echo "SHA_TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
       - name: Build images
         run: |
           label="org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
           docker build --platform linux/amd64 --label "$label" \
-            -f docker/Dockerfile -t "$SERVER_IMAGE:$SHA_TAG" -t "$SERVER_IMAGE:latest" .
+            -f docker/Dockerfile -t "$SERVER_IMAGE:$SHA_TAG" .
           docker build --platform linux/amd64 --label "$label" \
-            -t "$SIDECAR_IMAGE:$SHA_TAG" -t "$SIDECAR_IMAGE:latest" docker/streamlink
-      - name: Smoke test and secret check (server image)
+            -t "$SIDECAR_IMAGE:$SHA_TAG" docker/streamlink
+          docker build --platform linux/amd64 --label "$label" \
+            -t "$LIVETV_IMAGE:$SHA_TAG" docker/jellyfin-live-tv
+      - name: Check image environment
         run: |
-          set -eu
-          # Image must not carry credentials in its environment or config volume.
-          env_dump="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$SERVER_IMAGE:latest")"
-          echo "$env_dump"
-          if echo "$env_dump" | grep -E '^(JELLYFIN_API_KEY|JELLYFIN_PLAYBACK_TOKEN|PRIMETIME_WEBHOOK_SECRET|TWITCH_CLIENT_SECRET|YOUTUBE_API_KEY)=.+'; then
-            echo "Credential found in image environment" >&2; exit 1
-          fi
-          cfg="$(mktemp -d)"; chmod 777 "$cfg"
-          docker run -d --name pt -p 8090:8090 -v "$cfg:/config" "$SERVER_IMAGE:latest"
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8090/health && ok=1 && break || sleep 1
+          for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
+            env_dump="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image:$SHA_TAG")"
+            if grep -qE '^(JELLYFIN_API_KEY|JELLYFIN_PLAYBACK_TOKEN|PRIMETIME_WEBHOOK_SECRET|TWITCH_CLIENT_SECRET|YOUTUBE_API_KEY)=.+' <<< "$env_dump"; then
+              echo "Credential found in image environment: $image" >&2
+              exit 1
+            fi
           done
-          docker logs pt || true
-          [ "${ok:-}" = 1 ] || { echo "Health check failed" >&2; exit 1; }
-          docker rm -f pt
+      - name: Smoke test source-free Compose
+        run: |
+          install_dir="$(mktemp -d)"
+          cp docker/docker-compose.ghcr.yml "$install_dir/"
+          export PRIMETIME_CONFIG_DIR="$install_dir/config"
+          export PRIMETIME_BIND_IP=127.0.0.1 PRIMETIME_TAG="$SHA_TAG"
+          install -d -m 0777 "$PRIMETIME_CONFIG_DIR"
+          cd "$install_dir"
+          compose=(docker compose -f docker-compose.ghcr.yml)
+          trap '"${compose[@]}" --profile jellyfin-live-tv down' EXIT
+          # Check opt-in behavior, then use only the locally built image tags.
+          "${compose[@]}" up -d --no-build --pull never
+          started_services="$("${compose[@]}" --profile jellyfin-live-tv ps --all --services)"
+          if grep -qx 'jellyfin-live-tv' <<< "$started_services"; then
+            echo "The adapter must stay off when its profile is disabled" >&2
+            exit 1
+          fi
+          "${compose[@]}" --profile jellyfin-live-tv up -d --no-build --pull never --wait --wait-timeout 90
+          python3 - <<'PY'
+          import json
+          from urllib.request import urlopen
+          from xml.etree import ElementTree
+
+          def get(url):
+              with urlopen(url, timeout=5) as response:
+                  return response.read()
+
+          server = "http://127.0.0.1:8090"
+          tuner = "http://127.0.0.1:8091"
+          assert json.loads(get(tuner + "/health"))["status"] == "ok"
+          discovery = json.loads(get(tuner + "/discover.json"))
+          assert discovery["BaseURL"] == tuner
+          assert discovery["LineupURL"] == tuner + "/lineup.json"
+          assert discovery["TunerCount"] == 1
+          assert json.loads(get(discovery["LineupURL"])) == []
+          viewing = json.loads(get(server + "/api/setup/jellyfin-live-tv"))
+          assert viewing["adapter"] == "reachable"
+          assert viewing["tunerCount"] == 1 and viewing["channelCount"] == 0
+          guide = json.loads(get(tuner + "/"))["xmltv"]
+          assert guide == server + "/api/guide.xml?days=7"
+          assert ElementTree.fromstring(get(guide)).tag == "tv"
+          PY
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push images
+      - name: Push versioned images
         run: |
-          docker push "$SERVER_IMAGE:$SHA_TAG"
-          docker push "$SERVER_IMAGE:latest"
-          docker push "$SIDECAR_IMAGE:$SHA_TAG"
-          docker push "$SIDECAR_IMAGE:latest"
+          for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
+            docker push "$image:$SHA_TAG"
+          done
+      - name: Verify source-free install from GHCR
+        run: |
+          install_dir="$(mktemp -d)"
+          cp docker/docker-compose.ghcr.yml "$install_dir/"
+          export PRIMETIME_CONFIG_DIR="$install_dir/config"
+          export PRIMETIME_BIND_IP=127.0.0.1 PRIMETIME_TAG="$SHA_TAG"
+          install -d -m 0777 "$PRIMETIME_CONFIG_DIR"
+          cd "$install_dir"
+          compose=(docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv)
+          trap '"${compose[@]}" down' EXIT
+          "${compose[@]}" pull
+          "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
+          viewing="$(curl -fsS http://127.0.0.1:8090/api/setup/jellyfin-live-tv)"
+          jq -e '.adapter == "reachable" and .tunerCount == 1 and .channelCount == 0' <<< "$viewing"
+      - name: Promote latest on main
+        if: github.ref == 'refs/heads/main'
+        run: |
+          for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
+            docker tag "$image:$SHA_TAG" "$image:latest"
+            docker push "$image:latest"
+          done
       - name: Summary
         run: |
           {
             echo "Pushed:"
-            echo "- \`$SERVER_IMAGE:latest\` and \`:$SHA_TAG\`"
-            echo "- \`$SIDECAR_IMAGE:latest\` and \`:$SHA_TAG\`"
+            for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
+              echo "- \`$image:$SHA_TAG\`"
+            done
+            if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+              echo
+              echo "The three latest tags were updated from main."
+            fi
             echo
             echo "New packages are private until set to Public in GitHub package settings."
           } >> "$GITHUB_STEP_SUMMARY"

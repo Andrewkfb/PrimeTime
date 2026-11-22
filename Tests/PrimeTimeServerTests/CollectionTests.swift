@@ -209,3 +209,57 @@ private func json(_ value: some Encodable) throws -> ByteBuffer {
         }
     }
 }
+
+@Test func jellyfinBulkImportKeepsOrderedSnapshotsAcrossFailuresAndConcurrentRetries() async throws {
+    let (db, _, services, _) = try await playoutFixture()
+    let first = try #require(try db.query("SELECT id FROM provider_collections WHERE provider_id = 'c1'").first?.int("id"))
+    let second = Int(try db.insert("INSERT INTO provider_collections (provider_id, title, sort_title) VALUES ('c2', 'Favourites', 'favourites')"))
+    let invalid = Int(try db.insert("INSERT INTO provider_collections (provider_id, title, sort_title) VALUES ('c3', ?, 'invalid')",
+                                    String(repeating: "a", count: 81)))
+    let heat = try itemID(db, "m1"), alien = try itemID(db, "m2"), lost = try itemID(db, "s1")
+    try db.run("UPDATE items SET missing = 1 WHERE id = ?", alien)
+    for (position, id) in [lost, alien, heat].enumerated() {
+        try db.run("INSERT INTO provider_collection_items (collection_id, position, item_id) VALUES (?, ?, ?)", second, position, id)
+    }
+
+    try await Application(router: makeRouter(services: services)).test(.router) { client in
+        @Sendable func importIDs(_ ids: [Int]) async throws -> [JellyfinImportResult] {
+            try await client.execute(uri: "/api/collections/from-jellyfin", method: .post, body: try json(JellyfinImportRequest(ids: ids))) { response in
+                #expect(response.status == .ok)
+                return try decode(JellyfinImportResponse.self, response).results
+            }
+        }
+
+        let results = try await importIDs([first, invalid, second, first])
+        #expect(results.map(\.jellyfinID) == [first, invalid, second])
+        #expect(results.map(\.status) == [.imported, .failed, .imported])
+        #expect(results[1].message?.contains("80 characters") == true)
+        let firstCopy = try #require(results[0].collectionID), secondCopy = try #require(results[2].collectionID)
+        #expect(firstCopy != secondCopy)
+        let store = CollectionStore(db: db)
+        #expect(try store.draft(id: firstCopy)?.entries.map(\.refID) == [heat, lost])
+        var edited = try #require(try store.draft(id: secondCopy))
+        #expect(edited.entries.map(\.refID) == [lost, heat])
+        edited.title = "My own order"
+        edited.entries.reverse()
+        try db.transaction { try store.update(id: secondCopy, edited, now: isoNow()) }
+        try db.run("UPDATE provider_collections SET missing = 1 WHERE id = ?", second)
+        #expect(try await importIDs([second]).first?.collectionID == secondCopy)
+        #expect(try store.draft(id: secondCopy)?.entries.map(\.refID) == [heat, lost])
+        #expect(try store.draft(id: secondCopy)?.title == "My own order")
+
+        try db.run("UPDATE provider_collections SET title = 'Repaired' WHERE id = ?", invalid)
+        async let firstRetry = importIDs([first, invalid])
+        async let secondRetry = importIDs([invalid])
+        let (retry, concurrent) = try await (firstRetry, secondRetry)
+        #expect(retry[0].status == .skipped && retry[0].collectionID == firstCopy)
+        #expect([retry[1].status, concurrent[0].status].filter { $0 == .imported }.count == 1)
+        #expect(retry[1].collectionID == concurrent[0].collectionID)
+        #expect(try db.query("SELECT COUNT(*) AS n FROM collections").first?.int("n") == 3)
+        #expect(try db.query("SELECT COUNT(*) AS n FROM provider_collection_items WHERE collection_id = ?", second).first?.int("n") == 3)
+        try await client.execute(uri: "/api/collections", method: .get) { response in
+            let list = try decode(CollectionList.self, response)
+            #expect(list.jellyfin.first(where: { $0.id == first })?.importedCollectionID == firstCopy)
+        }
+    }
+}

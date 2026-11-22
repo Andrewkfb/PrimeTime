@@ -1,6 +1,7 @@
 // Library page: Jellyfin connection and sync, library grids and tables, item drawer, flagged items.
 import { api } from "./api.js";
-import { escapeHTML as h, toast, formatRuntime, formatDate, formatDateTime } from "./main.js";
+import { escapeHTML as h, toast, formatRuntime, formatDate, formatDateTime, navigate } from "./main.js";
+import { stageChannelEntries } from "./channels.js";
 import { renderSetup } from "./setup.js";
 import { openModal, closeModal } from "./picker.js";
 
@@ -30,7 +31,7 @@ export function renderLibrary(view, sub, query) {
     searchTimer: null,
     disposed: false,
     selecting: false,
-    picked: new Set(),
+    picked: new Map(),
   };
 
   view.innerHTML = `
@@ -83,7 +84,7 @@ export function renderLibrary(view, sub, query) {
     const { configured, sync, libraries } = state.overview;
     const el = document.getElementById("connection");
     if (!configured) {
-      el.innerHTML = `<div><h2>Jellyfin</h2><p class="meta">Not connected. Use the Get ready to watch steps above.</p></div>`;
+      el.innerHTML = `<div><h2>Jellyfin</h2><p class="meta">Not connected. Connect Jellyfin in the channel setup above.</p></div>`;
       return;
     }
     const running = sync.state === "running";
@@ -264,6 +265,7 @@ export function renderLibrary(view, sub, query) {
     const el = document.getElementById("results");
     if (!state.entries.length) {
       el.innerHTML = `<p class="empty">${emptyText()}</p>`;
+      renderBatchBar();
       return;
     }
     let body;
@@ -278,11 +280,13 @@ export function renderLibrary(view, sub, query) {
       if (event.target.closest("[data-copy]")) return;
       if (state.selecting && (node.dataset.kind === "movie" || node.dataset.kind === "series")) {
         const id = Number(node.dataset.open);
-        if (state.picked.has(id)) state.picked.delete(id); else state.picked.add(id);
-        node.classList.toggle("picked", state.picked.has(id));
-        node.querySelector("input[type=checkbox]")?.toggleAttribute("checked", state.picked.has(id));
+        if (state.picked.has(id)) state.picked.delete(id);
+        else state.picked.set(id, state.entries.find((entry) => entry.id === id));
+        const picked = state.picked.has(id);
+        node.classList.toggle("picked", picked);
+        if (node.hasAttribute("aria-pressed")) node.setAttribute("aria-pressed", String(picked));
         const box = node.querySelector("input[type=checkbox]");
-        if (box) box.checked = state.picked.has(id);
+        if (box) box.checked = picked;
         renderBatchBar();
         return;
       }
@@ -348,7 +352,7 @@ export function renderLibrary(view, sub, query) {
       </article>`).join("")}</div>`;
   }
 
-  // MARK: Batch Edit
+  // MARK: Batch actions
 
   function renderBatchBar() {
     const bar = document.getElementById("batch-bar");
@@ -356,18 +360,29 @@ export function renderLibrary(view, sub, query) {
     bar.hidden = !state.selecting;
     if (!state.selecting) return;
     const n = state.picked.size;
-    bar.innerHTML = `<span><b>${n}</b> selected</span>
+    const disabled = n ? "" : "disabled";
+    const channelHelp = state.tab === "shows"
+      ? "Channel actions follow the selected shows. New episodes join after Jellyfin sync."
+      : "Channel actions add the selected movies as individual entries.";
+    bar.innerHTML = `<span role="status"><b>${n}</b> selected</span>
       <button type="button" class="btn small" id="batch-all">Select all shown</button>
-      <button type="button" class="btn small" id="batch-clear" ${n ? "" : "disabled"}>Clear</button>
+      <button type="button" class="btn small" id="batch-clear" ${disabled}>Clear</button>
       <span class="spacer"></span>
-      <span class="meta">Changes are saved in Jellyfin, then synced back.</span>
-      <button type="button" class="btn primary" id="batch-edit" ${n ? "" : "disabled"}>Edit metadata…</button>`;
+      <button type="button" class="btn small" id="batch-new-channel" ${disabled}>New channel from selection</button>
+      <button type="button" class="btn small" id="batch-add-channel" ${disabled}>Add to channel</button>
+      <button type="button" class="btn primary" id="batch-edit" ${disabled}>Edit metadata…</button>
+      <span class="meta">${channelHelp} Metadata edits save to Jellyfin.</span>`;
     bar.querySelector("#batch-all").addEventListener("click", () => {
-      state.entries.filter((e) => e.kind === "movie" || e.kind === "series").forEach((e) => state.picked.add(e.id));
+      state.entries.filter((e) => e.kind === "movie" || e.kind === "series").forEach((e) => state.picked.set(e.id, e));
       renderResults();
     });
     bar.querySelector("#batch-clear").addEventListener("click", () => { state.picked.clear(); renderResults(); });
-    bar.querySelector("#batch-edit").addEventListener("click", () => openBatchEditor([...state.picked], () => {
+    bar.querySelector("#batch-new-channel").addEventListener("click", () => {
+      const picked = [...state.picked.values()];
+      openChannelDraft(picked, { name: picked.length === 1 ? picked[0].title : "" });
+    });
+    bar.querySelector("#batch-add-channel").addEventListener("click", () => pickDestination([...state.picked.values()]));
+    bar.querySelector("#batch-edit").addEventListener("click", () => openBatchEditor([...state.picked.keys()], () => {
       state.picked.clear();
       loadOverview();
       loadEntries(false);
@@ -378,22 +393,29 @@ export function renderLibrary(view, sub, query) {
     state.disposed = true; stopSetup();
     clearTimeout(state.pollTimer);
     clearTimeout(state.searchTimer);
+    closeModal();
     closeDrawer();
   };
 }
 
 // MARK: Drawer
 
+let drawerRequest = 0;
+
 export async function openDrawer(kind, id) {
+  const run = ++drawerRequest;
   const drawer = document.getElementById("drawer");
   const backdrop = document.getElementById("drawer-backdrop");
   drawer.hidden = false;
   backdrop.hidden = false;
   drawer.innerHTML = `<p class="meta">Loading…</p>`;
   try {
-    if (kind === "videoGroup") renderGroupDrawer(drawer, await api.group(id));
-    else renderItemDrawer(drawer, await api.item(id));
+    const detail = kind === "videoGroup" ? await api.group(id) : await api.item(id);
+    if (run !== drawerRequest) return;
+    if (kind === "videoGroup") renderGroupDrawer(drawer, detail);
+    else renderItemDrawer(drawer, detail);
   } catch (error) {
+    if (run !== drawerRequest) return;
     drawer.innerHTML = `<div class="drawer-head"><span class="spacer"></span><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div><p class="empty">${h(error.message)}</p>`;
   }
   drawer.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeDrawer));
@@ -411,6 +433,7 @@ function drawerHead(entry, imageClass, meta) {
 
 function renderItemDrawer(drawer, d) {
   const e = d.entry;
+  const episodes = d.seasons?.flatMap((season) => season.episodes) || [];
   const meta = [
     d.seriesTitle && d.seriesID ? `<a href="javascript:void 0" data-open="${d.seriesID}" data-kind="series">${h(d.seriesTitle)}</a>` : "",
     d.seasonNumber != null && d.episodeNumber != null ? `S${d.seasonNumber} E${d.episodeNumber}` : "",
@@ -422,6 +445,7 @@ function renderItemDrawer(drawer, d) {
   const cast = d.people.filter((p) => p.type === "Actor").slice(0, 12);
   drawer.innerHTML = `
     ${drawerHead(e, e.kind === "video" || e.kind === "episode" ? "wide-art" : "", meta)}
+    ${e.kind === "series" ? '<div data-channel-actions></div>' : ""}
     ${d.overview ? `<p>${h(d.overview)}</p>` : ""}
     ${e.genres.length ? `<div class="chips">${e.genres.map((g) => `<span class="chip">${h(g)}</span>`).join("")}</div>` : ""}
     ${d.problems.length ? `<h3>Problems</h3><ul>${d.problems.map((p) => `<li>${h(p.summary)}</li>`).join("")}</ul>
@@ -447,6 +471,7 @@ function renderItemDrawer(drawer, d) {
     ${cast.length ? `<h3>Cast</h3><p>${cast.map((p) => `${h(p.name)}${p.role ? ` <span class="meta">as ${h(p.role)}</span>` : ""}`).join(", ")}</p>` : ""}
     <h3>Channels</h3>${usedByHTML(d.usedBy)}
     ${d.providerURL ? `<p><a class="btn" href="${h(d.providerURL)}" target="_blank" rel="noopener">Open in Jellyfin</a> <span class="meta">to edit metadata</span></p>` : ""}`;
+  if (e.kind === "series") renderChannelActions(drawer.querySelector("[data-channel-actions]"), e, episodes);
 }
 
 function seasonsHTML(seasons) {
@@ -460,6 +485,7 @@ function renderGroupDrawer(drawer, d) {
   const e = d.entry;
   drawer.innerHTML = `
     ${drawerHead(e, "wide-art", `${h(d.libraryName)} · ${e.count} ${e.count === 1 ? "video" : "videos"} · ${formatRuntime(e.runtimeTicks)}`)}
+    <div data-channel-actions></div>
     <dl class="facts" style="margin-top:12px">
       <dt>Folder</dt><dd class="path">${h(d.path)}</dd>
       ${d.parentID ? `<dt>Parent</dt><dd><button class="btn" data-open="${d.parentID}" data-kind="videoGroup">Parent folder</button></dd>` : ""}
@@ -470,13 +496,97 @@ function renderGroupDrawer(drawer, d) {
       <span class="t">${h(v.title)}${v.subtitle && v.subtitle.includes("/") ? `<span class="path">${h(v.subtitle)}</span>` : ""}</span>
       <span class="meta">${formatRuntime(v.runtimeTicks)}</span>${v.status !== "ok" && v.status !== "unchecked" ? statusBadge(v.status) : ""}</li>`).join("")}</ol>
     <h3>Channels</h3>${usedByHTML(d.usedBy)}`;
+  renderChannelActions(drawer.querySelector("[data-channel-actions]"), e, d.videos);
 }
 
 function usedByHTML(list) {
   return list?.length ? `<p>${list.map(h).join(", ")}</p>` : `<p class="meta">Not used by any channel.</p>`;
 }
 
+function renderChannelActions(root, source, children) {
+  const isShow = source.kind === "series";
+  const media = isShow ? "episodes" : "videos";
+  const snapshot = children.filter((entry) => entry.status !== "missing");
+  root.innerHTML = `<div class="field-row">
+    <label class="field"><span>Include in channel</span><select data-channel-content>
+      <option value="follow">Follow this ${isShow ? "show" : "folder"}</option>
+      <option value="snapshot" ${snapshot.length ? "" : "disabled"}>Current ${media} only</option>
+    </select></label>
+    <button type="button" class="btn small" data-channel-new>New channel</button>
+    <button type="button" class="btn small" data-channel-add>Add to channel</button>
+    </div>
+    <p class="meta">Follow includes new ${media} after Jellyfin sync. Current ${media} adds individual entries.</p>`;
+  const content = root.querySelector("[data-channel-content]");
+  const entries = () => content.value === "snapshot" ? snapshot : [source];
+  root.querySelector("[data-channel-new]").addEventListener("click", () => openChannelDraft(entries(), { name: source.title }));
+  root.querySelector("[data-channel-add]").addEventListener("click", () => pickDestination(entries()));
+}
+
+function openChannelDraft(items, { detail, name } = {}) {
+  if (!items.length) return;
+  const entries = items.map(({ id, kind, title, subtitle, imageURL, status }) => (
+    { refID: id, kind, title, subtitle, imageURL, status }
+  ));
+  const added = stageChannelEntries(entries, { detail, name });
+  navigate(["channels", String(detail?.channel.id ?? "new")]);
+  toast(added ? `Added ${added} ${added === 1 ? "entry" : "entries"} to the draft. Save channel to keep changes.`
+    : "These entries are already in the channel draft.");
+}
+
+async function pickDestination(items) {
+  if (!items.length) return;
+  let active = true;
+  const modal = openModal(`<div class="modal-head"><h2>Add to channel</h2><span class="spacer"></span>
+    <button type="button" class="btn" data-channel-cancel>Cancel</button></div>
+    <div data-channel-destination><p class="meta" role="status">Loading channels…</p></div>`,
+  { onClose: () => { active = false; } });
+  modal.querySelector("[data-channel-cancel]").addEventListener("click", closeModal);
+  const destination = modal.querySelector("[data-channel-destination]");
+  try {
+    const { channels } = await api.channels();
+    if (!active) return;
+    if (!channels.length) {
+      destination.innerHTML = '<p class="meta">Create a channel first.</p>';
+      return;
+    }
+    destination.innerHTML = `<form>
+      <label class="field"><span>Channel</span><select data-channel-choice required>
+        <option value="" selected disabled>Choose a channel</option>
+        ${channels.map((channel) => `<option value="${channel.id}">${h(channel.number)} ${h(channel.name)}</option>`).join("")}
+      </select></label>
+      <p class="meta">Review the added entries in the editor before saving.</p>
+      <button type="submit" class="btn primary" data-channel-confirm disabled>Open channel draft</button>
+      <p class="meta" data-channel-status role="status"></p>
+    </form>`;
+    const choice = destination.querySelector("[data-channel-choice]");
+    const confirm = destination.querySelector("[data-channel-confirm]");
+    const status = destination.querySelector("[data-channel-status]");
+    choice.addEventListener("change", () => { confirm.disabled = !choice.value; });
+    destination.querySelector("form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!choice.value || !active || confirm.disabled) return;
+      confirm.disabled = true;
+      choice.disabled = true;
+      status.textContent = "Opening channel…";
+      try {
+        const detail = await api.channel(Number(choice.value));
+        if (!active) return;
+        closeModal();
+        openChannelDraft(items, { detail });
+      } catch (error) {
+        if (!active) return;
+        status.textContent = error.message;
+        choice.disabled = false;
+        confirm.disabled = false;
+      }
+    });
+  } catch (error) {
+    if (active) destination.innerHTML = `<p class="meta" role="status">${h(error.message)}</p>`;
+  }
+}
+
 export function closeDrawer() {
+  drawerRequest++;
   document.getElementById("drawer").hidden = true;
   document.getElementById("drawer-backdrop").hidden = true;
 }

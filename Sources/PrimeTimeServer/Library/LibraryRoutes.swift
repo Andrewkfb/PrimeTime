@@ -4,9 +4,11 @@ import NIOCore
 import PrimeTimeCore
 
 struct ConnectionTest: ResponseCodable {
+    enum Failure: String, Codable { case credentials, unreachable, userRequired }
     var ok: Bool
     var libraries: [MediaLibrary]
     var message: String?
+    var failure: Failure? = nil
 }
 
 struct WebhookEvent: Decodable {
@@ -33,11 +35,19 @@ func addLibraryRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let provider = try requireProvider(provider)
         do {
             let libraries = try await provider.libraries()
-            if let jellyfin = provider as? JellyfinClient { _ = try await jellyfin.userID() }
+            if let jellyfin = provider as? JellyfinClient, !jellyfin.readsMetadataOnly { _ = try await jellyfin.userID() }
             return ConnectionTest(ok: true, libraries: libraries.map(\.mediaLibrary))
         } catch let error as JellyfinError {
-            if case .userRequired = error { return ConnectionTest(ok: false, libraries: [], message: error.description) }
-            return ConnectionTest(ok: false, libraries: [], message: "Jellyfin connection failed: \(error.description)")
+            switch error {
+            case .userRequired:
+                return ConnectionTest(ok: false, libraries: [], message: error.description, failure: .userRequired)
+            case .rejected(status: 401, endpoint: _, parameters: _), .rejected(status: 403, endpoint: _, parameters: _):
+                return ConnectionTest(ok: false, libraries: [], message: "Jellyfin rejected PrimeTime's API key. Check the key or reconnect.", failure: .credentials)
+            default:
+                return ConnectionTest(ok: false, libraries: [], message: "Jellyfin connection failed: \(error.description)")
+            }
+        } catch is URLError {
+            return ConnectionTest(ok: false, libraries: [], message: "PrimeTime couldn't reach Jellyfin. Check that it is running and the address is correct.", failure: .unreachable)
         } catch {
             return ConnectionTest(ok: false, libraries: [],
                                   message: "Jellyfin connection failed. Check its address, API key and availability.")

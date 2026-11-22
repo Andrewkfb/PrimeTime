@@ -337,19 +337,23 @@ struct RuleIndex: Sendable {
     // MARK: Suggestions
 
     /// Values from the library for a field's chips and autocomplete.
-    func suggestions(for key: String, limit: Int = 400) -> [String] {
+    func suggestions(for key: String, limit: Int = 400, query: String = "") -> [String] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var seen: Set<String> = []
         var out: [String] = []
+        func matches(_ value: String) -> Bool {
+            search.isEmpty || value.localizedCaseInsensitiveContains(search)
+        }
         func add(_ values: [String]) {
             for value in values {
                 let trimmed = value.trimmingCharacters(in: .whitespaces)
-                if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted { out.append(trimmed) }
+                if !trimmed.isEmpty, matches(trimmed), seen.insert(trimmed.lowercased()).inserted { out.append(trimmed) }
             }
         }
         switch key {
-        case "category": return ["Movie", "Show", "Episode", "Video"]
+        case "category": return ["Movie", "Show", "Episode", "Video"].filter(matches)
         case "tag": add(["HD", "4K", "SD", "HEVC", "5.1", "7.1", "Stereo"]); items.forEach { add($0.labels) }
-        case "resolution": return ["4K", "1440p", "1080p", "720p", "SD"]
+        case "resolution": return ["4K", "1440p", "1080p", "720p", "SD"].filter(matches)
         case "showName": items.filter { $0.kind == "series" }.forEach { add([$0.title]) }
         case "title": items.filter { $0.kind == "movie" || $0.kind == "series" }.forEach { add([$0.title]) }
         default:

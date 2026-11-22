@@ -19,6 +19,7 @@ services:
       TWITCH_CLIENT_SECRET: ${TWITCH_CLIENT_SECRET:-}
       YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
       STREAMLINK_URL: http://streamlink:8080
+      PRIMETIME_LIVETV_ADAPTER_URL: ${PRIMETIME_LIVETV_ADAPTER_URL:-http://jellyfin-live-tv:8091}
     volumes:
       - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
     security_opt:

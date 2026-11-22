@@ -62,7 +62,8 @@ func addRuleRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppService
         guard let field = request.uri.queryParameters["field"].map(String.init), RuleField.byKey[field] != nil else {
             throw HTTPError(.badRequest, message: "Unknown field.")
         }
-        return SuggestionList(values: try RuleIndex.load(db).suggestions(for: field))
+        let query = request.uri.queryParameters["q"].map(String.init) ?? ""
+        return SuggestionList(values: try RuleIndex.load(db).suggestions(for: field, query: query))
     }
 
     api.post("rules/preview") { request, context -> RulePreview in

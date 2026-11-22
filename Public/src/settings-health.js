@@ -14,22 +14,22 @@ const pageLink = (href, label) => ({ label, href });
 const days = (seconds) => (seconds / 86400).toFixed(1);
 const time = (run) => run ? Date.parse(run.finishedAt || run.startedAt || "") : NaN;
 
-/// Returns problems ordered most severe first. `level` is "problem" (TV viewing is or will be broken) or "warning".
+/// Returns problems before warnings.
 export function healthItems(status, { liveEnabled = false } = {}) {
   const items = [];
   const credential = status.playbackCredential;
   const connection = (label) => settingsLink("jellyfin-panel", label);
   if (credential === "not configured") {
     items.push({ level: "problem", title: "Jellyfin is not connected",
-      detail: "PrimeTime can't read your library or give TV apps anything to play.", action: connection("Connect Jellyfin") });
+      detail: "Connect Jellyfin to sync your library and create channels.", action: connection("Connect Jellyfin") });
   } else if (credential === "missing") {
-    items.push({ level: "problem", title: "TV playback is not set up",
-      detail: "TV apps can't play anything until a regular (non-admin) Jellyfin user is chosen for TV playback.",
-      action: connection("Choose the TV playback user") });
+    items.push({ level: "warning", title: "Playback user setup is incomplete",
+      detail: "Choose a regular Jellyfin user when you're ready to set up viewing. You can build channels first.",
+      action: connection("Choose a playback user") });
   } else if (credential !== "verified non-admin") {
-    items.push({ level: "problem", title: "The TV playback sign-in isn't working",
-      detail: "The TV playback user couldn't be verified as a non-admin user, or Jellyfin didn't answer. Choose the TV playback user again, or check that Jellyfin is running.",
-      action: connection("Check the TV playback user") });
+    items.push({ level: "problem", title: "The playback user couldn't be verified",
+      detail: "Check that Jellyfin is running and the selected user is a regular user. You can select a new playback user in Settings.",
+      action: connection("Check the playback user") });
   }
   if (credential !== "not configured" && !status.jellyfinVersion) {
     items.push({ level: "warning", title: "Jellyfin didn't respond",
@@ -80,7 +80,7 @@ export function healthItems(status, { liveEnabled = false } = {}) {
 }
 
 export function healthHTML(items) {
-  if (!items.length) return `<h2>Health</h2><p class="health-ok">✓ Everything looks good. TV apps can play, the library is synced and every channel has at least 2 days scheduled.</p>`;
+  if (!items.length) return `<h2>Health</h2><p class="health-ok">✓ Everything looks good. The playback user is verified, the library is synced, and every channel has at least 2 days scheduled.</p>`;
   const problems = items.filter((i) => i.level === "problem").length;
   const summary = problems ? `${problems} ${problems === 1 ? "problem needs" : "problems need"} attention` : `${items.length} ${items.length === 1 ? "thing" : "things"} to check`;
   return `<h2>Health</h2><p class="meta">${h(summary)}</p>

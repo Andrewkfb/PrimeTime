@@ -1,8 +1,8 @@
-# Pulls both prebuilt images from GHCR (no local build, no repo checkout needed).
-# Update: docker compose pull && docker compose up -d
+# Pulls prebuilt images from GHCR without a local build or checkout.
+# Enable Jellyfin viewing with --profile jellyfin-live-tv.
 services:
   primetime:
-    image: ghcr.io/andrewkfb/primetime:${PRIMETIME_TAG:-latest}
+    image: ${PRIMETIME_IMAGE_PREFIX:-ghcr.io/andrewkfb}/primetime:${PRIMETIME_TAG:-latest}
     pull_policy: always
     platform: linux/amd64
     restart: unless-stopped
@@ -22,6 +22,7 @@ services:
       TWITCH_CLIENT_SECRET: ${TWITCH_CLIENT_SECRET:-}
       YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
       STREAMLINK_URL: http://streamlink:8080
+      PRIMETIME_LIVETV_ADAPTER_URL: ${PRIMETIME_LIVETV_ADAPTER_URL:-http://jellyfin-live-tv:8091}
     volumes:
       - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
     security_opt:
@@ -32,7 +33,7 @@ services:
     tmpfs:
       - /tmp:size=16m,mode=1777
   streamlink:
-    image: ghcr.io/andrewkfb/primetime-streamlink:${PRIMETIME_TAG:-latest}
+    image: ${PRIMETIME_IMAGE_PREFIX:-ghcr.io/andrewkfb}/primetime-streamlink:${PRIMETIME_TAG:-latest}
     pull_policy: always
     restart: unless-stopped
     security_opt:
@@ -42,3 +43,27 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+  jellyfin-live-tv:
+    profiles: [jellyfin-live-tv]
+    image: ${PRIMETIME_IMAGE_PREFIX:-ghcr.io/andrewkfb}/primetime-jellyfin-live-tv:${PRIMETIME_TAG:-latest}
+    pull_policy: always
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${PRIMETIME_BIND_IP:?Set the NAS LAN IP}:8091:8091"
+    environment:
+      PRIMETIME_URL: http://primetime:8090
+      PRIMETIME_PUBLIC_URL: http://${PRIMETIME_BIND_IP}:8090
+      LIVETV_PUBLIC_URL: http://${PRIMETIME_BIND_IP}:8091
+      LIVETV_TUNERS: ${LIVETV_TUNERS:-1}
+    depends_on:
+      - primetime
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    pids_limit: 128

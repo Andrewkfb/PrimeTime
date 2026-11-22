@@ -12,7 +12,7 @@ export function renderGuide(view, query) {
   let end = new Date(start.getTime() + HOURS * 3600_000);
 
   view.innerHTML = `
-    <div class="page-head"><h1>Guide</h1><span class="meta">Next 24 hours</span><span class="spacer"></span>
+    <div class="page-head"><h1>Guide</h1><span class="meta" id="guide-period">Next 24 hours</span><span class="spacer"></span>
       <select id="guide-filter" aria-label="Filter channels"></select>
       <button type="button" class="btn" id="back-to-now">Back to now</button></div>
     <div class="guide" id="guide"><p class="empty">Loading…</p></div>
@@ -33,7 +33,7 @@ export function renderGuide(view, query) {
     const run = ++state.loadRun;
     const nextStart = halfHour(new Date());
     const nextEnd = new Date(nextStart.getTime() + HOURS * 3600_000);
-    const params = { from: nextStart.toISOString(), to: nextEnd.toISOString() };
+    const params = { from: nextStart.toISOString(), to: nextEnd.toISOString(), includeTimeZone: "1" };
     if (state.filter === "favorites") params.favorites = "1";
     else if (state.filter !== "all") params.group = state.filter;
     try {
@@ -43,6 +43,7 @@ export function renderGuide(view, query) {
       start = nextStart;
       end = nextEnd;
       state.data = guide;
+      view.querySelector("#guide-period").textContent = guide.timeZone ? `Next 24 hours · ${guide.timeZone}` : "Next 24 hours";
       state.groups = channels.groups;
       renderFilter(channels);
       renderGrid(preserveScroll, shiftedMinutes);
@@ -73,12 +74,16 @@ export function renderGuide(view, query) {
     }
     const width = HOURS * 60 * PX_PER_MINUTE;
     const ticks = [];
+    const { timeZone } = state.data;
+    const dayFormat = new Intl.DateTimeFormat(undefined, { timeZone, weekday: "short", month: "short", day: "numeric" });
+    let previousDay;
     for (let t = start.getTime(); t < end.getTime(); t += 1800_000) {
       const date = new Date(t);
       const x = ((t - start.getTime()) / 60_000) * PX_PER_MINUTE;
-      const dayLabel = date.getHours() === 0 && date.getMinutes() === 0 || t === start.getTime()
-        ? `<span class="day">${date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</span>` : "";
-      ticks.push(`<div class="tick" style="left:${x}px">${dayLabel}${formatTime(date.toISOString())}</div>`);
+      const day = dayFormat.format(date);
+      const dayLabel = day !== previousDay ? `<span class="day">${h(day)}</span>` : "";
+      previousDay = day;
+      ticks.push(`<div class="tick" style="left:${x}px">${dayLabel}${h(formatTime(date, timeZone))}</div>`);
     }
     el.innerHTML = `
       <div class="guide-scroll" id="guide-scroll">
@@ -116,7 +121,7 @@ export function renderGuide(view, query) {
     const width = Math.max(2, ((e - s) / 60_000) * PX_PER_MINUTE - 2);
     const live = new Date(a.start).getTime() <= Date.now() && new Date(a.end).getTime() > Date.now();
     return `<button type="button" class="airing ${live ? "live" : ""} ${a.airingKind === "live" ? "creator-live" : ""}" style="left:${left}px;width:${width}px" data-airing="${a.id}" data-channel="${a.channelID}"
-      title="${h(a.title)}"><b>${h(a.title)}</b><span>${a.airingKind === "live" ? "Live now" : formatTime(a.start)}${a.subtitle && a.airingKind !== "live" ? " · " + h(a.subtitle) : ""}</span></button>`;
+      title="${h(a.title)}"><b>${h(a.title)}</b><span>${a.airingKind === "live" ? "Live now" : h(formatTime(a.start, state.data.timeZone))}${a.subtitle && a.airingKind !== "live" ? " · " + h(a.subtitle) : ""}</span></button>`;
   }
 
   function placeNowLine() {
@@ -143,7 +148,7 @@ export function renderGuide(view, query) {
     popover.innerHTML = `
       <div class="popover-head">${airing.imageURL ? `<img src="${h(airing.imageURL)}?h=160" alt="">` : ""}
         <div><b>${h(airing.title)}</b>${airing.subtitle ? `<div class="meta">${h(airing.subtitle)}</div>` : ""}
-        <div class="meta">${row.channel.number} ${h(row.channel.name)} · ${airing.airingKind === "live" ? "Live now" : `${formatTime(airing.start)}–${formatTime(airing.end)} · ${formatRuntime((new Date(airing.end) - new Date(airing.start)) * 10_000)}`}</div></div></div>
+        <div class="meta">${row.channel.number} ${h(row.channel.name)} · ${airing.airingKind === "live" ? "Live now" : `${h(formatTime(airing.start, state.data.timeZone))}–${h(formatTime(airing.end, state.data.timeZone))} · ${formatRuntime((new Date(airing.end) - new Date(airing.start)) * 10_000)}`}</div></div></div>
       ${airing.overview ? `<p class="clamp">${h(airing.overview)}</p>` : ""}
       <div class="actions"><a class="btn" href="#/channels/${channelID}">Edit channel</a>
         ${airing.itemID > 0 ? `<button type="button" class="btn" id="item-details">Item details</button>` : ""}</div>`;
@@ -172,7 +177,5 @@ export function renderGuide(view, query) {
 }
 
 function halfHour(date) {
-  const d = new Date(date);
-  d.setMinutes(d.getMinutes() < 30 ? 0 : 30, 0, 0);
-  return d;
+  return new Date(Math.floor(date.getTime() / 1800_000) * 1800_000);
 }

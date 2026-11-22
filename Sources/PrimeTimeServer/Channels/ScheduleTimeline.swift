@@ -9,6 +9,9 @@ struct ScheduleTimeline: ResponseCodable, Sendable {
         var title: String
         var subtitle: String?
         var kind: String
+        var itemID: Int
+        var mediaKind: String
+        var seriesTitle: String?
         var templateID: String?
         var slotID: String?
         var trimmed: Bool
@@ -66,7 +69,8 @@ extension PlayoutService {
         let airings = try GuideQueries(db: db, provider: nil).previewAirings(drafts, channelID: request.id ?? 0)
         let blocks = zip(drafts, airings).map { draft, airing in
             ScheduleTimeline.Block(start: airing.start, end: airing.end, title: airing.title,
-                subtitle: airing.subtitle, kind: draft.airingKind, templateID: draft.sourceTemplateID,
+                subtitle: airing.subtitle, kind: draft.airingKind, itemID: airing.itemID,
+                mediaKind: airing.kind, seriesTitle: airing.seriesTitle, templateID: draft.sourceTemplateID,
                 slotID: draft.sourceSlotID, trimmed: draft.outPoint != nil && !draft.loop,
                 loop: draft.loop, preserved: draft.preservedInPreview)
         }

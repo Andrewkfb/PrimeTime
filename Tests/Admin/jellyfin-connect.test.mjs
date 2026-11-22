@@ -1,4 +1,4 @@
-// Jellyfin connection UI: Library checklist forms, Settings panel and the api.js helpers they use.
+// Jellyfin connection UI: channel setup forms, Settings panel and the api.js helpers they use.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Element, load, plain, tick } from './fixture.mjs';
@@ -87,7 +87,7 @@ test('connect form is shown when nothing is connected', async () => {
   assert.match(root.all, /Jellyfin admin username/);
   assert.match(root.all, /Have an API key instead\?/);
   assert.match(root.all, /not localhost/);
-  assert.match(root.all, /password is not stored/);
+  assert.match(root.all, /password once.*discards it/);
   assert.doesNotMatch(root.all, /JELLYFIN_URL/);
   assert.ok(root.querySelector('[data-jf-status]').attrs['aria-live']);
 });
@@ -162,10 +162,10 @@ test('environment source shows read-only guidance and no forms', async () => {
   assert.match(root.all, /JELLYFIN_URL/);
 });
 
-test('environment source with a connection only mentions the steps still incomplete', async () => {
+test('environment source with a connection keeps playback guidance out of authoring', async () => {
   const { root } = await checklist({ source: 'environment', connected: true, credential: 'missing' });
   assert.equal(root.querySelector('form'), null);
-  assert.match(root.all, /JELLYFIN_PLAYBACK_TOKEN/);
+  assert.doesNotMatch(root.all, /JELLYFIN_PLAYBACK_TOKEN/);
   assert.doesNotMatch(root.all, /JELLYFIN_API_KEY/);
 });
 
@@ -175,61 +175,14 @@ const users = [
   { id: 'c', name: 'Kids', isAdministrator: false },
 ];
 
-test('playback step lists only non-admin users, preselects the saved one and posts the choice', async () => {
-  const { root, calls } = await checklist({ source: 'saved', url: 'http://j:8096', connected: true, credential: 'missing', users, viewerUserId: 'c' });
-  const select = root.querySelector('select');
-  assert.deepEqual(select.querySelectorAll('option').map(o => o.attrs.value), ['b', 'c']);
-  assert.doesNotMatch(select.all, /Admin/);
-  assert.equal(select.value, 'c');
-  assert.match(root.all, /leave empty if they have none/);
-  assert.match(root.all, /watch history/);
-  assert.equal(root.querySelector('[name="url"]'), null);
-  fill(root, { password: 'pw' });
-  const form = root.querySelector('form');
-  await form.fire('submit');
-  assert.deepEqual(plain(calls[0]), ['viewer', { userId: 'c', password: 'pw' }]);
-  assert.equal(root.querySelector('[name="password"]').value, '');
-  assert.equal(form.querySelector('button').attrs.type, 'submit');
-  assert.match(root.all, /Enable TV playback/);
-});
-
-test('playback step with only admin users explains how to create one and shows no form', async () => {
-  const { root } = await checklist({ source: 'saved', url: 'http://j:8096', connected: true, credential: 'missing', users: [users[0]] });
-  assert.equal(root.querySelector('form'), null);
-  assert.match(root.all, /Create a regular \(non-admin\) user in Jellyfin → Dashboard → Users, then reload this page\./);
-});
-
-test('user list failure is explained instead of breaking the checklist', async () => {
-  const { root } = await checklist({ source: 'saved', url: 'http://j:8096', connected: true, credential: 'missing' },
-    { jellyfinUsers: async () => { throw new Error('Not connected yet.'); } });
-  assert.match(root.all, /Couldn't load Jellyfin users: Not connected yet\./);
-  assert.equal(root.hidden, false);
-});
-
-test('a half-typed form is not replaced by the periodic refresh', async () => {
-  const timers = [], root = new Element();
-  const base = { library: async () => ({ sync: { lastSuccessAt: null } }), systemStatus: async () => ({ playbackCredential: 'not configured' }),
-    channels: async () => ({ channels: [] }), setup: async () => ({ tvConnected: false }), testConnection: async () => ({ ok: false }),
-    jellyfinConnection: async () => ({ source: 'none', url: null }) };
-  const renderSetup = load(['jellyfin-connect.js', 'setup.js'], { api: base, toast() {}, location: { origin: 'http://tv' }, Event, setTimeout: fn => timers.push(fn), clearTimeout() {} }, 'renderSetup');
-  renderSetup(root);
-  await tick(); await tick();
-  const form = root.querySelector('form');
-  fill(root, { url: 'http://j' });
-  await form.fire('input');
-  timers.at(-1)();
-  await tick(); await tick();
-  assert.equal(root.querySelector('form'), form);
-  assert.equal(root.querySelector('[name="url"]').value, 'http://j');
-});
-
 // MARK: Settings panel
 
-async function panel(info, { confirmAnswer = true } = {}) {
+async function panel(info, { confirmAnswer = true, listUsers = async () => ({ users }) } = {}) {
   const calls = [], el = new Element();
   const api = {
     jellyfinConnection: async () => info,
-    jellyfinUsers: async () => ({ users }),
+    jellyfinUsers: listUsers,
+    setViewer: async body => { calls.push(['viewer', body]); },
     disconnectJellyfin: async () => { calls.push('disconnect'); },
     connectJellyfin: async body => { calls.push(['connect', body]); },
     waitForServer: async () => { calls.push('wait'); },
@@ -252,7 +205,7 @@ test('settings panel for a saved connection offers change and disconnect', async
   assert.match(el.text, /Disconnect/);
   await disconnect.fire('click');
   assert.equal(confirms.length, 1);
-  assert.match(confirms[0], /TVs stop working/);
+  assert.match(confirms[0], /Sync and playback pause/);
   assert.deepEqual(calls, ['disconnect', 'wait']);
 });
 
@@ -269,18 +222,52 @@ test('Change connection reveals the connect form with the current address', asyn
   assert.equal(el.querySelector('[name="url"]').value, 'http://j:8096');
 });
 
-test('Change TV playback user lists only non-admin users', async () => {
-  const { el } = await panel({ source: 'saved', url: 'http://j', viewerUserId: 'b', viewerName: 'Living Room' });
+test('Settings lists only regular playback users, preselects the saved user and submits the new choice', async () => {
+  const { el, calls } = await panel({ source: 'saved', url: 'http://j', viewerUserId: 'c', viewerName: 'Kids' });
+  assert.match(el.text, /Watched and Favorited.*synced for Kids/);
   await el.querySelector('[data-jf-viewer]').fire('click');
-  await tick(); // the user list loads in the background
-  assert.deepEqual(el.querySelector('select').querySelectorAll('option').map(o => o.attrs.value), ['b', 'c']);
-  assert.equal(el.querySelector('select').value, 'b');
+  await tick();
+  const select = el.querySelector('select');
+  assert.deepEqual(select.querySelectorAll('option').map(o => o.attrs.value), ['b', 'c']);
+  assert.equal(select.value, 'c');
+  select.value = 'b';
+  fill(el, { password: 'pw' });
+  const form = el.querySelector('form');
+  assert.match(el.text, /Save playback user/);
+  await form.fire('submit');
+  assert.deepEqual(plain(calls[0]), ['viewer', { userId: 'b', password: 'pw' }]);
+  assert.equal(form.querySelector('[name="password"]').value, '');
+});
+
+test('Settings offers recovery when regular playback users are absent or fail to load', async () => {
+  let attempts = 0;
+  const listUsers = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('Could not reach Jellyfin.');
+    return { users: [users[0]] };
+  };
+  const { el } = await panel({ source: 'saved', url: 'http://j', viewerUserId: null }, { listUsers });
+  await el.querySelector('[data-jf-viewer]').fire('click');
+  await tick();
+  assert.match(el.text, /Select the playback user button to retry/);
+  await el.querySelector('[data-jf-viewer]').fire('click');
+  await tick();
+  assert.equal(el.querySelector('form'), null);
+  assert.match(el.text, /Create a regular \(non-admin\) user in Jellyfin → Dashboard → Users/);
+});
+
+test('rule identity copy names the watched/favorite source and handles environment-managed and missing users', () => {
+  const describe = load(['jellyfin-connect.js'], {}, 'playbackRuleSource');
+  assert.match(describe({ source: 'saved', viewerName: 'Living Room' }), /synced for Living Room/);
+  assert.match(describe({ source: 'environment', viewerUserId: 'id' }), /JELLYFIN_USER_ID/);
+  assert.match(describe({ source: 'environment' }), /sole Jellyfin user/);
+  assert.match(describe({ source: 'saved' }), /Choose a playback user/);
 });
 
 test('settings panel for environment configuration has no buttons or forms', async () => {
   const { el } = await panel({ source: 'environment', url: 'http://j:8096', apiKeySaved: true, viewerUserId: null, viewerName: null });
   assert.match(el.text, /Container environment variables/);
-  assert.match(el.text, /edit the container's variables/);
+  assert.match(el.text, /JELLYFIN_PLAYBACK_TOKEN/);
   assert.equal(el.querySelector('button'), null);
   assert.equal(el.querySelector('form'), null);
 });

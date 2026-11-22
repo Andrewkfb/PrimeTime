@@ -332,6 +332,63 @@ private func programs(_ airings: [AiringDraft]) -> [AiringDraft] { airings.filte
     #expect(next.map { $0.string("airing_kind")! } == ["program", "filler", "program"])
 }
 
+@Test func cosmeticChannelSavesPreserveRandomStartPlayout() async throws {
+    let (db, _, services, clock) = try await playoutFixture()
+    let store = ChannelStore(db: db)
+    let group = try store.createGroup(name: "Favorite movies")
+    var programming = ChannelProgramming()
+    programming.randomStart = true
+    programming.filler.folder = "/media/Videos/Course"
+    programming.filler.clips = 2
+    let movie = try itemID(db, "m1")
+    let episode = try itemID(db, "e1")
+    let video = try itemID(db, "vr")
+    let draft = ChannelDraft(name: "Film night", number: 101, entries: [
+        .init(kind: .movie, refID: movie), .init(kind: .episode, refID: episode), .init(kind: .video, refID: video),
+    ], programming: programming)
+    let id = try store.create(draft, now: "test")
+    try await services.playout.rebuild(channelID: id)
+    let before = try db.query("SELECT * FROM airings WHERE channel_id = ? ORDER BY start", id)
+    let current = try #require(before.first { $0.string("airing_kind") == "program" && ($0.int("start") ?? 0) > Int(clock.now.timeIntervalSince1970) })
+    let currentStart = try #require(current.int("start"))
+    clock.advance(Double(currentStart + 1) - clock.now.timeIntervalSince1970)
+    let committed = before.filter { $0.string("guide_group") == current.string("guide_group") }
+    #expect(committed.map { $0.string("airing_kind") } == ["program", "filler", "filler"])
+    let nextStart = try #require(committed.last?.int("end"))
+
+    let encoder = JSONEncoder()
+    try await Application(router: makeRouter(services: services)).test(.router) { client in
+        var edited = draft
+        edited.name = "Weekend films"
+        edited.number = 201
+        edited.logoURL = "https://example.com/logo.png"
+        edited.favorite = true
+        edited.groupIDs = [group.id]
+        try await client.execute(uri: "/api/channels/\(id)", method: .put, body: ByteBuffer(data: try encoder.encode(edited))) { response in
+            #expect(response.status == .ok)
+        }
+        #expect(try store.draft(id: id) == edited)
+        let after = try db.query("SELECT * FROM airings WHERE channel_id = ? ORDER BY start", id)
+        let sameRows = after.map { $0.int("id") } == before.map { $0.int("id") }
+        let sameSchedule = after.map(PlayoutService.draft) == before.map(PlayoutService.draft)
+        #expect(sameRows)
+        #expect(sameSchedule)
+
+        edited.entries = [.init(kind: .movie, refID: movie)]
+        edited.programming.filler.clips = 1
+        try await client.execute(uri: "/api/channels/\(id)", method: .put, body: ByteBuffer(data: try encoder.encode(edited))) { response in
+            #expect(response.status == .ok)
+        }
+        let kept = try db.query("SELECT * FROM airings WHERE channel_id = ? AND start >= ? AND start < ? ORDER BY start", id, currentStart, nextStart)
+        #expect(kept.map { $0.int("id") } == committed.map { $0.int("id") })
+        #expect(kept.map(PlayoutService.draft) == committed.map(PlayoutService.draft))
+        let rebuilt = try db.query("SELECT * FROM airings WHERE channel_id = ? AND start >= ? ORDER BY start LIMIT 3", id, nextStart)
+        #expect(rebuilt.map { $0.string("airing_kind") } == ["program", "filler", "program"])
+        #expect(rebuilt.first?.int("start") == nextStart)
+        #expect(rebuilt.first?.int("item_id") == movie)
+    }
+}
+
 @Test func datedOverridesValidateAndOldProgrammingStillDecodes() throws {
     #expect(try JSONDecoder().decode(ChannelProgramming.self, from: Data("{}".utf8)).overrides.isEmpty)
     for good in ["2026-10-25", "2028-02-29", "2026-11-01"] { #expect(ChannelProgramming.validDate(good)) }

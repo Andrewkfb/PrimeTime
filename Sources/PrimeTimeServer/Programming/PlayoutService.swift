@@ -1,7 +1,7 @@
 import Foundation
 import PrimeTimeCore
 
-/// Owns the `airings` table. Saving a channel rebuilds it from the end of the current airing; a sync
+/// Owns the `airings` table. Saving changed programming rebuilds after the current airing and its break; a sync
 /// or the nightly job rebuilds only channels whose program list changed and extends the rest.
 actor PlayoutService {
     let db: Database
@@ -41,29 +41,51 @@ actor PlayoutService {
 
     // MARK: Rebuilding
 
+    func saveChannel(id: Int, draft: ChannelDraft, updatedAt: String) throws {
+        let store = ChannelStore(db: db)
+        try db.transaction {
+            let previousOverrides = try store.draft(id: id)?.programming.overrides
+            let saved = try store.update(id: id, draft, now: updatedAt)
+            let engine = try ScheduleEngine.load(channelID: id, draft: saved, db: db, calendar: calendar)
+            let fingerprint = engine.fingerprint
+            guard try storedFingerprint(channelID: id) != fingerprint else { return }
+            try replaceFutureAirings(channelID: id, engine: engine, fingerprint: fingerprint,
+                                     resetStart: previousOverrides == saved.programming.overrides)
+        }
+    }
+
     /// Replaces everything after the current airing. The current airing keeps playing.
     func rebuild(channelID: Int, context: ExpansionContext? = nil, resetStart: Bool = true) throws {
         guard let engine = try channelEngine(channelID, context: context) else { return }
-        let now = nowSeconds
         try db.transaction {
-            let current = try db.query("SELECT * FROM airings WHERE channel_id = ? AND start <= ? AND end > ? ORDER BY start DESC LIMIT 1", channelID, now, now).first.map(Self.draft)
-            let state = current?.cursor.flatMap { try? JSONDecoder().decode(ScheduleEngine.State.self, from: Data($0.utf8)) }
-            let preserve = current?.airingKind == "offAir" ? now : max(now, (state?.commitThrough ?? 0) - 1)
-            if current?.airingKind == "offAir" {
-                try db.run("UPDATE airings SET end = ? WHERE channel_id = ? AND start <= ? AND end > ?", now, channelID, now, now)
-            }
-            try db.run("DELETE FROM airings WHERE channel_id = ? AND start > ?", channelID, preserve)
-            let resume = try lastAiring(channelID: channelID)
-            let start = max(resume?.end ?? 0, PlayoutBuilder.halfHour(before: now))
-            try insert(engine.build(from: start, until: now + PlayoutBuilder.horizon, resume: resume, resetStart: resetStart), channelID: channelID)
-            try db.run("UPDATE channels SET program_hash = ? WHERE id = ?", engine.fingerprint, channelID)
+            try replaceFutureAirings(channelID: channelID, engine: engine, fingerprint: engine.fingerprint, resetStart: resetStart)
         }
+    }
+
+    /// The caller holds the database transaction for this replacement.
+    private func replaceFutureAirings(channelID: Int, engine: ScheduleEngine, fingerprint: String, resetStart: Bool) throws {
+        let now = nowSeconds
+        let current = try db.query("SELECT * FROM airings WHERE channel_id = ? AND start <= ? AND end > ? ORDER BY start DESC LIMIT 1", channelID, now, now).first.map(Self.draft)
+        let state = current?.cursor.flatMap { try? JSONDecoder().decode(ScheduleEngine.State.self, from: Data($0.utf8)) }
+        let preserve = current?.airingKind == "offAir" ? now : max(now, (state?.commitThrough ?? 0) - 1)
+        if current?.airingKind == "offAir" {
+            try db.run("UPDATE airings SET end = ? WHERE channel_id = ? AND start <= ? AND end > ?", now, channelID, now, now)
+        }
+        try db.run("DELETE FROM airings WHERE channel_id = ? AND start > ?", channelID, preserve)
+        let resume = try lastAiring(channelID: channelID)
+        let start = max(resume?.end ?? 0, PlayoutBuilder.halfHour(before: now))
+        try insert(engine.build(from: start, until: now + PlayoutBuilder.horizon, resume: resume, resetStart: resetStart), channelID: channelID)
+        try db.run("UPDATE channels SET program_hash = ? WHERE id = ?", fingerprint, channelID)
+    }
+
+    private func storedFingerprint(channelID: Int) throws -> String? {
+        try db.query("SELECT program_hash FROM channels WHERE id = ?", channelID).first?.string("program_hash")
     }
 
     /// Extends the playout to the 7-day horizon, or rebuilds it when the program list changed.
     func refresh(channelID: Int, context: ExpansionContext? = nil) throws {
         guard let engine = try channelEngine(channelID, context: context) else { return }
-        let stored = try db.query("SELECT program_hash FROM channels WHERE id = ?", channelID).first?.string("program_hash")
+        let stored = try storedFingerprint(channelID: channelID)
         let now = nowSeconds
         guard stored == engine.fingerprint, let last = try lastAiring(channelID: channelID), last.end > now else {
             try rebuild(channelID: channelID, context: context)
