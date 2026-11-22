@@ -281,7 +281,7 @@ def ffmpeg_args(config, clip, source, audio, timestamp):
     args = [config.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
             "-filter_threads", "1"]
     if source:
-        args += ["-readrate", "1", "-rw_timeout", "8000000", "-protocol_whitelist", "http,tcp,crypto"]
+        args += ["-re", "-rw_timeout", "8000000", "-protocol_whitelist", "http,tcp,crypto"]
         if not clip.live:
             args += ["-ss", str(clip.offset)]
         args += ["-i", source]
