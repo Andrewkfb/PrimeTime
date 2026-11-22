@@ -124,7 +124,7 @@ jobs:
           assert viewing["adapter"] == "reachable"
           assert viewing["tunerCount"] == 1 and viewing["channelCount"] == 0
           guide = json.loads(get(tuner + "/"))["xmltv"]
-          assert guide == server + "/api/guide.xml?days=7"
+          assert guide == server + "/api/guide.xml", guide
           assert ElementTree.fromstring(get(guide)).tag == "tv"
           PY
       - uses: docker/login-action@v3
