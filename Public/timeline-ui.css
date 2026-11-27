@@ -1,4 +1,35 @@
-.schedule-timeline h3 { margin: 0; }
+.ch-preview {
+  width: min(50rem, calc(100% - 24px));
+  max-height: 86dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.ch-preview::backdrop { background: rgb(0 0 0 / 55%); }
+.ch-preview-header, .ch-preview-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.ch-preview-header { align-items: center; margin-bottom: 12px; }
+.ch-preview-header h2, .timeline-heading h3 { margin: 0; }
+.ch-preview-controls { align-items: flex-end; }
+.ch-preview-meta { margin: 12px 0; }
+.ch-preview .upnext-list .time { width: auto; }
+.ch-preview .upnext-list .t b { white-space: normal; }
+.ch-preview .upnext-list .t button { align-self: flex-start; margin-top: 4px; }
+.ch-preview .upnext-list .ch-block {
+  display: block;
+  margin: 6px 0;
+  padding: 6px 10px;
+  border: 0;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2);
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+.ch-preview .ch-block ol { padding: 0; margin: 0; list-style: none; }
+.ch-preview .ch-block li:last-child { border-bottom: 0; }
 .timeline-heading { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; margin: 16px 0 8px; }
 .timeline-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; padding: 10px 0; }
 .timeline-canvas { min-width: 1100px; padding: 0 38px; }

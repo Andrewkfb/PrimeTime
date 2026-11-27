@@ -11,6 +11,7 @@ enum JellyfinError: Error, CustomStringConvertible {
     /// Parameter names only: Jellyfin echoes the offending values, which can include credentials or paths.
     case rejected(status: Int, endpoint: String, parameters: [String])
     case userRequired(count: Int)
+    case playbackUserRequired
 
     var description: String {
         switch self {
@@ -23,6 +24,8 @@ enum JellyfinError: Error, CustomStringConvertible {
                         ? " Check the Jellyfin user setting: it must be the user's ID, not their username." : ""))
         case .userRequired(let count):
             "Jellyfin has \(count) users. Set JELLYFIN_USER_ID to the user whose watch state PrimeTime reads."
+        case .playbackUserRequired:
+            "Choose a playback user in PrimeTime's Jellyfin connection settings first."
         }
     }
 }
@@ -51,12 +54,15 @@ struct JellyfinClient: LibraryProvider {
 
     let configuration: JellyfinConfiguration
     let transport: Transport
+    /// Web setup can sync the catalog before any Jellyfin user's data is selected.
+    let readsMetadataOnly: Bool
     private let userCache = UserCache()
     private let playbackAccess = PlaybackAccess()
 
-    init(configuration: JellyfinConfiguration, transport: Transport? = nil) {
+    init(configuration: JellyfinConfiguration, source: JellyfinSource = .environment, transport: Transport? = nil) {
         self.configuration = configuration
         self.transport = transport ?? Self.defaultTransport()
+        self.readsMetadataOnly = source == .saved && configuration.userID == nil
     }
 
     /// The real network transport: short timeouts and no redirects, so credentials can't be forwarded.
@@ -116,6 +122,7 @@ struct JellyfinClient: LibraryProvider {
     }
 
     func userID() async throws -> String {
+        guard !readsMetadataOnly else { throw JellyfinError.playbackUserRequired }
         if let id = configuration.userID { return id }
         if let id = await userCache.userID { return id }
         let users = try await get([JellyfinUser].self, "Users")
@@ -127,7 +134,11 @@ struct JellyfinClient: LibraryProvider {
     /// Fetches every page of an `/Items` query.
     private func allItems(_ query: [String: String], fields: String = Self.fields) async throws -> [JellyfinItem] {
         var query = query
-        query["userId"] = try await userID()
+        if readsMetadataOnly {
+            query["enableUserData"] = "false"
+        } else {
+            query["userId"] = try await userID()
+        }
         query["fields"] = fields
         query["enableImageTypes"] = "Primary"
         query["imageTypeLimit"] = "1"
@@ -173,6 +184,7 @@ struct JellyfinClient: LibraryProvider {
     }
 
     func userData(ids: [String]) async throws -> [ProviderUserDataChange] {
+        guard !readsMetadataOnly else { return [] }
         var result: [ProviderUserDataChange] = []
         for start in stride(from: 0, to: ids.count, by: Self.pageSize) {
             let batch = ids[start..<min(start + Self.pageSize, ids.count)]
@@ -275,6 +287,7 @@ struct JellyfinClient: LibraryProvider {
     }
 
     func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws {
+        guard !readsMetadataOnly else { throw JellyfinError.playbackUserRequired }
         let path: String
         switch event.kind {
         case .started: path = "Sessions/Playing"
@@ -349,6 +362,9 @@ struct JellyfinClient: LibraryProvider {
     }
 
     func collectionPublishingInfo() async throws -> CollectionPublishingInfo {
+        guard !readsMetadataOnly else {
+            throw PublicationError(JellyfinError.playbackUserRequired.description)
+        }
         struct Info: Decodable { var Id: String; var Version: String }
         let info = try await get(Info.self, "System/Info/Public")
         // Conservative compatibility policy: only movie/series shelves on known server families.

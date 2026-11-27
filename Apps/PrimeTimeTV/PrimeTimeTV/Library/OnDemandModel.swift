@@ -16,13 +16,16 @@ final class OnDemandModel {
     let player = AVPlayer()
     @ObservationIgnored private(set) lazy var tracks = PlaybackTracks(player: player)
     var onFinished: (() -> Void)?
+    var onProgramEnded: (() -> Bool)?
 
     private var api: APIClient?
     private var queue: [OnDemandItem] = []
     private var policy = AppleTVSettings.AutoPlay.next
     private var sessionID: String?
     private var observers: [Any] = []
+    private var playbackRun = 0
     @ObservationIgnored private var progressTask: Task<Void, Never>?
+    @ObservationIgnored private var reportTask: Task<Void, Never>?
 
     init() {
         _ = tracks
@@ -30,8 +33,9 @@ final class OnDemandModel {
                                                                   object: nil, queue: .main) { [weak self] note in
             let id = (note.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
-                guard let self, id == self.player.currentItem.map(ObjectIdentifier.init) else { return }
-                Task { await self.ended() }
+                guard let self, let id, id == self.player.currentItem.map(ObjectIdentifier.init) else { return }
+                let run = self.playbackRun
+                Task { await self.ended(item: id, run: run) }
             }
         })
     }
@@ -83,22 +87,26 @@ final class OnDemandModel {
     func start(_ selected: OnDemandItem, fromBeginning: Bool = false, shuffled: Bool = false,
                settings: AppleTVSettings) async -> Bool {
         guard let api else { return false }
+        playbackRun += 1
+        let run = playbackRun
         do {
             let context = try await api.onDemandDetail(selected)
+            guard run == playbackRun else { return false }
             guard let plan = OnDemandPlaybackPlan(context: context, parent: detail, settings: settings, shuffled: shuffled) else { return false }
             let playable = try await api.onDemandDetail(plan.first)
-            guard playable.streamURL != nil else { return false }
+            guard run == playbackRun, playable.streamURL != nil else { return false }
             policy = plan.autoPlay
             queue = plan.remaining
-            await play(playable, fromBeginning: fromBeginning)
-            return true
-        } catch { self.error = error.localizedDescription; return false }
+            return await play(playable, fromBeginning: fromBeginning, run: run)
+        } catch {
+            if run == playbackRun { self.error = error.localizedDescription }
+            return false
+        }
     }
 
-    private func play(_ detail: OnDemandDetail, fromBeginning: Bool) async {
-        guard let api, let address = detail.streamURL, let url = URL(string: address) else { return }
-        await stop(ended: false)
-        sessionID = UUID().uuidString
+    private func play(_ detail: OnDemandDetail, fromBeginning: Bool, run: Int) async -> Bool {
+        guard let address = detail.streamURL, let url = URL(string: address) else { return false }
+        clearPlayback(ended: false)
         playing = detail
         upNext = queue.first
         showNextPrompt = false
@@ -106,13 +114,11 @@ final class OnDemandModel {
         player.replaceCurrentItem(with: AVPlayerItem(url: url))
         let seconds = fromBeginning ? 0 : Double(detail.item.positionTicks) / 10_000_000
         if seconds > 0 { await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) }
+        guard run == playbackRun else { return false }
+        sessionID = UUID().uuidString
         positionSeconds = seconds
         player.play()
-        do {
-            try await api.onDemandPlayback(itemID: detail.item.id,
-                event: .init(kind: .started, positionTicks: Int64(seconds * 10_000_000), sessionID: sessionID))
-            error = nil
-        } catch { self.error = "Couldn't save watch progress: \(error.localizedDescription)" }
+        _ = enqueueReport(.started, positionTicks: Int64(seconds * 10_000_000))
         progressTask = Task { [weak self] in
             var elapsed = 0
             while !Task.isCancelled {
@@ -124,24 +130,41 @@ final class OnDemandModel {
                 if elapsed % 10 == 0 { await self.report(.progress) }
             }
         }
+        return true
     }
 
-    private func report(_ kind: OnDemandPlaybackEvent.Kind, ended: Bool = false) async {
-        guard let api, let playing else { return }
-        let position = ended ? playing.item.runtimeTicks ?? 0 : Int64(max(0, player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0) * 10_000_000)
-        do {
-            try await api.onDemandPlayback(itemID: playing.item.id,
-                event: .init(kind: kind, positionTicks: position, paused: paused, ended: ended, sessionID: sessionID))
-            error = nil
-        } catch { self.error = "Couldn't save watch progress: \(error.localizedDescription)" }
+    private func report(_ kind: OnDemandPlaybackEvent.Kind) async {
+        await enqueueReport(kind)?.value
     }
 
-    private func ended() async {
-        await report(.stopped, ended: true)
-        progressTask?.cancel()
-        playing = nil
-        sessionID = nil
-        player.replaceCurrentItem(with: nil)
+    private func enqueueReport(_ kind: OnDemandPlaybackEvent.Kind, ended: Bool = false,
+                               positionTicks: Int64? = nil) -> Task<Void, Never>? {
+        guard let api, let playing, let sessionID else { return nil }
+        let seconds = player.currentTime().seconds
+        let position = positionTicks ?? (ended ? playing.item.runtimeTicks ?? 0 : Int64(max(0, seconds.isFinite ? seconds : 0) * 10_000_000))
+        let event = OnDemandPlaybackEvent(kind: kind, positionTicks: position, paused: paused, ended: ended, sessionID: sessionID)
+        let itemID = playing.item.id
+        let run = playbackRun
+        let previous = reportTask
+        let task = Task { [weak self] in
+            await previous?.value
+            do {
+                try await api.onDemandPlayback(itemID: itemID, event: event)
+                if self?.playbackRun == run { self?.error = nil }
+            } catch {
+                if self?.playbackRun == run { self?.error = "Couldn't save watch progress: \(error.localizedDescription)" }
+            }
+        }
+        reportTask = task
+        return task
+    }
+
+    private func ended(item: ObjectIdentifier, run: Int) async {
+        guard run == playbackRun, player.currentItem.map(ObjectIdentifier.init) == item else { return }
+        let report = clearPlayback(ended: true)
+        if onProgramEnded?() == true { return }
+        await report?.value
+        guard run == playbackRun else { return }
         guard !queue.isEmpty else { onFinished?(); return }
         switch policy {
         case .next: await playNext()
@@ -152,19 +175,37 @@ final class OnDemandModel {
 
     func playNext() async {
         guard let api, !queue.isEmpty else { return }
+        playbackRun += 1
+        let run = playbackRun
         let next = queue.removeFirst()
-        do { await play(try await api.onDemandDetail(next), fromBeginning: false) }
-        catch { self.error = error.localizedDescription }
+        do {
+            let detail = try await api.onDemandDetail(next)
+            guard run == playbackRun else { return }
+            _ = await play(detail, fromBeginning: false, run: run)
+        } catch {
+            if run == playbackRun { self.error = error.localizedDescription }
+        }
     }
 
-    func stop(ended: Bool) async {
+    func stop() {
+        playbackRun += 1
+        queue.removeAll()
+        upNext = nil
+        showNextPrompt = false
+        clearPlayback(ended: false)
+    }
+
+    @discardableResult private func clearPlayback(ended: Bool) -> Task<Void, Never>? {
         progressTask?.cancel()
-        if playing != nil { await report(.stopped, ended: ended) }
+        progressTask = nil
+        let report = enqueueReport(.stopped, ended: ended)
         player.pause()
         player.replaceCurrentItem(with: nil)
         playing = nil
+        sessionID = nil
         paused = false
         positionSeconds = 0
+        return report
     }
 
     func togglePause() {

@@ -4,14 +4,16 @@ package com.andrewkfb.primetime
 import android.app.Application
 import android.view.KeyEvent
 import android.content.Intent
+import android.os.SystemClock
 import androidx.media3.session.MediaSession
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.andrewkfb.primetime.core.*
 import kotlinx.coroutines.*
+import kotlin.time.Duration
 
-enum class Screen { CONNECT, LIVE, GUIDE, LIBRARY, DETAIL, SETTINGS, DEMAND }
+enum class Screen { CONNECT, LIVE, GUIDE, LIBRARY, DETAIL, SETTINGS, DEMAND, SLEEPING }
 class AppModel(application: Application) : AndroidViewModel(application) {
     private val preferences = application.getSharedPreferences("primetime", 0)
     val playback = PlaybackController(application, viewModelScope)
@@ -32,6 +34,14 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     var banner by mutableStateOf(false)
     var keypad by mutableStateOf(false)
     var tracksPicker by mutableStateOf(false)
+    var sleepTimerPicker by mutableStateOf(false)
+    private var sleepDeadline by mutableStateOf<Long?>(null)
+    var sleepAtProgramEnd by mutableStateOf(false); private set
+    val sleepTimerActive: Boolean get() = sleepDeadline != null || sleepAtProgramEnd
+    val sleepTimerEndsAt: Long?
+        get() = sleepDeadline?.let { System.currentTimeMillis() + it - SystemClock.elapsedRealtime() }
+    val canSleepAtProgramEnd: Boolean get() = if (screen == Screen.DEMAND) playback.onDemand != null
+        else playback.hasScheduledProgram && playback.ready
     var digits by mutableStateOf("")
     var guideJump by mutableIntStateOf(0)
     var holdHint by mutableStateOf(false)
@@ -40,6 +50,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private var jumped = false
     private var lastChannel: Channel? = null
     private var bannerTask: Job? = null
+    private var sleepTimerTask: Job? = null
     private var digitsTask: Job? = null
     private var holdTask: Job? = null
     private var backgrounded = false
@@ -62,6 +73,9 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     init {
         playback.onChanged = { showBanner() }
         playback.onFinished = { navigate(Screen.DETAIL) }
+        playback.onProgramEnded = {
+            if (sleepAtProgramEnd) { stopForSleepTimer(); true } else false
+        }
         if (address.isNotEmpty()) connect()
         viewModelScope.launch {
             while (isActive) { delay(60_000); if (api != null && !backgrounded) refresh() }
@@ -72,6 +86,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         catch (failure: Exception) { error = failure.message?.takeUnless { "://" in it } ?: "The request failed. Try again." }
     }
     fun connect() {
+        setSleepTimer(null)
         cancelLibraryRequests(); playback.stop()
         val token = ++connectionRun
         connecting = true; error = null
@@ -109,6 +124,52 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         bannerTask = viewModelScope.launch { delay(settings.bannerSeconds * 1000L); banner = false }
     }
     fun pinBanner() { bannerTask?.cancel(); banner = true }
+
+    fun setSleepTimer(duration: Duration?) {
+        sleepTimerPicker = false
+        sleepTimerTask?.cancel()
+        sleepTimerTask = null
+        sleepAtProgramEnd = false
+        playback.stopsAfterProgram = false
+        sleepDeadline = duration?.let { SystemClock.elapsedRealtime() + it.inWholeMilliseconds }
+        if (duration != null) {
+            sleepTimerTask = viewModelScope.launch {
+                delay(duration.inWholeMilliseconds)
+                expireSleepTimerIfDue()
+            }
+        }
+    }
+
+    fun setSleepTimerAtProgramEnd() {
+        if (!canSleepAtProgramEnd) return
+        setSleepTimer(null)
+        sleepAtProgramEnd = true
+        playback.stopsAfterProgram = true
+    }
+
+    private fun expireSleepTimerIfDue() {
+        val deadline = sleepDeadline ?: return
+        if (SystemClock.elapsedRealtime() < deadline) return
+        stopForSleepTimer()
+    }
+
+    private fun stopForSleepTimer() {
+        screen = Screen.SLEEPING
+        cancelLibraryRequests()
+        bannerTask?.cancel()
+        digitsTask?.cancel()
+        holdTask?.cancel()
+        holdHint = false
+        banner = false
+        tracksPicker = false
+        keypad = false
+        digits = ""
+        error = null
+        transition.hide()
+        playback.stop()
+        setSleepTimer(null)
+    }
+
     fun navigate(destination: Screen) {
         cancelLibraryRequests()
         if (screen == Screen.DEMAND && destination != Screen.DEMAND) {
@@ -119,6 +180,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         if (destination == Screen.LIBRARY) launch { home = api!!.home() }
     }
     fun back(): Boolean {
+        if (sleepTimerPicker) { sleepTimerPicker = false; return true }
         if (tracksPicker) { tracksPicker = false; return true }
         if (keypad) { keypad = false; digits = ""; return true }
         cancelLibraryRequests()
@@ -127,6 +189,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             Screen.LIVE -> { screen = Screen.GUIDE; banner = false; refreshGuide() }
             Screen.DEMAND -> navigate(Screen.DETAIL)
             Screen.DETAIL -> navigate(Screen.LIBRARY)
+            Screen.SLEEPING -> navigate(Screen.GUIDE)
             else -> if (playback.channel != null) screen = Screen.LIVE else if (screen != Screen.GUIDE) navigate(Screen.GUIDE) else return false
         }
         return true
@@ -198,10 +261,16 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     fun saveSettings(updated: TVSettings) = launch { settings = api!!.saveSettings(updated); transition.configure(api!!, settings) }
     fun setMotion(value: Boolean) { reduceMotion = value; preferences.edit().putBoolean("reduceMotion", value).apply() }
     fun disconnect() {
+        setSleepTimer(null)
         cancelLibraryRequests(); connectionRun++; guideRun++; playback.stop(); transition.hide()
         api = null; connecting = false; detail = null; home = LibraryHome(emptyList()); guideSelection = null; screen = Screen.CONNECT
     }
-    fun foreground() { backgrounded = false; playback.foreground(); if (api != null) refresh() }
+    fun foreground() {
+        backgrounded = false
+        expireSleepTimerIfDue()
+        playback.foreground()
+        if (api != null) refresh()
+    }
     fun background() { cancelLibraryRequests(); backgrounded = true; playback.background(); transition.hide() }
     fun refresh() = launch {
         channels = api!!.channels(); settings = api!!.settings(); transition.configure(api!!, settings)
@@ -223,7 +292,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     fun key(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (error != null) return false
-        if (tracksPicker) return false
+        if (tracksPicker || sleepTimerPicker || screen == Screen.SLEEPING) return false
         if (code == KeyEvent.KEYCODE_BACK) return false // Activity's Back dispatcher owns Back.
         if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && screen != Screen.CONNECT) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) typeDigit(code - KeyEvent.KEYCODE_0)

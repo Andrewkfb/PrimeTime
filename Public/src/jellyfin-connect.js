@@ -1,4 +1,4 @@
-// Shared Jellyfin connection UI: the connect form, the TV playback user form and the Settings panel.
+// Shared Jellyfin connection UI: the connect form, the playback user form and the Settings panel.
 // Secrets are only ever read from the form, sent once and cleared; they are never stored in the page,
 // the URL, web storage or the console.
 import { api } from "./api.js";
@@ -42,7 +42,7 @@ export function renderConnectForm(container, { url = "", onInput, onDone } = {})
       <input name="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
     <label class="field"><span>Admin password</span>
       <input name="password" type="password" autocomplete="new-password"></label>
-    <p class="meta">PrimeTime uses the password once to create its own API key. The password is not stored, and TVs never use this administrator account.</p>
+    <p class="meta">PrimeTime uses the password once to create its own API key, then discards it. Playback uses a separate regular Jellyfin user.</p>
     <details><summary>Have an API key instead?</summary>
       <label class="field"><span>API key</span>
         <input name="apiKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
@@ -71,20 +71,32 @@ export function renderConnectForm(container, { url = "", onInput, onDone } = {})
 
 export const viewerUsers = (users) => (users || []).filter((user) => !user.isAdministrator);
 
+export function playbackRuleSource(info) {
+  if (info?.viewerName) return `Watched and Favorited conditions use the Jellyfin watch history and favorites synced for ${info.viewerName}.`;
+  if (info?.source === "environment") {
+    return info.viewerUserId
+      ? "Watched and Favorited conditions use the Jellyfin data synced for the user set by JELLYFIN_USER_ID."
+      : "Watched and Favorited conditions use the sole Jellyfin user's synced data when your server has one user. Set JELLYFIN_USER_ID to choose an account on a server with multiple users.";
+  }
+  if (info?.viewerUserId) return "Watched and Favorited conditions use the synced data for the selected Jellyfin playback user.";
+  if (info) return "Choose a playback user in Settings → Library and Jellyfin to sync Jellyfin watch history and favorites for these conditions.";
+  return "Check Settings → Library and Jellyfin for the playback user whose synced watch history and favorites drive these conditions.";
+}
+
 export function renderViewerForm(container, { users, viewerUserId = null, onInput, onDone } = {}) {
   const choices = viewerUsers(users);
-  const explanation = `<p class="meta">Choose a regular (non-administrator) Jellyfin user. TVs sign in as this user to play videos, and PrimeTime reads this user's watch history and favorites. Administrators aren't listed.</p>`;
+  const explanation = `<p class="meta">Choose a regular (non-administrator) Jellyfin user for playback. Smart Rules use the watch history and favorites synced for this account.</p>`;
   if (!choices.length) {
     container.innerHTML = `${explanation}<p class="meta">Create a regular (non-admin) user in Jellyfin → Dashboard → Users, then reload this page.</p>`;
     return;
   }
   container.innerHTML = `${explanation}<form class="jf-form" novalidate>
-    <label class="field"><span>TV viewing user</span>
+    <label class="field"><span>Playback user</span>
       <select name="userId">${choices.map((user) => `<option value="${h(user.id)}"${user.id === viewerUserId ? " selected" : ""}>${h(user.name)}</option>`).join("")}</select></label>
     <label class="field"><span>Password</span>
       <input name="password" type="password" autocomplete="new-password">
-      <small class="meta">This viewing user's Jellyfin password (not the administrator's); leave empty if they have none.</small></label>
-    <div><button type="submit" class="btn primary">Enable TV playback</button></div>
+      <small class="meta">Enter this user's Jellyfin password, or leave it empty if they have none.</small></label>
+    <div><button type="submit" class="btn primary">Save playback user</button></div>
     <p class="jf-message" role="status" aria-live="polite" data-jf-status></p></form>`;
   const form = container.querySelector("form"), status = container.querySelector("[data-jf-status]");
   const field = (name) => form.querySelector(`[name="${name}"]`);
@@ -95,7 +107,7 @@ export function renderViewerForm(container, { users, viewerUserId = null, onInpu
     const body = { userId: field("userId").value, password: field("password").value };
     field("password").value = "";
     await run(form, status, {
-      progress: "Enabling TV playback… PrimeTime is restarting its connection", success: "TV playback is enabled.", onDone,
+      progress: "Saving playback user… PrimeTime is restarting its connection", success: "Playback user saved.", onDone,
       request: () => api.setViewer(body),
     });
   });
@@ -114,32 +126,44 @@ export async function renderConnectionPanel(el, isDisposed = () => false) {
     <dt>Source</dt><dd>${h(sourceLabel)}</dd>
     <dt>Address</dt><dd>${info.url ? h(info.url) : "Not set"}</dd>
     <dt>Library access</dt><dd>${{ saved: "Saved API key (no administrator password is stored)", environment: "API key from JELLYFIN_API_KEY" }[info.source] || "Not set"}</dd>
-    <dt>TV viewing user</dt><dd>${info.viewerName ? `${h(info.viewerName)} <span class="meta">· TVs play as this user; their watch history is read</span>` : "Not set"}</dd></dl>
-    ${environment ? `<p class="meta">This connection is set by the container's environment variables. To change it, edit the container's variables and restart it.</p>` : `
+    <dt>Playback user</dt><dd>${info.viewerName ? h(info.viewerName) : info.viewerUserId ? "Configured" : "Not set"}</dd></dl>
+    <p class="meta">${h(playbackRuleSource(info))}</p>
+    ${environment ? `<p class="meta">This connection is set by the container's environment variables. For playback, set <code>JELLYFIN_PLAYBACK_TOKEN</code> to a session token for the regular user configured by <code>JELLYFIN_USER_ID</code>. Restart PrimeTime after changing these values.</p>` : `
     <div class="field-row">
       <button type="button" class="btn" data-jf-change>${saved ? "Change connection" : "Connect Jellyfin"}</button>
-      ${saved ? `<button type="button" class="btn" data-jf-viewer>Change TV viewing user</button><button type="button" class="btn" data-jf-disconnect>Disconnect</button>` : ""}
+      ${saved ? `<button type="button" class="btn" data-jf-viewer>${info.viewerUserId ? "Change playback user" : "Choose a playback user"}</button><button type="button" class="btn" data-jf-disconnect>Disconnect</button>` : ""}
     </div>
-    ${saved ? `<p class="meta">Disconnecting makes PrimeTime forget the saved Jellyfin credentials. TVs stop working until you connect again.</p>` : ""}
+    ${saved ? `<p class="meta">Disconnecting clears the saved Jellyfin credentials. Connect again to resume sync and playback.</p>` : ""}
     <p class="jf-message" role="status" aria-live="polite" data-jf-panel-status></p>
     <div data-jf-slot></div>`}`;
   if (environment) return;
   const slot = el.querySelector("[data-jf-slot]"), status = el.querySelector("[data-jf-panel-status]");
+  let formGeneration = 0;
   const toggle = (marker, render) => {
+    formGeneration += 1;
+    say(status, "");
     if (slot.dataset.shown === marker) { slot.innerHTML = ""; slot.dataset.shown = ""; return; }
     slot.dataset.shown = marker;
     render();
   };
   el.querySelector("[data-jf-change]").addEventListener("click", () => toggle("connect", () => renderConnectForm(slot, { url: info.url || "", onDone: reload })));
   el.querySelector("[data-jf-viewer]")?.addEventListener("click", () => toggle("viewer", async () => {
+    const generation = formGeneration;
+    say(status, "Loading Jellyfin users…");
     try {
       const { users } = await api.jellyfinUsers();
+      if (isDisposed() || generation !== formGeneration) return;
+      say(status, "");
       renderViewerForm(slot, { users, viewerUserId: info.viewerUserId, onDone: reload });
-    } catch (error) { say(status, error.message, "error"); }
+    } catch (error) {
+      if (isDisposed() || generation !== formGeneration) return;
+      slot.dataset.shown = "";
+      say(status, `Couldn't load Jellyfin users. ${error.message} Select the playback user button to retry.`, "error");
+    }
   }));
   const disconnect = el.querySelector("[data-jf-disconnect]");
   disconnect?.addEventListener("click", async () => {
-    if (!confirm("Disconnect from Jellyfin? TVs stop working until you connect again. Your channels and settings are kept.")) return;
+    if (!confirm("Disconnect from Jellyfin? Sync and playback pause until you connect again. Your channels and settings are kept.")) return;
     disconnect.disabled = true;
     say(status, "Disconnecting… PrimeTime is restarting its connection");
     try {

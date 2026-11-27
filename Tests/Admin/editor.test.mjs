@@ -42,15 +42,21 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
+  focus() {}
   fire(name) { for (const cb of this.listeners[name] || []) cb({ target: this, currentTarget: this }); }
 }
-function programming(calendar = () => {}) {
+function programming(calendar = () => {}, modal) {
   let source = readFileSync(new URL('../../Public/src/programming.js', import.meta.url), 'utf8');
   source = source.replace(/^import .*;\n/gm, '').replaceAll('export ', '');
-  return runInNewContext(source + '\n({defaultProgramming, renderProgramming})', {
+  const calendarSource = readFileSync(new URL('../../Public/src/day-plan-calendar.js', import.meta.url), 'utf8').replaceAll('export ', '');
+  const dates = runInNewContext(calendarSource + '\n({longDate, parseDateKey, resolveDay, summarizeMonth, weekdayOf})');
+  return runInNewContext(source + '\n({defaultProgramming, renderProgramming, blockingSlot})', {
+    ...dates,
     crypto: webcrypto, structuredClone, setTimeout, clearTimeout, Intl, Date,
     renderDayPlanCalendar: calendar,
     h: s => String(s ?? ''), toast: assert.fail, openPicker: assert.fail,
+    openModal: html => { assert.ok(modal); modal.innerHTML = html; return modal; },
+    closeModal: () => { modal.innerHTML = ''; },
     entryBody: e => ({ kind: e.kind, refID: e.refID }),
     api: { fillerFolders: async () => ({ folders: [] }), fillerClips: async () => ({ clips: [] }), playout: async () => ({ timeZone: 'UTC' }) },
   });
@@ -138,4 +144,54 @@ test('timeline opens recurring and special-day slots without mutating the draft 
   assert.equal(root.selectProgrammingSlot({templateID:'removed',slotID:'slot'}), false);
   root.querySelector('#cancel-override').fire('click');
   assert.equal(JSON.stringify(p), before);
+});
+
+test('Programmed schedules open one slot, and blocked entries navigate to a named saved slot', () => {
+  const root = new Element(), p = saved(), d = draft(p), editor = programming();
+  p.templates[0].slots.push({ ...structuredClone(p.templates[0].slots[0]), id: 'second', entry: null, title: 'Second block' });
+  editor.renderProgramming(root, d, () => {}, () => {});
+  assert.equal(root.querySelectorAll('[data-source]').length, 1);
+  assert.equal(root.querySelector('[data-slot-toggle="0"]').attrs['aria-expanded'], 'true');
+  root.querySelector('[data-slot-toggle="1"]').fire('click');
+  assert.equal(root.querySelectorAll('[data-source]').length, 1);
+  assert.equal(root.querySelector('[data-slot-toggle="0"]').attrs['aria-expanded'], 'false');
+  assert.equal(root.querySelector('[data-slot-toggle="1"]').attrs['aria-expanded'], 'true');
+  const slot = editor.blockingSlot(p, d.entries[0]);
+  assert.match(slot.label, /Existing · Slot 1 · Series block/);
+  assert.equal(root.selectProgrammingSlot(slot), true);
+  assert.equal(root.querySelector('[data-slot-toggle="0"]').attrs['aria-expanded'], 'true');
+  assert.equal(root.querySelector('[data-slot-toggle="1"]').attrs['aria-expanded'], 'false');
+  p.mode = 'simple';
+  editor.renderProgramming(root, d, () => {}, () => {});
+  assert.equal(root.selectProgrammingSlot(slot), true);
+  assert.equal(p.mode, 'simple');
+  assert.match(root.innerHTML, /Editing stored Programmed plans/);
+});
+
+test('the proposed recurrence and selected-date override show coverage before changing the draft', () => {
+  const root = new Element(), modal = new Element(), p = saved();
+  const editor = programming(() => ({ selectedDate: '2026-11-23' }), modal);
+  p.templates[0].match = 'everyDay';
+  let edits = 0;
+  editor.renderProgramming(root, draft(p), () => { edits++; }, () => {});
+  root.querySelector('#new-template').fire('click');
+  assert.equal(p.templates.length, 1);
+  assert.equal(edits, 0);
+  assert.match(modal.querySelector('#plan-coverage').textContent, /covers 5 days in November 2026.*takes dates from Existing/);
+  const recurrence = modal.querySelector('[data-field="match"]');
+  recurrence.value = 'weekends';
+  recurrence.fire('change');
+  assert.match(modal.querySelector('#plan-coverage').textContent, /covers 9 days in November 2026/);
+  modal.querySelector('#apply-plan').fire('click');
+  assert.equal(edits, 1);
+  assert.equal(p.templates[0].match, 'weekends');
+  root.selectProgrammingDate('2026-11-22');
+  root.querySelector('#add-override').fire('click');
+  assert.equal(p.overrides.length, 0);
+  assert.match(modal.querySelector('#plan-coverage').textContent, /Replaces Weekends on this date only/);
+  modal.querySelector('#apply-plan').fire('click');
+  assert.equal(p.overrides[0].date, '2026-11-22');
+  assert.equal(edits, 2);
+  root.querySelector('#cancel-override').fire('click');
+  assert.equal(p.overrides.length, 0);
 });

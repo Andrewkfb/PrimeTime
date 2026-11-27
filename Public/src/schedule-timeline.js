@@ -1,6 +1,4 @@
 // Visualize the server's forecast; never simulate scheduling or random selection in the browser.
-import { api } from "./api.js";
-import { entryBody } from "./entries.js";
 import { escapeHTML as h } from "./main.js";
 
 const kinds = { program: "Program", filler: "Filler", fallback: "Fallback clip", offAir: "Off air" };
@@ -21,7 +19,7 @@ export function timelineGeometry(data) {
   return { span, blocks, position: time => left(seconds(time)) };
 }
 
-export function timelineHTML(data, { dirty = false, live = false } = {}) {
+export function timelineHTML(data, { live = false } = {}) {
   const geometry = timelineGeometry(data);
   const time = value => new Date(value).toLocaleTimeString(undefined, {
     timeZone: data.timeZone, hour: "numeric", minute: "2-digit", timeZoneName: "short",
@@ -33,7 +31,7 @@ export function timelineHTML(data, { dirty = false, live = false } = {}) {
   const badges = block => [kinds[block.kind] || "Program", block.trimmed ? "Cut to fit" : "",
     block.loop ? "Loops" : "", block.preserved ? "Kept when saving" : ""].filter(Boolean).join(" · ");
   return `<div class="timeline-heading"><h3>Day timeline</h3><span class="meta">${h(data.date)} · ${h(data.timeZone)} · ${duration(geometry.span)} day</span></div>
-    <p class="meta">${dirty ? "Forecast of unsaved changes." : "Forecast using this channel's settings."} Select a program or a slot time to edit its slot. Striped areas have not been previewed.</p>
+    <p class="meta">Select a program or requested start to edit its slot. Striped areas have no forecast.</p>
     ${data.historical ? '<p class="callout">This past date is reconstructed using today’s library and settings; it is not a recording of what aired.</p>' : ""}
     ${live ? '<p class="callout">This is the library fallback schedule. A live creator stream can take precedence.</p>' : ""}
     <div class="timeline-scroll" tabindex="0" aria-label="Day schedule; scroll horizontally to see all times">
@@ -46,65 +44,138 @@ export function timelineHTML(data, { dirty = false, live = false } = {}) {
     <div class="timeline-selection" data-timeline-selection><p class="meta">Select a block for its full title and times.</p></div>
     ${data.truncated ? '<p class="callout">This day contains more than 2,000 blocks. Only the first 2,000 are shown; the remaining striped area is not off air.</p>' : ""}
     ${!geometry.blocks.length ? '<p class="meta">No forecast blocks are available for this date.</p>' : ""}
-    <details class="timeline-list"><summary>Program and slot times</summary>
-      <ol>${geometry.blocks.map(block => `<li><button type="button" class="btn small" data-timeline-block="${block.index}">${h(time(block.start))}–${h(time(block.end))} · ${h(block.kind === "offAir" ? "Off air" : block.title)}</button> <span class="meta">${h(badges(block))}</span></li>`).join("")}</ol>
-      ${data.slots.length ? `<p class="meta">Requested times follow the server’s daylight-saving rules. Slots without a requested time follow the previous slot; shuffling slots ignores requested times.</p><ul>${data.slots.map(slot => `<li><button type="button" class="btn small" data-timeline-slot="${h(slot.id)}" data-timeline-template="${h(slot.templateID)}">Slot ${slot.number}</button> ${slot.plannedStart ? `Requested ${h(time(slot.plannedStart))}` : "After previous slot"} · ${slot.actualStart ? `First forecast block ${h(time(slot.actualStart))}` : "No blocks in this forecast"}</li>`).join("")}</ul>` : ""}
-    </details>`;
+    ${data.slots.length ? `<details class="timeline-list"><summary>Requested slot times</summary>
+      <p class="meta">Slots without a requested time follow the previous slot. Shuffling slots ignores requested times.</p>
+      <ul>${data.slots.map(slot => `<li><button type="button" class="btn small" data-timeline-slot="${h(slot.id)}" data-timeline-template="${h(slot.templateID)}">Slot ${slot.number}</button> ${slot.plannedStart ? `Requested ${h(time(slot.plannedStart))}` : "After previous slot"} · ${slot.actualStart ? `First forecast block ${h(time(slot.actualStart))}` : "No blocks in this forecast"}</li>`).join("")}</ul></details>` : ""}`;
 }
 
-export function createScheduleTimeline(root, { getDraft, onEditSlot, onDateChange }) {
-  let timer, run = 0, disposed = false, date = "", data = null, fingerprint = null;
-  root.innerHTML = `<section class="panel schedule-timeline"><div class="field-row"><h2 class="grow">Schedule at a glance</h2>
-    <label class="field"><span>Preview day (blank = today)</span><input type="date" data-timeline-date></label>
-    <button type="button" class="btn" data-timeline-refresh>Refresh timeline</button></div><div data-timeline-body><p class="meta">Loading forecast…</p></div></section>`;
-  const dateInput = root.querySelector("[data-timeline-date]"), body = root.querySelector("[data-timeline-body]");
-  const active = id => !disposed && root.isConnected && run === id;
-  function bind() {
-    const edit = (templateID, slotID) => onEditSlot?.({ templateID, slotID, date: data.date });
+export function createSchedulePreview(root, { trigger, getDraft, getRequest, renderList, onEditSlot, onDateChange, initialDate = "" }) {
+  let date = initialDate, mode = "list", disposed = false, timer, run = 0, paint = 0;
+  let fingerprint, result;
+  const responses = new Map();
+  root.innerHTML = `
+    <div class="ch-preview-header"><h2 id="schedule-preview-title">Preview</h2><span class="spacer"></span>
+      <button type="button" class="btn" data-preview-close autofocus>Close</button></div>
+    <div class="ch-preview-controls">
+      <div class="segmented" role="group" aria-label="Preview view">
+        <button type="button" data-preview-list aria-pressed="true">List</button>
+        <button type="button" data-preview-timeline aria-pressed="false">Timeline</button>
+      </div>
+      <label class="field"><span>Preview date (optional)</span><input type="date" data-preview-date value="${h(date)}"></label>
+      <button type="button" class="btn" data-preview-refresh>Refresh</button>
+    </div>
+    <p class="meta ch-preview-meta" data-preview-context role="status"></p>
+    <div data-preview-body></div>`;
+  const input = root.querySelector("[data-preview-date]");
+  const body = root.querySelector("[data-preview-body]");
+  const context = root.querySelector("[data-preview-context]");
+  const listButton = root.querySelector("[data-preview-list]");
+  const timelineButton = root.querySelector("[data-preview-timeline]");
+
+  function open(nextDate) {
+    const opening = !root.open;
+    if (opening) root.showModal();
+    if (typeof nextDate === "string") setDate(nextDate);
+    update({ repaint: opening, refresh: opening && !date && mode === "list" && result?.scope === "saved-upcoming" });
+  }
+
+  function setDate(nextDate) {
+    if (nextDate === date) return;
+    date = nextDate;
+    input.value = date;
+    onDateChange?.(date);
+  }
+
+  function choose(nextMode) {
+    if (mode === nextMode) return;
+    mode = nextMode;
+    listButton.setAttribute("aria-pressed", String(mode === "list"));
+    timelineButton.setAttribute("aria-pressed", String(mode === "timeline"));
+    update({ repaint: true });
+  }
+
+  function selectSlot(templateID, slotID, day) {
+    root.close();
+    onEditSlot?.({ templateID, slotID, date: day });
+  }
+
+  function bindTimeline(data) {
+    const edit = (templateID, slotID) => selectSlot(templateID, slotID, data.date);
     body.querySelectorAll("[data-timeline-slot]").forEach(button => button.addEventListener("click", () => edit(button.dataset.timelineTemplate, button.dataset.timelineSlot)));
     body.querySelectorAll("[data-timeline-block]").forEach(button => button.addEventListener("click", () => {
       const block = data.blocks[Number(button.dataset.timelineBlock)];
+      if (block.slotID && !block.preserved) { edit(block.templateID, block.slotID); return; }
       const time = value => new Date(value).toLocaleString(undefined, { timeZone: data.timeZone, dateStyle: "medium", timeStyle: "short" });
-      const out = body.querySelector("[data-timeline-selection]");
-      out.innerHTML = `<b>${h(block.kind === "offAir" ? "Off air" : block.title)}</b>${block.subtitle ? `<p>${h(block.subtitle)}</p>` : ""}
+      body.querySelector("[data-timeline-selection]").innerHTML =
+        `<b>${h(block.kind === "offAir" ? "Off air" : block.title)}</b>${block.subtitle ? `<p>${h(block.subtitle)}</p>` : ""}
         <p>${h(time(block.start))}–${h(time(block.end))} · ${h(data.timeZone)}</p>
-        <p class="meta">${h(kinds[block.kind] || "Program")}${block.trimmed ? " · Cut to fit the available time" : ""}${block.loop ? " · Loops to fill the gap" : ""}${block.preserved ? " · This airing is kept when you save" : ""}</p>
-        ${block.slotID && !block.preserved ? '<button type="button" class="btn" data-timeline-edit>Edit this slot</button>' : ""}`;
-      out.querySelector("[data-timeline-edit]")?.addEventListener("click", () => edit(block.templateID, block.slotID));
-      if (block.slotID && !block.preserved) edit(block.templateID, block.slotID);
+        <p class="meta">${h(kinds[block.kind] || "Program")}${block.trimmed ? " · Cut to fit the available time" : ""}${block.loop ? " · Loops to fill the gap" : ""}${block.preserved ? " · This airing is kept when you save" : ""}</p>`;
     }));
   }
-  async function load(id) {
-    if (!active(id)) return;
-    const draft = getDraft();
-    try {
-      const result = await api.timeline({ id: draft.id, orderMode: draft.orderMode, entries: draft.entries.map(entryBody),
-        followCollectionOrder: draft.followCollectionOrder, programming: draft.programming, date: date || null });
-      if (!active(id)) return;
-      data = result;
-      body.innerHTML = timelineHTML(result, { dirty: draft.dirty, live: draft.source === "live" });
-      bind();
-    } catch (error) {
-      if (active(id)) body.innerHTML = `<p role="status">Couldn’t preview this day: ${h(error.message)}</p><p class="meta">Check the schedule settings, then use Refresh timeline to try again.</p>`;
-    }
-  }
-  function update(options = {}) {
-    if (Object.hasOwn(options, "date")) { date = options.date || ""; dateInput.value = date; }
-    const draft = getDraft();
-    const next = JSON.stringify([draft.id, draft.orderMode, draft.entries.map(entryBody), draft.followCollectionOrder, draft.programming, date]);
-    if (!options.immediate && next === fingerprint) {
-      if (data) { body.innerHTML = timelineHTML(data, { dirty: draft.dirty, live: draft.source === "live" }); bind(); }
+
+  async function render({ data, scope, source, fallback }) {
+    const revision = ++paint;
+    if (!root.open || disposed) return;
+    const windowLabel = scope === "day" ? data.date : "Up next";
+    const sourceLabel = source === "saved" ? "Saved" : "Draft";
+    const forecast = scope !== "saved-upcoming";
+    context.textContent = [sourceLabel, forecast ? "Forecast" : "Scheduled", windowLabel, data.timeZone].filter(Boolean).join(" · ");
+    if (mode === "timeline") {
+      body.innerHTML = timelineHTML(data, { live: fallback });
+      bindTimeline(data);
       return;
     }
-    fingerprint = next;
-    data = null;
-    clearTimeout(timer); const id = ++run;
-    // Stale results must never look like a current forecast, including after a failed request.
-    body.innerHTML = '<p class="meta" role="status">Updating forecast…</p>';
-    timer = setTimeout(() => load(id), options.immediate ? 0 : 350);
+    const html = await renderList(data, { day: scope === "day", forecast, fallback });
+    if (disposed || !root.open || revision !== paint) return;
+    body.innerHTML = html;
+    body.querySelectorAll("[data-preview-slot]").forEach(button => button.addEventListener("click", () =>
+      selectSlot(button.dataset.previewTemplate, button.dataset.previewSlot, data.date)));
   }
-  dateInput.addEventListener("change", () => { update({ date: dateInput.value }); onDateChange?.(dateInput.value); });
-  root.querySelector("[data-timeline-refresh]").addEventListener("click", () => update({ immediate: true }));
-  update({ immediate: true });
-  return { update, dispose() { disposed = true; ++run; clearTimeout(timer); } };
+
+  function update({ immediate = true, refresh = false, repaint = false } = {}) {
+    if (disposed || !root.open) return;
+    const draft = getDraft();
+    const request = getRequest(draft, date, mode);
+    if (!refresh && request.key === fingerprint) {
+      if (repaint && result) render(result);
+      return;
+    }
+    fingerprint = request.key;
+    result = null;
+    clearTimeout(timer);
+    const id = ++run;
+    ++paint;
+    context.textContent = "";
+    const cached = responses.get(request.scope);
+    if (!refresh && cached?.key === fingerprint) {
+      result = cached;
+      render(result);
+      return;
+    }
+    responses.delete(request.scope);
+    body.innerHTML = '<p class="meta" role="status">Loading schedule…</p>';
+    timer = setTimeout(async () => {
+      try {
+        const data = await request.load();
+        if (disposed || run !== id) return;
+        result = { ...request, data };
+        responses.set(request.scope, result);
+        render(result);
+      } catch (error) {
+        if (disposed || run !== id) return;
+        body.innerHTML = `<p role="status">Couldn’t load the preview. ${h(error.message)}</p>`;
+      }
+    }, immediate ? 0 : 300);
+  }
+
+  trigger.addEventListener("click", () => open());
+  root.addEventListener("close", () => {
+    if (!disposed && document.activeElement === document.body) trigger.focus();
+  });
+  root.querySelector("[data-preview-close]").addEventListener("click", () => root.close());
+  root.querySelector("[data-preview-refresh]").addEventListener("click", () => update({ refresh: true }));
+  listButton.addEventListener("click", () => choose("list"));
+  timelineButton.addEventListener("click", () => choose("timeline"));
+  input.addEventListener("change", () => { setDate(input.value); update(); });
+  return { open, update, dispose() { disposed = true; ++run; clearTimeout(timer); if (root.open) root.close(); } };
 }

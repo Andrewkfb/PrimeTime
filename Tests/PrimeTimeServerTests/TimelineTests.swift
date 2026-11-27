@@ -79,6 +79,7 @@ private func timelineCalendar(_ zone: String = "UTC") -> Calendar {
 @Test func timelineRouteReturnsOnlyAdminForecastFieldsAndValidatesInput() async throws {
     let (db, _, services, _) = try await playoutFixture()
     let item = try itemID(db, "m1")
+    let timeZone = await services.playout.calendar.timeZone.identifier
     let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
     try await Application(router: makeRouter(services: services)).test(.router) { client in
         try await client.execute(uri: "/api/channels/timeline", method: .post,
@@ -86,8 +87,15 @@ private func timelineCalendar(_ zone: String = "UTC") -> Calendar {
             #expect(response.status == .ok)
             let result = try decoder.decode(ScheduleTimeline.self, from: Data(response.body.readableBytesView))
             #expect(!result.blocks.isEmpty)
+            #expect(result.blocks.first?.itemID == item && result.blocks.first?.mediaKind == "movie")
+            #expect(result.timeZone == timeZone)
             let json = String(buffer: response.body)
             #expect(!json.contains("streamURL") && !json.contains("cursor") && !json.contains("token"))
+        }
+        try await client.execute(uri: "/api/guide?includeTimeZone=1", method: .get) { response in
+            #expect(response.status == .ok)
+            let guide = try decoder.decode(GuideResponse.self, from: Data(response.body.readableBytesView))
+            #expect(guide.timeZone == timeZone)
         }
         try await client.execute(uri: "/api/channels/timeline", method: .post,
             body: ByteBuffer(string: #"{"orderMode":"custom","entries":[],"date":"bad"}"#)) { response in

@@ -309,6 +309,7 @@ func sampleLibrary(_ provider: FakeProvider) {
         try await client.execute(uri: "/api/library", method: .get) { response in
             let overview = try decoder.decode(LibraryOverview.self, from: Data(response.body.readableBytesView))
             #expect(overview.counts.movies == 2 && overview.counts.flagged == 1 && overview.counts.slow == 1)
+            #expect(overview.counts.playable == 6)
             #expect(overview.genres == ["Crime", "Drama"])
         }
         try await client.execute(uri: "/api/library/items?tab=movies&genre=Crime", method: .get) { response in

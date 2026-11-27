@@ -146,3 +146,24 @@ private func item(_ id: Int, _ kind: String, _ title: String, series: Int? = nil
     try db.run("UPDATE items SET favorite = 1")
     #expect(try RuleIndex.load(db).items.first?.favorite == true)
 }
+
+@Test func jellyfinLabelsSearchCanFindTagsBeyondTheSuggestionCapAndMatchExactly() throws {
+    let fillerTags = (0..<405).map { "Tag \($0)" }
+    let items = [
+        item(1, "movie", "Two tags", labels: ["Family", "Retro"]),
+        item(2, "series", "One tag", labels: ["retro", "Family Holidays"]),
+        item(3, "episode", "Only an episode", labels: ["Retro"]),
+        item(4, "movie", "Many tags", labels: fillerTags + ["Zoo"]),
+        item(5, "movie", "No exact tag", labels: ["Retro Rewind"]),
+    ]
+    let index = RuleIndex(items: items, byID: Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, $0) }),
+                          episodesBySeries: [:], videosByGroup: [:])
+    #expect(!index.suggestions(for: "label").contains("Zoo"))
+    #expect(index.suggestions(for: "label", query: " zOO ") == ["Zoo"])
+    #expect(index.suggestions(for: "label", query: "stereo").isEmpty)
+    for (op, expected) in [("any", [1, 2]), ("all", [1])] {
+        let rule = SmartRule(rows: [RuleRow(field: "label", op: op, value: .list(["Family", "Retro"]))])
+        let preview = try rulePreview(rule, types: [.movie, .show], limit: 12, index: index)
+        #expect(preview.items.map(\.id) == expected)
+    }
+}

@@ -33,11 +33,19 @@ struct GroupList: ResponseCodable { var groups: [ChannelGroupInfo] }
 struct GroupRequest: Codable { var name: String }
 
 struct RenumberRequest: Codable {
+    struct Move: Codable, Equatable {
+        var channelID: Int
+        var from: Int
+        var to: Int
+    }
+
     var groupID: Int?
     var start: Int
     var step: Int
     /// Omitted or false previews the changes.
     var apply: Bool?
+    /// Browser confirmation applies only the moves shown in the last preview.
+    var expected: [Move]?
 }
 
 struct RenumberResponse: ResponseCodable {
@@ -66,6 +74,8 @@ struct PickerResult: Codable, Sendable {
 
 struct PickerPage: ResponseCodable {
     var results: [PickerResult]
+    var total: Int
+    var offset: Int
 }
 
 extension LiveChannelStatus: ResponseEncodable {}
@@ -83,6 +93,7 @@ func isoNow() -> String { ISO8601DateFormatter().string(from: Date()) }
 
 func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
     addScheduleTimelineRoute(api, services: services)
+    addChannelLineupRoutes(api, services: services)
     let store = ChannelStore(db: services.db)
     let guide = GuideQueries(db: services.db, provider: services.provider)
     let playout = services.playout
@@ -117,11 +128,8 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     api.put("channels/:id") { request, context -> ChannelDetail in
         let id = try context.parameters.require("id", as: Int.self)
         let draft = try await request.decode(as: ChannelDraft.self, context: context)
-        let overrideChanged = try store.draft(id: id)?.programming.overrides != draft.programming.overrides
-        try services.db.transaction {
-            do { try store.update(id: id, draft, now: isoNow()) } catch { throw channelError(error) }
-        }
-        try await playout.rebuild(channelID: id, resetStart: !overrideChanged)
+        do { try await playout.saveChannel(id: id, draft: draft, updatedAt: isoNow()) }
+        catch { throw channelError(error) }
         if let creator = try store.liveCreator(channelID: id), let live = services.live {
             Task { await live.refresh(channelID: id, creator: creator) }
         }
@@ -295,10 +303,14 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         guard (1...ChannelStore.maxNumber).contains(body.start), [1, 2, 5, 10].contains(body.step) else {
             throw HTTPError(.badRequest, message: "Start at 1–999 with a step of 1, 2, 5 or 10.")
         }
-        let changes = try store.renumberPlan(groupID: body.groupID, start: body.start, step: body.step)
-        let canApply = body.apply == true && !changes.isEmpty && changes.allSatisfy { $0.conflict == nil }
-        if canApply { try services.db.transaction { try store.applyRenumber(changes, now: isoNow()) } }
-        return RenumberResponse(changes: changes, applied: canApply)
+        return try services.db.transaction {
+            let changes = try store.renumberPlan(groupID: body.groupID, start: body.start, step: body.step)
+            let moves = changes.map { RenumberRequest.Move(channelID: $0.channelID, from: $0.from, to: $0.to) }
+            let canApply = body.apply == true && !changes.isEmpty && changes.allSatisfy { $0.conflict == nil }
+                && (body.expected == nil || body.expected == moves)
+            if canApply { try store.applyRenumber(changes, now: isoNow()) }
+            return RenumberResponse(changes: changes, applied: canApply)
+        }
     }
 
     // MARK: Guide
@@ -340,7 +352,11 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         guard to > from, to.timeIntervalSince(from) <= 7 * 86_400 else {
             throw HTTPError(.badRequest, message: "The guide window must be positive and at most 7 days.")
         }
-        return try await buildGuide(query: query, from: from, to: to)
+        var response = try await buildGuide(query: query, from: from, to: to)
+        if query["includeTimeZone"] == "1" {
+            response.timeZone = playout.calendar.timeZone.identifier
+        }
+        return response
     }
 
     /// XMLTV guide export for other players. `days` (1-7, default 3), `from`, and the guide's
@@ -476,12 +492,23 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
 
     api.get("library/search") { request, _ -> PickerPage in
         let query = request.uri.queryParameters
-        guard let kind = query["kind"].flatMap({ EntryKind(rawValue: String($0)) }) else {
+        guard let kind = query["kind"].map(String.init) else {
             throw HTTPError(.badRequest, message: "Unknown kind.")
         }
         let text = query["q"].map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+        let offset = max(0, query["offset"].flatMap { Int(String($0)) } ?? 0)
         let limit = min(200, max(1, query["limit"].flatMap { Int(String($0)) } ?? 60))
-        return PickerPage(results: try pickerSearch(db: services.db, kind: kind, text: text, limit: limit))
+        let kinds: [EntryKind]
+        switch kind {
+        case "collections": kinds = [.primeCollection, .collection]
+        case "videoSources": kinds = text.count >= 2 ? [.videoGroup, .video] : [.videoGroup]
+        default:
+            guard let entryKind = EntryKind(rawValue: kind) else {
+                throw HTTPError(.badRequest, message: "Unknown kind.")
+            }
+            kinds = [entryKind]
+        }
+        return try pickerSearch(db: services.db, kinds: kinds, text: text, offset: offset, limit: limit)
     }
 }
 
@@ -497,16 +524,46 @@ func parseTime(_ text: String) -> Date? {
     return formatter.date(from: text)
 }
 
-func pickerSearch(db: Database, kind: EntryKind, text: String, limit: Int) throws -> [PickerResult] {
+private struct PickerQuery {
+    let fields: String
+    let matching: String
+    let order: String
+    let values: [SQLBindable]
+    let decode: (Row) -> PickerResult
+}
+
+private func pickerSearch(db: Database, kinds: [EntryKind], text: String, offset: Int, limit: Int) throws -> PickerPage {
+    let queries = kinds.compactMap { pickerQuery(kind: $0, text: text) }
+    return try db.withLock {
+        var page = PickerPage(results: [], total: 0, offset: offset)
+        for query in queries {
+            let count = try db.query("SELECT COUNT(*) AS n \(query.matching)", query.values).first?.int("n") ?? 0
+            let skip = max(0, offset - page.total)
+            page.total += count
+            let remaining = limit - page.results.count
+            if skip < count && remaining > 0 {
+                let rows = try db.query("""
+                    SELECT \(query.fields) \(query.matching)
+                    ORDER BY \(query.order) LIMIT ? OFFSET ?
+                    """, query.values + [remaining, skip])
+                page.results.append(contentsOf: rows.map(query.decode))
+            }
+        }
+        return page
+    }
+}
+
+private func pickerQuery(kind: EntryKind, text: String) -> PickerQuery? {
     let pattern = "%" + LibraryQueries.likeEscaped(text) + "%"
     switch kind {
     case .movie, .series, .video:
-        return try db.query("""
-            SELECT i.id, i.title, i.year, g.name AS group_name,
+        return PickerQuery(fields: """
+            i.id, i.title, i.year, g.name AS group_name,
               (SELECT COUNT(*) FROM items e WHERE e.series_id = i.id AND e.kind = 'episode' AND e.missing = 0) AS episodes
+            """, matching: """
             FROM items i LEFT JOIN video_groups g ON g.id = i.video_group_id
-            WHERE i.kind = ? AND i.missing = 0 AND i.title LIKE ? ESCAPE '\\' ORDER BY i.sort_title LIMIT ?
-            """, kind.rawValue, pattern, limit).map { row in
+            WHERE i.kind = ? AND i.missing = 0 AND i.title LIKE ? ESCAPE '\\'
+            """, order: "i.sort_title, i.id", values: [kind.rawValue, pattern]) { row in
             let subtitle = kind == .series ? "\(row.int("episodes") ?? 0) episodes"
                 : kind == .video ? row.string("group_name") : row.int("year").map(String.init)
             return PickerResult(kind: kind, refID: row.int("id")!, title: row.string("title")!, subtitle: subtitle,
@@ -514,50 +571,48 @@ func pickerSearch(db: Database, kind: EntryKind, text: String, limit: Int) throw
         }
     case .episode:
         // Episode search starts at two characters; there can be thousands.
-        guard text.count >= 2 else { return [] }
-        return try db.query("""
-            SELECT e.id, e.title, e.season_number, e.episode_number, s.title AS series_title FROM items e
+        guard text.count >= 2 else { return nil }
+        return PickerQuery(fields: "e.id, e.title, e.season_number, e.episode_number, s.title AS series_title", matching: """
+            FROM items e
             LEFT JOIN items s ON s.id = e.series_id
             WHERE e.kind = 'episode' AND e.missing = 0 AND (e.title LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\')
-            ORDER BY s.sort_title, e.season_number, e.episode_number LIMIT ?
-            """, pattern, pattern, limit).map { row in
+            """, order: "s.sort_title, e.season_number, e.episode_number, e.id", values: [pattern, pattern]) { row in
             let code = [row.int("season_number").map { "S\($0)" }, row.int("episode_number").map { "E\($0)" }].compactMap { $0 }.joined()
             return PickerResult(kind: .episode, refID: row.int("id")!, title: row.string("title")!,
                                 subtitle: [row.string("series_title"), code.isEmpty ? nil : code].compactMap { $0 }.joined(separator: " · "),
                                 imageURL: "/api/images/items/\(row.int("id")!)")
         }
     case .videoGroup:
-        return try db.query("""
-            SELECT g.id, g.name, g.path, l.name AS library_name,
+        return PickerQuery(fields: """
+            g.id, g.name, g.path, l.name AS library_name,
               (SELECT COUNT(*) FROM items v WHERE v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0) AS videos,
               \(LibrarySQL.firstVideo)
+            """, matching: """
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
-            WHERE g.missing = 0 AND g.name LIKE ? ESCAPE '\\' ORDER BY g.name COLLATE NOCASE LIMIT ?
-            """, pattern, limit).map { row in
+            WHERE g.missing = 0 AND g.name LIKE ? ESCAPE '\\'
+            """, order: "g.name COLLATE NOCASE, g.id", values: [pattern]) { row in
             PickerResult(kind: .videoGroup, refID: row.int("id")!, title: row.string("name")!,
                          subtitle: "\(row.int("videos") ?? 0) videos · \(row.string("path") ?? row.string("library_name") ?? "")",
                          imageURL: row.int("first_video").map { "/api/images/items/\($0)" })
         }
     case .collection:
-        return try db.query("""
-            SELECT c.id, c.title, (SELECT COUNT(*) FROM provider_collection_items m WHERE m.collection_id = c.id) AS n
-            FROM provider_collections c WHERE c.missing = 0 AND c.title LIKE ? ESCAPE '\\' ORDER BY c.sort_title LIMIT ?
-            """, pattern, limit).map { row in
+        return PickerQuery(fields: "c.id, c.title, (SELECT COUNT(*) FROM provider_collection_items m WHERE m.collection_id = c.id) AS n",
+                           matching: "FROM provider_collections c WHERE c.missing = 0 AND c.title LIKE ? ESCAPE '\\'",
+                           order: "c.sort_title, c.id", values: [pattern]) { row in
             PickerResult(kind: .collection, refID: row.int("id")!, title: row.string("title")!,
                          subtitle: "Jellyfin collection · \(row.int("n") ?? 0) items", imageURL: nil)
         }
     case .primeCollection:
-        return try db.query("""
-            SELECT id, title, rule, playback FROM collections WHERE title LIKE ? ESCAPE '\\' OR sort_name LIKE ? ESCAPE '\\'
-            ORDER BY COALESCE(sort_name, title) COLLATE NOCASE LIMIT ?
-            """, pattern, pattern, limit).map { row in
+        return PickerQuery(fields: "id, title, rule, playback",
+                           matching: "FROM collections WHERE title LIKE ? ESCAPE '\\' OR sort_name LIKE ? ESCAPE '\\'",
+                           order: "COALESCE(sort_name, title) COLLATE NOCASE, id", values: [pattern, pattern]) { row in
             let parts = ["PrimeTime collection", row.string("rule") != nil ? "Smart" : nil,
                          row.string("playback") == "order" ? "Plays in order" : nil].compactMap { $0 }
             return PickerResult(kind: .primeCollection, refID: row.int("id")!, title: row.string("title")!,
                                 subtitle: parts.joined(separator: " · "), imageURL: "/api/collections/\(row.int("id")!)/image")
         }
     case .rule:
-        return []
+        return nil
     }
 }
 

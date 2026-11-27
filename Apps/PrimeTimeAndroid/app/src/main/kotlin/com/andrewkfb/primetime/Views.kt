@@ -33,6 +33,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+import kotlin.time.Duration.Companion.minutes
 
 private val ink = Color(0xFF101923)
 private val panel = Color(0xEE192634)
@@ -44,7 +45,7 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
     MaterialTheme(colorScheme = darkColorScheme(primary = gold, background = ink, surface = panel)) {
         CompositionLocalProvider(androidx.tv.material3.LocalContentColor provides Color.White) {
         Box(Modifier.fillMaxSize().background(ink).onPreviewKeyEvent { model.key(it.nativeKeyEvent) }) {
-            if (model.api != null) AndroidView(factory = { PlayerView(it).apply { useController = false; player = model.playback.player } },
+            if (model.api != null && model.screen != Screen.SLEEPING) AndroidView(factory = { PlayerView(it).apply { useController = false; player = model.playback.player } },
                 update = { it.player = model.playback.player }, modifier = Modifier.fillMaxSize())
             when (model.screen) {
                 Screen.CONNECT -> Connect(model)
@@ -53,10 +54,17 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
                 Screen.LIBRARY -> LibraryPage(model)
                 Screen.DETAIL -> DetailPage(model)
                 Screen.SETTINGS -> SettingsPage(model)
+                Screen.SLEEPING -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("Sleep timer ended", color = muted, fontSize = 22.sp)
+                        Action("Open Guide", autoFocus = true) { model.navigate(Screen.GUIDE) }
+                    }
+                }
             }
             if (model.keypad) Keypad(model)
             if (model.tracksPicker) TracksPicker(model)
-            model.error?.let { message ->
+            if (model.sleepTimerPicker) SleepTimerPicker(model)
+            model.error?.takeUnless { model.screen == Screen.SLEEPING }?.let { message ->
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .7f)), contentAlignment = Alignment.Center) {
                     Column(Modifier.width(500.dp).background(panel, RoundedCornerShape(16.dp)).padding(30.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                         Text(message); Action("Dismiss", autoFocus = true) { model.error = null }
@@ -69,9 +77,9 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
     }
 }
 
-@Composable private fun Action(label: String, modifier: Modifier = Modifier, autoFocus: Boolean = false, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+@Composable private fun Action(label: String, modifier: Modifier = Modifier, autoFocus: Boolean = false, enabled: Boolean = true, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
     val focus = remember { FocusRequester() }
-    Button(onClick = onClick, onLongClick = onLongClick, modifier = modifier.focusRequester(focus), colors = ButtonDefaults.colors(containerColor = Color(0xFF293B50), focusedContainerColor = gold, focusedContentColor = ink)) {
+    Button(onClick = onClick, onLongClick = onLongClick, enabled = enabled, modifier = modifier.focusRequester(focus), colors = ButtonDefaults.colors(containerColor = Color(0xFF293B50), focusedContainerColor = gold, focusedContentColor = ink)) {
         Text(label, fontSize = 14.sp)
     }
     if (autoFocus) LaunchedEffect(Unit) { focus.requestFocus() }
@@ -156,6 +164,9 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
                 }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) { item { Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Action(if (playback.paused) "Play" else "Pause", autoFocus = true) { playback.togglePause(); model.pinBanner() }
+                    Action(if (model.sleepTimerActive) "Sleep Timer · On" else "Sleep Timer") {
+                        model.pinBanner(); model.sleepTimerPicker = true
+                    }
                     Action("−10 s") { playback.skip(-10); model.pinBanner() }; Action("+30 s") { playback.skip(30); model.pinBanner() }
                     if (playback.current?.isLive != true) Action("Start Over") { playback.startOver() }
                     Action("Audio / Subtitles") { model.pinBanner(); model.tracksPicker = true; playback.tracks.refresh() }
@@ -171,6 +182,32 @@ private fun time(ms: Long) = SimpleDateFormat("h:mm a", Locale.getDefault()).for
         if (playback.nextPrompt) Column(Modifier.align(Alignment.Center).background(panel, RoundedCornerShape(16.dp)).padding(28.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
             Text("Up next · ${playback.nextTitle() ?: "Next item"}", fontSize = 24.sp)
             Action("Play next", autoFocus = true) { model.playNext() }; Action("Back to Library") { model.back() }
+        }
+    }
+}
+
+@Composable private fun SleepTimerPicker(model: AppModel) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = { model.sleepTimerPicker = false },
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.background(panel, RoundedCornerShape(16.dp)).padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("Sleep Timer", fontSize = 28.sp, color = gold)
+            val end = model.sleepTimerEndsAt
+            if (end != null) Text("Playback stops at ${time(end)}", color = muted)
+            else if (model.sleepAtProgramEnd) Text("Playback stops when the current program ends", color = muted)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                for (minutes in listOf(15, 30, 60, 90)) {
+                    Action("$minutes min", autoFocus = minutes == 15) { model.setSleepTimer(minutes.minutes) }
+                }
+            }
+            Action("End of Current Program", enabled = model.canSleepAtProgramEnd) { model.setSleepTimerAtProgramEnd() }
+            if (!model.canSleepAtProgramEnd && !model.sleepAtProgramEnd) {
+                Text("Available during a scheduled program or on-demand title", color = muted)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (model.sleepTimerActive) Action("Turn Off") { model.setSleepTimer(null) }
+                Action("Done") { model.sleepTimerPicker = false }
+            }
         }
     }
 }

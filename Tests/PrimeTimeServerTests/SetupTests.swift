@@ -83,6 +83,15 @@ private final class FakeJellyfin: @unchecked Sendable {
                               ["Id": "cccc3333", "Name": "off", "Policy": ["IsAdministrator": false, "IsDisabled": true]]])
         case ("GET", "/Users/\(kidID)"):
             return isAdmin ? json(200, ["Id": kidID, "Name": "kid"]) : json(401)
+        case ("GET", "/Library/VirtualFolders"):
+            return isAdmin ? json(200, [["ItemId": "library", "Name": "Movies", "CollectionType": "movies", "Locations": ["/media"]]]) : json(401)
+        case ("GET", "/Items"):
+            guard isAdmin else { return json(401) }
+            let parameters = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let library = parameters.contains { $0.name == "parentId" && $0.value == "library" }
+            let movies: [[String: Any]] = [["Id": "movie", "Name": "Example", "Type": "Movie",
+                                           "Path": "/media/example.mp4", "RunTimeTicks": 600_000_000]]
+            return json(200, ["Items": library ? movies : [], "TotalRecordCount": library ? 1 : 0])
         default:
             return json(404)
         }
@@ -116,7 +125,7 @@ private struct SetupFixture {
         var provider: JellyfinClient?
         if let saved {
             let configuration = try JellyfinConfiguration(url: saved.url, apiKey: saved.apiKey, userID: saved.userID, playbackToken: saved.playbackToken)
-            provider = JellyfinClient(configuration: configuration, transport: jellyfin.transport)
+            provider = JellyfinClient(configuration: configuration, source: source, transport: jellyfin.transport)
         }
         services = AppServices(provider: provider, db: try testDatabase(), configDirectory: root.path)
         services.credentials = store
@@ -473,12 +482,50 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     #expect(fixture.reloads.count == 0)
 }
 
-@Test func unconfiguredErrorsPointToTheLibraryPage() async throws {
+@Test func unconfiguredErrorsPointToChannelsAndLibrary() async throws {
     let services = AppServices(provider: nil, db: try testDatabase())
     try await Application(router: makeRouter(services: services)).test(.router) { client in
         try await client.execute(uri: "/jellyfin/ping", method: .get) { response in
             #expect(response.status == .serviceUnavailable)
-            #expect(String(buffer: response.body).contains("Jellyfin is not connected. Open the Library page and connect Jellyfin (or set JELLYFIN_URL and JELLYFIN_API_KEY on the container)."))
+            #expect(String(buffer: response.body).contains("Jellyfin is not connected. Open Channels or Library to connect Jellyfin (or set JELLYFIN_URL and JELLYFIN_API_KEY on the container)."))
+        }
+    }
+}
+
+@Test func savedWebConnectionCanReadAndSyncTheLibraryBeforeChoosingAPlaybackUser() async throws {
+    let fixture = try SetupFixture(saved: connected); defer { fixture.cleanup() }
+    try await fixture.run { client in
+        try await client.execute(uri: "/api/library/test", method: .get) { response in
+            #expect(response.status == .ok)
+            let result = try JSONDecoder().decode(ConnectionTest.self, from: Data(buffer: response.body))
+            #expect(result.ok && result.libraries.map(\.name) == ["Movies"])
+        }
+    }
+    await fixture.services.sync.runFull(trigger: "test")
+    #expect(await fixture.services.sync.status.lastSuccessAt != nil)
+    #expect(try fixture.services.db.query("SELECT title FROM items WHERE provider_id = 'movie'").first?.string("title") == "Example")
+    let requests = fixture.jellyfin.paths("GET")
+    let itemRequests = requests.filter { $0.hasPrefix("/Items?") }
+    #expect(!requests.contains("/Users"))
+    #expect(!itemRequests.isEmpty)
+    #expect(itemRequests.allSatisfy { $0.contains("enableUserData=false") && !$0.contains("userId=") })
+    let provider = try #require(fixture.services.provider)
+    #expect(provider.streamURL(itemID: "movie") == nil)
+    await #expect(throws: JellyfinError.self) { try await provider.markPlayed(itemID: "movie") }
+    #expect(fixture.jellyfin.paths("POST").isEmpty)
+}
+
+@Test func connectionTestDistinguishesRejectedCredentialsFromMissingEnvironmentUser() async throws {
+    let invalid = try SetupFixture(saved: SavedCredentials(url: connected.url, apiKey: "invalid"))
+    let environment = try SetupFixture(saved: connected, source: .environment)
+    defer { invalid.cleanup(); environment.cleanup() }
+    for (fixture, failure) in [(invalid, ConnectionTest.Failure.credentials), (environment, .userRequired)] {
+        try await fixture.run { client in
+            try await client.execute(uri: "/api/library/test", method: .get) { response in
+                #expect(response.status == .ok)
+                let result = try JSONDecoder().decode(ConnectionTest.self, from: Data(buffer: response.body))
+                #expect(!result.ok && result.failure == failure)
+            }
         }
     }
 }

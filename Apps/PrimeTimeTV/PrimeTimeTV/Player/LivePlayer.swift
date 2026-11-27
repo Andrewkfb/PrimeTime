@@ -52,6 +52,14 @@ final class LivePlayer {
     var next: Airing? { current.flatMap { timeline.next(after: $0) } }
 
     var onAiringChanged: ((Airing) -> Void)?
+    var onProgramEnded: (() -> Void)?
+    var stopsAfterProgram = false {
+        didSet { updateItemEndAction() }
+    }
+    var hasScheduledProgram: Bool {
+        guard let current else { return false }
+        return (current.airingKind ?? "program") == "program"
+    }
     /// The airing was seen from its start to its end.
     var onWatched: ((Airing) -> Void)?
     var onProblem: ((Airing, String) -> Void)?
@@ -462,12 +470,18 @@ final class LivePlayer {
             return
         }
         if watched.finished(airing) { onWatched?(airing) }
+        if stopsAfterProgram, current?.id == airing.id, hasScheduledProgram { onProgramEnded?() }
     }
 
     private func configureLoop(_ airing: Airing, at position: Date) {
-        player.actionAtItemEnd = airing.loop == true ? .none : .advance
         loopClock = airing.loop == true ? LoopPlaybackClock(position: position, now: Date()) : nil
         if isPaused { loopClock?.pause(at: Date()) }
+        updateItemEndAction()
+    }
+
+    private func updateItemEndAction() {
+        if loopClock != nil { player.actionAtItemEnd = .none }
+        else { player.actionAtItemEnd = stopsAfterProgram && hasScheduledProgram ? .pause : .advance }
     }
 
     private func itemFailed(_ id: ObjectIdentifier?, error: Error?) {

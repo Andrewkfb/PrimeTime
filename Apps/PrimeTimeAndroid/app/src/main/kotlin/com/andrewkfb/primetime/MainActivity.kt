@@ -7,6 +7,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.ViewModelProvider
 
 class MainActivity : ComponentActivity() {
@@ -19,7 +20,14 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (!model.back()) { isEnabled = false; onBackPressedDispatcher.onBackPressed(); isEnabled = true } }
         })
-        setContent { PrimeTime(model) }
+        setContent {
+            val sleeping = model.screen == Screen.SLEEPING
+            LaunchedEffect(sleeping) {
+                if (sleeping) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            PrimeTime(model)
+        }
     }
     override fun onStart() { super.onStart(); if (::model.isInitialized) model.foreground() }
     override fun onStop() { if (::model.isInitialized) model.background(); super.onStop() }

@@ -30,6 +30,16 @@ class PlaybackController(context: Context, private val scope: CoroutineScope) {
     var durationMs by mutableLongStateOf(0); private set
     var onFinished: (() -> Unit)? = null
     var onChanged: (() -> Unit)? = null
+    var onProgramEnded: (() -> Boolean)? = null
+    val hasScheduledProgram: Boolean get() = current?.let { (it.airingKind ?: "program") == "program" } == true
+    var stopsAfterProgram = false
+        set(value) {
+            field = value
+            if (value && hasScheduledProgram) {
+                val nextIndex = player.currentMediaItemIndex + 1
+                if (nextIndex in 1 until player.mediaItemCount) player.removeMediaItems(nextIndex, player.mediaItemCount)
+            }
+        }
     private var api: APIClient? = null
     private var timeline = Timeline()
     private val watched = WatchedTracker()
@@ -79,9 +89,11 @@ class PlaybackController(context: Context, private val scope: CoroutineScope) {
                     }
                 }
                 if (loading || state != Player.STATE_ENDED) return
-                if (onDemand != null) scope.launch { demandEnded() }
+                val token = run
+                if (onDemand != null) scope.launch { if (token == run && onDemand != null) demandEnded() }
                 else current?.let { airing ->
                     complete(airing)
+                    if (stopsAfterProgram && hasScheduledProgram && onProgramEnded?.invoke() == true) return
                     val target = if (behindMs > PlaybackRules.LIVE_TOLERANCE_MS || paused) airing.endMs else null
                     retune(target)
                 }
@@ -191,7 +203,7 @@ class PlaybackController(context: Context, private val scope: CoroutineScope) {
     private fun queueNext() {
         val client = api ?: return
         val airing = current ?: return
-        if (player.mediaItemCount >= 2 || airing.isLive) return
+        if (player.mediaItemCount >= 2 || airing.isLive || stopsAfterProgram && hasScheduledProgram) return
         val next = timeline.queuedNext(airing)
         if (next != null) player.addMediaItem(mediaItem(next, client.url(next.streamURL!!)))
         else if (timeline.next(airing) == null && !extending) {
@@ -202,7 +214,9 @@ class PlaybackController(context: Context, private val scope: CoroutineScope) {
                     val more = client.guide(airing.startMs, maxOf(airing.endMs, System.currentTimeMillis()) + 4 * 3600_000, number = selected.number, raw = true)
                     if (token == run) {
                         timeline.merge(more.channels.firstOrNull()?.airings ?: emptyList())
-                        timeline.queuedNext(airing)?.let { if (player.mediaItemCount < 2) player.addMediaItem(mediaItem(it, client.url(it.streamURL!!))) }
+                        if (current?.id == airing.id && !(stopsAfterProgram && hasScheduledProgram)) {
+                            timeline.queuedNext(airing)?.let { if (player.mediaItemCount < 2) player.addMediaItem(mediaItem(it, client.url(it.streamURL!!))) }
+                        }
                     }
                 } catch (_: Exception) { /* next tick retries extension */ }
                 finally { extending = false }
@@ -308,6 +322,7 @@ class PlaybackController(context: Context, private val scope: CoroutineScope) {
     }
     private suspend fun demandEnded() {
         reportDemand("stopped", true); onDemand = null; session = null
+        if (onProgramEnded?.invoke() == true) return
         if (nextItems.isEmpty() || autoPlay == "off") { onFinished?.invoke(); return }
         if (autoPlay == "prompt") nextPrompt = true else playNext()
     }

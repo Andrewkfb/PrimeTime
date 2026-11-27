@@ -214,7 +214,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .logo-sm { width: 28px; height: 28px; border-radius: 6px; object-fit: contain; flex: none; background: var(--surface-2); }
 .logo-lg { width: 88px; height: 88px; border-radius: 12px; object-fit: contain; background: var(--surface-2); flex: none; }
 .logo-lg.placeholder { display: grid; place-items: center; color: var(--muted); font-size: 12px; }
-.channel-editor { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 16px; align-items: start; min-width: 0; }
+.channel-editor { min-width: 0; }
 .editor-main { min-width: 0; }
 .editor-head { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 12px; }
 .editor-fields { flex: 1; min-width: 0; }
@@ -244,7 +244,6 @@ button.chip { border: 0; cursor: pointer; }
 .thumb.wide { width: 64px; height: 48px; }
 .thumb.placeholder { display: inline-block; }
 .icon-btn:disabled { opacity: 0.3; cursor: default; }
-.upnext { position: sticky; top: 16px; }
 .upnext-list { list-style: none; padding: 0; margin: 0 0 10px; }
 .upnext-list li { display: flex; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); align-items: baseline; font-size: 13px; }
 .upnext-list li.live .time { color: var(--bad); font-weight: 700; }
@@ -254,8 +253,14 @@ button.chip { border: 0; cursor: pointer; }
 .modal-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .modal-head h2 { margin: 0; }
 .modal input[type="search"] { width: 100%; border: 1px solid var(--border); background: var(--surface); border-radius: 6px; padding: 7px 10px; margin-bottom: 8px; }
-.picker-results { display: grid; gap: 2px; margin-top: 8px; }
-.pick { display: flex; gap: 10px; align-items: center; padding: 6px 4px; border-bottom: 1px solid var(--border); }
+.picker-tabs button { background: none; color: var(--muted); border: 0; border-bottom: 2px solid transparent; padding: 8px 12px; cursor: pointer; white-space: nowrap; }
+.picker-tabs button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.picker-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.picker-controls p { margin: 0; }
+.picker-results { display: grid; gap: 2px; margin-top: 8px; max-height: min(50vh, 460px); overflow-y: auto; }
+.picker-confirm { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px; }
+.pick { display: flex; gap: 10px; align-items: center; padding: 6px 4px; padding-inline-end: 16px; border-bottom: 1px solid var(--border); }
+.pick:has([data-pick]) { cursor: pointer; }
 
 /* Guide */
 .guide { --col: 200px; }
@@ -293,10 +298,6 @@ button.chip { border: 0; cursor: pointer; }
 .settings-list li { display: flex; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .settings-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: center; margin: 10px 0; max-width: 560px; }
 
-@media (max-width: 1100px) {
-  .channel-editor { grid-template-columns: minmax(0, 1fr); }
-  .upnext { position: static; }
-}
 @media (max-width: 760px) {
   .channels-layout { grid-template-columns: 1fr; }
   .channel-sidebar { position: static; max-height: none; }
@@ -459,8 +460,16 @@ tbody tr.picked { background: var(--surface-2); }
 .setup-list { padding-left: 24px; }
 .setup-list > li { padding: 8px 0; }
 .setup-list p { margin: 6px 0 0; }
-.schedule-slot { border: 1px solid var(--line, #363640); border-radius: 10px; padding-top: 12px; }
-.schedule-slot > p { margin: 0 14px 12px; }
+.schedule-tools { margin: 12px 0; flex-wrap: wrap; }
+.schedule-slot { border: 1px solid var(--line, #363640); border-radius: 10px; }
+.slot-summary {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
+  width: 100%; text-align: left; padding: 12px 14px;
+  border: 0; border-radius: inherit; color: var(--text); background: none; cursor: pointer;
+}
+.slot-summary span { color: var(--muted); }
+.slot-summary[aria-expanded="true"] { margin-bottom: 10px; color: var(--accent); }
+.slot-summary:hover { background: var(--surface-2); }
 .connection > details { grid-column: 1 / -1; min-width: 0; }
 .connection > details > summary { cursor: pointer; }
 

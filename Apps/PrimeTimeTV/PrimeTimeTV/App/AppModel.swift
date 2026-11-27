@@ -18,7 +18,7 @@ struct Toast: Equatable {
 }
 
 enum BannerAction: Equatable {
-    case startOver, returnToLive, favorite, guide, keypad, lastChannel, tracks, library, settings
+    case startOver, returnToLive, favorite, guide, keypad, lastChannel, tracks, library, settings, sleepTimer
 }
 
 /// The on-screen keypad (the Siri Remote has no number keys).
@@ -33,7 +33,7 @@ struct KeypadState: Equatable {
 /// the settings and server screens use native focus.
 @MainActor @Observable
 final class AppModel {
-    enum Screen: Equatable { case connecting, setup, player, guide, library, onDemand, settings }
+    enum Screen: Equatable { case connecting, setup, player, guide, library, onDemand, settings, sleeping }
 
     private static let serverKey = "server"
     private static let lastChannelKey = "lastChannel"
@@ -58,6 +58,18 @@ final class AppModel {
     // Overlays
     private(set) var bannerVisible = false
     var tracksPickerVisible = false
+    var sleepTimerPickerVisible = false
+    private(set) var sleepAtProgramEnd = false
+    private var sleepDeadline: ContinuousClock.Instant?
+    var sleepTimerActive: Bool { sleepDeadline != nil || sleepAtProgramEnd }
+    var sleepTimerEndsAt: Date? {
+        guard let sleepDeadline else { return nil }
+        let remaining = sleepClock.now.duration(to: sleepDeadline).components
+        return Date().addingTimeInterval(Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
+    }
+    var canSleepAtProgramEnd: Bool {
+        screen == .onDemand ? onDemand.playing != nil : live.status == .playing && live.hasScheduledProgram
+    }
     /// Select on the banner moves focus onto its buttons.
     private(set) var bannerFocus: Int?
     private(set) var keypad: KeypadState?
@@ -75,7 +87,9 @@ final class AppModel {
     var reduceMotion: Bool { reduceMotionAlways || UIAccessibility.isReduceMotionEnabled }
 
     /// While true, the root controller sends every press here instead of the focus engine.
-    var capturesRemote: Bool { !tracksPickerVisible && (keypad != nil || screen == .player || screen == .guide) }
+    var capturesRemote: Bool {
+        !tracksPickerVisible && !sleepTimerPickerVisible && (keypad != nil || screen == .player || screen == .guide)
+    }
 
     var serverAddress: String { UserDefaults.standard.string(forKey: Self.serverKey) ?? "" }
 
@@ -84,6 +98,8 @@ final class AppModel {
     @ObservationIgnored private var numberTask: Task<Void, Never>?
     @ObservationIgnored private var keypadTask: Task<Void, Never>?
     @ObservationIgnored private var transitionTask: Task<Void, Never>?
+    @ObservationIgnored private var sleepTimerTask: Task<Void, Never>?
+    private let sleepClock = ContinuousClock()
     @ObservationIgnored private var cachedTransitionURL: URL?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var lineupLoaded = Date.distantPast
@@ -94,7 +110,12 @@ final class AppModel {
         live.onAiringChanged = { [weak self] _ in self?.airingChanged() }
         live.onWatched = { [weak self] airing in self?.reportWatched(airing) }
         live.onProblem = { [weak self] airing, message in self?.reportProblem(airing, message: message) }
+        live.onProgramEnded = { [weak self] in
+            guard let self, [.player, .guide, .settings].contains(self.screen) else { return }
+            _ = self.sleepAfterProgramIfArmed()
+        }
         onDemand.onFinished = { [weak self] in self?.backToLibrary() }
+        onDemand.onProgramEnded = { [weak self] in self?.sleepAfterProgramIfArmed() ?? false }
     }
 
     // MARK: Connecting
@@ -143,6 +164,7 @@ final class AppModel {
 
     func connect(address: String) -> String? {
         guard let url = APIClient.serverURL(from: address) else { return APIError.invalidAddress.errorDescription }
+        setSleepTimer(nil)
         live.stop()
         connect(to: url, boot: true)
         return nil
@@ -200,7 +222,7 @@ final class AppModel {
 
     func tune(_ channel: ChannelSummary, transition: Bool = true) {
         guard let api else { return }
-        if screen == .onDemand { Task { await onDemand.stop(ended: false) } }
+        onDemand.stop()
         if let current = live.channel, current.id != channel.id {
             previousChannelNumber = current.number
             UserDefaults.standard.set(current.number, forKey: Self.previousChannelKey)
@@ -275,13 +297,16 @@ final class AppModel {
 
     // MARK: Banner
 
+    static let bannerColumns = 5
+
     var bannerActions: [BannerAction] {
         var actions: [BannerAction] = []
         if live.status == .playing, live.current?.airingKind == "live" {
             if live.isBehindLive { actions.append(.returnToLive) }
         } else if live.status == .playing { actions.append(live.isBehindLive ? .returnToLive : .startOver) }
-        actions += [.favorite, .guide, .library, .settings, .keypad]
+        actions += [.favorite, .guide, .keypad]
         if live.status == .playing { actions.append(.tracks) }
+        actions += [.library, .settings, .sleepTimer]
         if previousChannelNumber != nil { actions.append(.lastChannel) }
         return actions
     }
@@ -336,7 +361,64 @@ final class AppModel {
             tuneLastChannel()
         case .tracks:
             tracksPickerVisible = true
+        case .sleepTimer:
+            sleepTimerPickerVisible = true
         }
+    }
+
+    // MARK: Sleep Timer
+
+    func setSleepTimer(_ duration: Duration?) {
+        sleepTimerPickerVisible = false
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepDeadline = nil
+        sleepAtProgramEnd = false
+        live.stopsAfterProgram = false
+        guard let duration else { return }
+        let deadline = sleepClock.now.advanced(by: duration)
+        sleepDeadline = deadline
+        sleepTimerTask = Task { [weak self, sleepClock] in
+            try? await sleepClock.sleep(until: deadline)
+            guard !Task.isCancelled else { return }
+            self?.expireSleepTimerIfDue()
+        }
+    }
+
+    func setSleepTimerAtProgramEnd() {
+        guard canSleepAtProgramEnd else { return }
+        setSleepTimer(nil)
+        sleepAtProgramEnd = true
+        live.stopsAfterProgram = true
+    }
+
+    private func expireSleepTimerIfDue() {
+        guard let sleepDeadline, sleepClock.now >= sleepDeadline else { return }
+        stopForSleepTimer()
+    }
+
+    private func sleepAfterProgramIfArmed() -> Bool {
+        guard sleepAtProgramEnd else { return false }
+        stopForSleepTimer()
+        return true
+    }
+
+    private func stopForSleepTimer() {
+        screen = .sleeping
+        tracksPickerVisible = false
+        hideBanner()
+        closeOverlays()
+        toast = nil
+        stopTransition()
+        live.stop()
+        onDemand.stop()
+        setSleepTimer(nil)
+    }
+
+    func foreground() {
+        expireSleepTimerIfDue()
+        refresh()
+        if screen != .sleeping { live.resumeAfterBackground() }
     }
 
     // MARK: Transitions and toasts
@@ -363,10 +445,15 @@ final class AppModel {
                 waited += 1
             }
             guard !Task.isCancelled else { return }
-            self?.transitionVisible = false
-            self?.transitionPlayer.pause()
-            self?.transitionPlayer.replaceCurrentItem(with: nil)
+            self?.stopTransition()
         }
+    }
+
+    private func stopTransition() {
+        transitionTask?.cancel()
+        transitionVisible = false
+        transitionPlayer.pause()
+        transitionPlayer.replaceCurrentItem(with: nil)
     }
 
     private func prepareTransitionClip() {
@@ -541,7 +628,10 @@ final class AppModel {
 
     func openOnDemand(_ item: OnDemandItem, fromBeginning: Bool = false, shuffled: Bool = false) {
         Task {
-            if await onDemand.start(item, fromBeginning: fromBeginning, shuffled: shuffled, settings: settings) {
+            guard screen == .library else { return }
+            let started = await onDemand.start(item, fromBeginning: fromBeginning, shuffled: shuffled, settings: settings)
+            guard screen == .library else { return }
+            if started {
                 if !reduceMotion, settings.transition != .none { showTransition() }
                 screen = .onDemand
             } else {
@@ -551,7 +641,7 @@ final class AppModel {
     }
 
     func backToLibrary() {
-        Task { await onDemand.stop(ended: false) }
+        onDemand.stop()
         screen = .library
         if let api { Task { await onDemand.load(api: api) } }
     }
@@ -663,9 +753,12 @@ final class AppModel {
     private func playerKey(_ key: RemoteKey) {
         if bannerVisible, let focus = bannerFocus {
             let actions = bannerActions
+            let columns = Self.bannerColumns
             switch key {
             case .left: bannerFocus = max(0, focus - 1)
             case .right: bannerFocus = min(actions.count - 1, focus + 1)
+            case .up: if focus >= columns { bannerFocus = focus - columns }
+            case .down: if focus < columns, actions.count > columns { bannerFocus = min(actions.count - 1, focus + columns) }
             case .select: run(actions[min(focus, actions.count - 1)])
             case .playPause: live.togglePause()
             default: bannerFocus = nil

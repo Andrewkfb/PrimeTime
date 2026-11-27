@@ -13,5 +13,6 @@ xcrun swiftc -parse-as-library -swift-version 6 -emit-library -emit-module -modu
     -o "$fixture_dir/libPrimeTimeCore.dylib" -emit-module-path "$fixture_dir/PrimeTimeCore.swiftmodule"
 xcrun swiftc -parse-as-library -swift-version 6 -I "$fixture_dir" -L "$fixture_dir" -lPrimeTimeCore \
     -Xlinker -rpath -Xlinker "$fixture_dir" Apps/PrimeTimeTV/PrimeTimeTV/Player/PlaybackTracks.swift \
-    Apps/PrimeTimeTV/PrimeTimeTV/Player/LivePlayer.swift Tests/PlaybackProbes/LiveRecoveryProbe.swift -o "$fixture_dir/probe"
+    Apps/PrimeTimeTV/PrimeTimeTV/Player/LivePlayer.swift Apps/PrimeTimeTV/PrimeTimeTV/Library/OnDemandModel.swift \
+    Tests/PlaybackProbes/LiveRecoveryProbe.swift -o "$fixture_dir/probe"
 "$fixture_dir/probe" "$fixture_dir/media.mp4"

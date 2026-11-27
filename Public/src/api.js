@@ -45,6 +45,7 @@ async function waitForServer({ initialDelay = 1200, interval = 700, timeout = 30
 
 export const api = {
   setup: () => request("GET", "/api/setup"),
+  jellyfinViewing: () => request("GET", "/api/setup/jellyfin-live-tv"),
   jellyfinConnection: () => request("GET", "/api/setup/jellyfin"),
   connectJellyfin: (body) => request("POST", "/api/setup/jellyfin", body, SETUP_HEADERS),
   jellyfinUsers: () => request("GET", "/api/setup/jellyfin/users"),
@@ -68,6 +69,8 @@ export const api = {
   search: (params) => request("GET", "/api/library/search?" + new URLSearchParams(params)),
 
   channels: () => request("GET", "/api/channels"),
+  channelLineup: () => request("GET", "/api/channels/lineup"),
+  nextChannelNumber: () => request("GET", "/api/channels/next-number"),
   channel: (id) => request("GET", `/api/channels/${id}`),
   createChannel: (draft) => request("POST", "/api/channels", draft),
   saveChannel: (id, draft) => request("PUT", `/api/channels/${id}`, draft),
@@ -101,7 +104,7 @@ export const api = {
   logoSuggestions: (id) => request("GET", `/api/channels/${id}/logo-suggestions`),
 
   ruleFields: () => request("GET", "/api/rules/fields"),
-  ruleSuggestions: (field) => request("GET", "/api/rules/suggestions?" + new URLSearchParams({ field })),
+  ruleSuggestions: (field, q = "") => request("GET", "/api/rules/suggestions?" + new URLSearchParams(q ? { field, q } : { field })),
   rulePreview: (rule, types, limit) => request("POST", "/api/rules/preview", { rule, types, limit }),
 
   collections: () => request("GET", "/api/collections"),
@@ -111,7 +114,7 @@ export const api = {
   previewCollection: (id, draft) => request("POST", "/api/collections/preview", { id, draft }),
   deleteCollection: (id) => request("DELETE", `/api/collections/${id}`),
   duplicateCollection: (id) => request("POST", `/api/collections/${id}/duplicate`),
-  copyJellyfinCollection: (id) => request("POST", `/api/collections/from-jellyfin/${id}`),
+  importJellyfinCollections: (ids) => request("POST", "/api/collections/from-jellyfin", { ids }),
   jellyfinCollection: (id) => request("GET", `/api/jellyfin-collections/${id}`),
   channelFromCollection: (id, kind) => request("POST", `/api/collections/${id}/channel`, { kind }),
   uploadCollectionImage: async (id, file) => {

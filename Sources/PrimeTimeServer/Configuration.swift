@@ -16,6 +16,7 @@ struct ServerConfiguration: Sendable {
     let webhookSecret: String?
     /// Optional fanart.tv personal API key, for channel logo suggestions.
     let fanartKey: String?
+    let liveTVAdapterURL: URL?
 
     /// `loadSavedCredentials` also reads `credentials.json` from the config directory when the environment
     /// has no Jellyfin settings. The server passes true; it is opt-in so tests never read a real config directory.
@@ -31,6 +32,14 @@ struct ServerConfiguration: Sendable {
         webhookSecret = secret.isEmpty ? nil : secret
         let fanart = environment["FANART_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         fanartKey = fanart.isEmpty ? nil : fanart
+        if let adapter = environment["PRIMETIME_LIVETV_ADAPTER_URL"], !adapter.isEmpty {
+            guard let origin = LiveTVAdapter.origin(adapter) else {
+                throw ConfigurationError("PRIMETIME_LIVETV_ADAPTER_URL must be an HTTP(S) origin.")
+            }
+            liveTVAdapterURL = origin
+        } else {
+            liveTVAdapterURL = nil
+        }
         let url = environment["JELLYFIN_URL"] ?? ""
         let key = environment["JELLYFIN_API_KEY"] ?? ""
         if url.isEmpty && key.isEmpty {

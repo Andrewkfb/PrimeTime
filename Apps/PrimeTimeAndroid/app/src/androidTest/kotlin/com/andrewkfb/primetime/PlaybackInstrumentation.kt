@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
 import android.view.KeyEvent
+import android.view.WindowManager
 import android.os.Bundle
 import androidx.media3.common.Player
 import androidx.media3.common.C
@@ -15,6 +16,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.andrewkfb.primetime.core.*
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** First-party device test runner: real Media3 + fixture HTTP, with no additional test framework. */
 class PlaybackInstrumentation : Instrumentation() {
@@ -102,6 +105,43 @@ class PlaybackInstrumentation : Instrumentation() {
             until("guide hold-Select favorite", 5_000) { model.channels.channels.first { it.id == selected.id }.favorite != beforeFavorite }
             check(main { model.screen == Screen.GUIDE && model.playback.channel?.id == beforeTune }) { "Hold-Select also tuned the channel" }
             passed += "Guide preview and hold-Select favorite without tuning"
+
+            main { model.tune(channels.channels.first { it.number == 101 }) }
+            until("live playback before sleep timer", 15_000) { model.playback.player.isPlaying }
+            main {
+                model.setSleepTimer(150.milliseconds)
+                model.setSleepTimer(5.seconds)
+            }
+            Thread.sleep(350)
+            check(main { model.sleepTimerActive && model.screen == Screen.LIVE }) { "Replaced sleep timer still fired" }
+            main { model.setSleepTimer(null); model.setSleepTimer(150.milliseconds); model.setSleepTimer(null) }
+            Thread.sleep(350)
+            check(main { !model.sleepTimerActive && model.screen == Screen.LIVE }) { "Canceled sleep timer still fired" }
+            main { model.setSleepTimer(150.milliseconds); model.navigate(Screen.GUIDE) }
+            until("sleep elapsed while in guide", 5_000) {
+                model.screen == Screen.SLEEPING && model.playback.player.mediaItemCount == 0 &&
+                    activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON == 0
+            }
+            main { model.background(); model.foreground() }
+            check(main { model.screen == Screen.SLEEPING && !model.playback.player.isPlaying }) { "Foreground resumed sleeping playback" }
+            sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            until("open guide after sleep", 5_000) { model.screen == Screen.GUIDE && model.playback.channel == null }
+            passed += "Sleep timer replaces, cancels and stops playback with screen timeout restored"
+
+            main { model.tune(channels.channels.first { it.number == 101 }) }
+            until("scheduled program available for sleep", 15_000) { model.canSleepAtProgramEnd }
+            main {
+                model.setSleepTimerAtProgramEnd()
+                model.tune(channels.channels.first { it.number == 103 })
+            }
+            until("new channel armed for sleep", 15_000) { model.playback.player.isPlaying && model.playback.current?.channelID == 3 }
+            check(main { model.sleepAtProgramEnd && model.playback.player.mediaItemCount == 1 }) { "Program end timer queued a successor on the new channel" }
+            until("sleep at live program end", 15_000) { model.screen == Screen.SLEEPING && model.playback.player.mediaItemCount == 0 }
+            main { model.play(demand, beginning = true) }
+            until("on-demand before program end sleep", 15_000) { model.screen == Screen.DEMAND && model.playback.player.isPlaying }
+            main { model.setSleepTimerAtProgramEnd() }
+            until("sleep at on-demand program end", 15_000) { model.screen == Screen.SLEEPING && model.playback.player.mediaItemCount == 0 }
+            passed += "Program end sleep follows channel changes and stops on-demand playback"
             main { activity.finish() }
             finish(Activity.RESULT_OK, Bundle().apply {
                 putString("stream", "PASS (${passed.size}):\n" + passed.joinToString("\n"))

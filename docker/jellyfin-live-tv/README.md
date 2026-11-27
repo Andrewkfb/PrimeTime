@@ -8,6 +8,24 @@ The adapter consumes PrimeTime's existing APIs. It does not own schedules, acces
 
 First configure PrimeTime normally, sync the library, create channels, and confirm that its separate non-admin playback token is verified. The adapter receives only the verified playback URLs already issued by PrimeTime; **do not give it `JELLYFIN_API_KEY` or another admin credential**.
 
+### GHCR tester install or upgrade
+
+Use the release copy of `docker-compose.ghcr.yml` in your install directory. It needs only Docker Compose and the published images. Set `PRIMETIME_BIND_IP` to the host's LAN IP and `PRIMETIME_CONFIG_DIR` to the absolute path of its persistent config directory, writable by UID/GID 10001. In `.env`, set `PRIMETIME_TAG` to a released `sha-<seven-character-commit>` tag shared by PrimeTime, Streamlink and the adapter. The default is `latest`. Use a confirmed shared tag for a test whose build needs to be reproducible.
+
+Once the adapter image at `ghcr.io/andrewkfb/primetime-jellyfin-live-tv` is available to your registry account, validate, pull and start the profile:
+
+```sh
+docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv config --quiet
+docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv pull
+docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv up -d
+```
+
+For an upgrade, keep the same install directory, Compose project name, persistent config, private `.env` and LAN IP. Back up stopped PrimeTime config before upgrading, and record the old and new image tags. Replace the Compose file, update `PRIMETIME_TAG` and run the same commands. Keeping the LAN IP keeps the advertised tuner URL. If the adapter package is private, use an account granted read access to the package and authenticate locally with `docker login ghcr.io`.
+
+To disable the adapter, stop it with `docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv stop jellyfin-live-tv` and remove or disable its tuner in Jellyfin.
+
+### Local source build
+
 From the `docker` directory, with the normal private Compose environment loaded:
 
 ```sh
@@ -18,6 +36,8 @@ docker compose -f docker-compose.yml -f docker-compose.live-tv.yml \
 The overlay is opt-in: the normal Compose file neither builds nor starts this adapter. It publishes port **8091** on `PRIMETIME_BIND_IP`. No media/config volumes or provider secrets are mounted in the adapter. Jellyfin must reach both that LAN address and PrimeTime on port **8090**. The adapter must reach PrimeTime and the media addresses in `JELLYFIN_PLAYBACK_URL` (or `JELLYFIN_URL` if no playback override exists).
 
 ## Add to Jellyfin
+
+In PrimeTime, **Channels → Watch in Jellyfin** opens these steps after you save a channel. Its status check shows the last playback-user verification, whether PrimeTime can reach the adapter, its configured capacity and the number of channels the adapter lists. Confirm tuner import, guide mapping and actual playback in Jellyfin.
 
 1. Open **Dashboard → Live TV → Tuner Devices → Add**.
 2. Choose **HDHomeRun** and enter `http://NAS-LAN-IP:8091` manually. UDP/SSDP auto-detection is not implemented; using the address is the supported setup path. Leave hardware-transcoding options off; this is a software adapter.
@@ -52,6 +72,8 @@ Playback URLs stay in adapter memory. A loopback-only, per-clip capability proxy
 | `LIVETV_TUNERS` | Concurrent incoming streams, default `1`, range `1..4` |
 
 Origins must be HTTP(S), without embedded credentials, query, fragment or path prefix. The overlay sets both public origins from `PRIMETIME_BIND_IP`. Adjust its environment if Jellyfin needs different addresses. The container healthcheck assumes the default listen port.
+
+PrimeTime's **Watch in Jellyfin** status checks use the internal `PRIMETIME_LIVETV_ADAPTER_URL` on the **PrimeTime server**, which Compose defaults to `http://jellyfin-live-tv:8091`. Set it to the adapter's internal HTTP(S) origin for a separate deployment. The tuner address shown to users comes from the adapter's advertised public origin when available.
 
 To disable, stop just this service (then remove/disable the tuner in Jellyfin):
 

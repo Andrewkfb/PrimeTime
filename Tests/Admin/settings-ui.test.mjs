@@ -22,15 +22,15 @@ test('a healthy server reports nothing to fix, and disabled live streaming hides
   assert.equal(live[0].action.jump, 'live-panel');
 });
 
-test('TV playback credential problems link to the Jellyfin connection controls', () => {
+test('Playback user states link to the Jellyfin connection controls', () => {
   for (const credential of ['missing', 'unverified or unavailable', 'not configured']) {
     const [first] = items({ playbackCredential: credential });
-    assert.equal(first.level, 'problem');
+    assert.equal(first.level, credential === 'missing' ? 'warning' : 'problem');
     assert.equal(first.action.jump, 'jellyfin-panel');
     assert.equal(first.action.href, '#/settings?section=jellyfin-panel');
     assert.ok(health.SETTINGS_TARGETS.includes(first.action.jump));
   }
-  assert.match(items({ playbackCredential: 'missing' })[0].title, /TV playback is not set up/);
+  assert.match(items({ playbackCredential: 'missing' })[0].title, /Playback user setup is incomplete/);
   assert.equal(items({ jellyfinVersion: null }).at(0).action.jump, 'jellyfin-panel');
 });
 
@@ -58,26 +58,54 @@ test('sync failures link to Library sync and low horizons link to each channel',
 });
 
 test('problems are listed before warnings', () => {
-  const list = items({ logging: 'unavailable', playbackCredential: 'missing' });
+  const list = items({ logging: 'unavailable', playbackCredential: 'unverified or unavailable' });
   assert.deepEqual(list.map(i => i.level), ['problem', 'warning']);
 });
 
-const integrations = load(['settings-integrations.js'], { toast() {} }, '({ integrationsHTML, guideURL })');
+const integrations = load(['settings-integrations.js'], { toast() {} }, '({ integrationsHTML, guideURL, renderIntegrations })');
 
-test('Integrations shows the existing XMLTV URL separately from optional adapter steps', () => {
+test('Integrations shows XMLTV alongside separate Jellyfin setup and playback checks', () => {
   const html = integrations.integrationsHTML({ origin: 'http://192.168.1.20:8090', hostname: '192.168.1.20' });
   assert.equal(integrations.guideURL('http://nas:8090'), 'http://nas:8090/api/guide.xml?days=7');
   assert.match(html, /value="http:\/\/192\.168\.1\.20:8090\/api\/guide\.xml\?days=7"/);
   assert.match(html, /XMLTV guide <span class="badge ok">Available/);
-  assert.match(html, /Optional add-on/);
-  assert.match(html, /can't tell whether it is installed or running/);
-  assert.match(html, /--profile jellyfin-live-tv up -d --build jellyfin-live-tv/);
+  assert.match(html, /Watch in Jellyfin/);
+  assert.match(html, /--profile jellyfin-live-tv up -d<\/code>/);
   assert.match(html, /http:\/\/192\.168\.1\.20:8091/);
   assert.match(html, /channels\.m3u/);
   assert.match(html, /Dashboard → Live TV → Tuner Devices → Add/);
+  for (const step of ['Verify the playback user', 'Import the tuner', 'Add the guide', 'Check the channel mappings', 'Check playback']) {
+    assert.ok(html.includes(`<li><b>${step}.`));
+  }
   // The adapter steps are collapsed; the export is not.
   assert.ok(html.indexOf('<details') > html.indexOf('guide.xml'));
   assert.doesNotMatch(html, /api_key=|apikey=|token=|X-Emby/i);
+});
+
+test('Watch in Jellyfin reports observed service state and keeps playback a separate step', async () => {
+  let status = { playbackCredential: 'verified non-admin', adapter: 'reachable', tunerCount: 2, channelCount: 1,
+    tunerURL: 'http://tuner:8091' };
+  const { renderIntegrations } = load(['settings-integrations.js'], {
+    api: { jellyfinViewing: async () => status },
+  }, '({ renderIntegrations })');
+  const el = new Element();
+  renderIntegrations(el, { origin: 'http://nas:8090', hostname: 'nas' }, { showViewing: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(el.querySelector('[data-tuner-status]').textContent, /Adapter reachable from PrimeTime.*2 concurrent streams.*lists 1 channel/);
+  assert.match(el.querySelector('[data-playback-status]').textContent, /verified a regular playback user/);
+  assert.equal(el.querySelector('[data-copy-source="tuner"]').value, 'http://tuner:8091');
+  assert.equal(el.querySelector('[data-copy-source="m3u"]').value, 'http://tuner:8091/channels.m3u');
+  assert.match(el.all, /Check playback.*Watch until the next program begins/);
+  assert.equal(el.querySelector('[data-playback-confirmed]').textContent, undefined);
+  await el.querySelector('[data-confirm-playback]').fire('click');
+  assert.equal(el.querySelector('[data-playback-confirmed]').textContent, 'You confirmed playback in Jellyfin.');
+  assert.match(el.all, /Do this later/);
+
+  status = { playbackCredential: 'missing', adapter: 'unreachable' };
+  await el.querySelector('[data-check-viewing]').fire('click');
+  assert.match(el.querySelector('[data-tuner-status]').textContent, /couldn't reach the adapter/);
+  assert.match(el.querySelector('[data-playback-status]').textContent, /Choose a playback user/);
+  assert.equal(el.querySelector('[data-copy-source="tuner"]').value, 'http://nas:8091');
 });
 
 test('Integrations warns when the page is opened on a local-only address', () => {
@@ -176,6 +204,8 @@ test('a failed TV save keeps the draft and says why', async () => {
 test('Settings wiring: sections, integrations destination, beforeunload covers TV settings', () => {
   const settings = readFileSync(new URL('../../Public/src/settings.js', import.meta.url), 'utf8');
   const main = readFileSync(new URL('../../Public/src/main.js', import.meta.url), 'utf8');
+  const index = readFileSync(new URL('../../Public/index.html', import.meta.url), 'utf8');
+  assert.deepEqual(Array.from(index.matchAll(/data-nav="([^"]+)"/g), match => match[1]), ['channels', 'guide', 'collections', 'library', 'settings']);
   for (const id of ['settings-channels', 'settings-tv', 'settings-integrations', 'settings-library', 'settings-system',
     'groups-panel', 'renumber-panel', 'appletv-panel', 'live-panel', 'integrations-panel', 'jellyfin-panel', 'batches-panel',
     'backup-panel', 'system-panel', 'logs-panel', 'playout-panel', 'appearance-panel', 'health-panel']) {
@@ -183,6 +213,10 @@ test('Settings wiring: sections, integrations destination, beforeunload covers T
   }
   for (const id of health.SETTINGS_TARGETS) assert.match(settings, new RegExp(`"${id}"`), id);
   assert.match(settings, /renderConnectionPanel\(/);
+  assert.match(settings, /Optional TV apps/);
+  assert.match(settings, /<details class="panel" id="tv-options">/);
+  assert.match(settings, /data-refresh-health/);
+  assert.doesNotMatch(settings, /setInterval\(loadSystem/);
   assert.match(settings, /renderLogsPanel\(/);
   assert.match(main, /hasUnsavedSettings\(\)\) event\.preventDefault/);
   assert.match(main, /renderSettings\(view, query\)/);

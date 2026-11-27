@@ -115,7 +115,7 @@ struct InfoBanner: View {
             side
         }
         .padding(.leading, 36).padding(.trailing, 40).padding(.vertical, 34)
-        .frame(height: 280)
+        .frame(height: 306)
         .glass(cornerRadius: 46)
     }
 
@@ -228,11 +228,16 @@ struct InfoBanner: View {
                 Text(next.detailLine).font(.system(size: 23)).foregroundStyle(Theme.ink2).lineLimit(1).padding(.top, 4)
             }
             Spacer(minLength: 0)
-            HStack(spacing: 12) {
-                ForEach(Array(model.bannerActions.enumerated()), id: \.offset) { index, action in
-                    BannerButton(action: action, channel: channel, lastChannel: model.previousChannelNumber,
-                                 focused: model.bannerFocus == index)
+            let actions = model.bannerActions
+            let columns = AppModel.bannerColumns
+            ForEach(Array(stride(from: 0, to: actions.count, by: columns)), id: \.self) { start in
+                HStack(spacing: 12) {
+                    ForEach(start..<min(start + columns, actions.count), id: \.self) { index in
+                        BannerButton(action: actions[index], channel: channel, lastChannel: model.previousChannelNumber,
+                                     sleepTimerActive: model.sleepTimerActive, focused: model.bannerFocus == index)
+                    }
                 }
+                .padding(.top, start == 0 ? 0 : 8)
             }
         }
         .padding(.leading, 36)
@@ -246,6 +251,7 @@ struct BannerButton: View {
     var action: BannerAction
     var channel: ChannelSummary
     var lastChannel: Int?
+    var sleepTimerActive: Bool
     var focused: Bool
 
     var body: some View {
@@ -272,6 +278,7 @@ struct BannerButton: View {
         case .keypad: "circle.grid.3x3"
         case .lastChannel: "arrow.uturn.backward"
         case .tracks: "captions.bubble"
+        case .sleepTimer: sleepTimerActive ? "moon.fill" : "moon"
         }
     }
 
@@ -282,6 +289,7 @@ struct BannerButton: View {
         case .keypad: "123"
         case .library: "Library"
         case .settings: "Settings"
+        case .sleepTimer: "Sleep Timer"
         case .lastChannel: lastChannel.map(String.init)
         default: nil
         }

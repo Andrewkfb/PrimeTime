@@ -23,10 +23,11 @@ struct OnDemandPlaybackView: View {
                             Button(model.onDemand.paused ? "Play" : "Pause") { model.onDemand.togglePause() }
                             Button("Restart") { model.onDemand.restart() }
                             Button("Audio / Subtitles") { model.tracksPickerVisible = true }
+                            Button(model.sleepTimerActive ? "Sleep Timer · On" : "Sleep Timer") { model.sleepTimerPickerVisible = true }
                             Button("Back to Library") { model.backToLibrary() }
-                            if let next = model.onDemand.upNext {
-                                Text("Up Next: \(next.title)").foregroundStyle(Theme.ink2).padding(.leading, 30)
-                            }
+                        }
+                        if let next = model.onDemand.upNext {
+                            Text("Up Next: \(next.title)").foregroundStyle(Theme.ink2)
                         }
                     } else if model.onDemand.showNextPrompt, let next = model.onDemand.upNext {
                         Text("Play Next?").font(.system(size: 48, weight: .bold))

@@ -6,8 +6,11 @@ import { api } from "./api.js";
 import { escapeHTML as h, toast, formatRuntime, formatTime, navigate } from "./main.js";
 import { openPicker, openModal, closeModal, KIND_LABELS } from "./picker.js";
 import { openRuleEditor } from "./rules.js";
-import { defaultProgramming, renderProgramming } from "./programming.js";
-import { createScheduleTimeline } from "./schedule-timeline.js";
+import { openJellyfinTagPicker } from "./jellyfin-tag.js";
+import { blockingSlot, defaultProgramming, renderProgramming } from "./programming.js";
+import { createSchedulePreview } from "./schedule-timeline.js";
+import { renderSetup, setSetupDismissed, setupDismissed } from "./setup.js";
+import { renderChannelLineup } from "./channel-lineup.js";
 
 const ORDER_MODES = [
   ["custom", "Custom", "Plays your entries in the order you arrange them."],
@@ -23,19 +26,20 @@ const PICKER_TABS = [
 ];
 const COLLECTION_KINDS = ["collection", "pcollection"];
 const SECTIONS = [["sec-content", "Content"], ["sec-playback", "Playback"], ["sec-schedule", "Schedule"], ["sec-appearance", "Appearance"]];
-// Starting paths for a channel with no content. Each opens the existing picker or rule editor; none is required.
+// Optional starting paths for a channel with no content.
 const START_PATHS = [
   ["series", "One show", "Every episode; new episodes join automatically."],
   ["movie", "Selected movies", "Pick the movies this channel plays."],
   ["collections", "A collection", "A PrimeTime or Jellyfin collection, in its own order."],
   ["rule", "Automatic Smart Rule", "Whatever matches, such as a genre or decade."],
+  ["tag", "Start from a Jellyfin tag", "Match movies and shows from your synced library."],
 ];
-const EXAMPLE_LENGTH = 6;
 const COMPARE_LENGTH = 4;
 const LOGO_TYPES = ["image/png", "image/svg+xml", "image/webp", "image/jpeg"];
 
 /// Unsaved drafts by channel ID ("new" for an unsaved new channel). They survive switching channels.
 const drafts = new Map();
+const rememberedLineup = { search: "", filter: "all", returnTo: null, scroll: 0, scrollLeft: 0 };
 
 export function hasUnsavedChannels() {
   return [...drafts.values()].some((d) => d.dirty);
@@ -74,6 +78,36 @@ function fromDetail(detail) {
   };
 }
 
+function newChannelDraft(groupIDs = [], name = "") {
+  return {
+    id: null, name, number: "", logoURL: "", favorite: false, orderMode: "custom", groupIDs, entries: [],
+    followCollectionOrder: true, programming: defaultProgramming(), source: "library", liveURL: "", liveQuality: "best",
+    liveStatus: null, hasUploadedLogo: false, logo: null, dirty: true, saved: null,
+    pendingLogo: null, pendingLogoURL: null, removeUpload: false,
+  };
+}
+
+export function stageChannelEntries(entries, { detail, name = "" } = {}) {
+  const key = detail?.channel.id ?? "new";
+  let draft = drafts.get(key);
+  if (!draft?.dirty) {
+    draft = detail ? fromDetail(detail) : newChannelDraft([], name.slice(0, 80));
+    if (detail) draft.saved = JSON.stringify(draftBody(draft));
+  }
+  const keys = new Set(draft.entries.map(entryKey));
+  let added = 0;
+  for (const entry of entries) {
+    const id = entryKey(entry);
+    if (keys.has(id)) continue;
+    keys.add(id);
+    draft.entries.push({ ...entry });
+    added++;
+  }
+  draft.dirty = isDirty(draft);
+  drafts.set(key, draft);
+  return added;
+}
+
 function releaseStagedLogo(d) {
   if (d?.pendingLogoURL) URL.revokeObjectURL(d.pendingLogoURL);
   if (d) { d.pendingLogo = null; d.pendingLogoURL = null; d.removeUpload = false; }
@@ -82,21 +116,53 @@ function releaseStagedLogo(d) {
 const isProgram = (a) => a.airingKind == null || a.airingKind === "program";
 const entryKey = (e) => `${e.kind}:${e.refID}`;
 
+function editorReference(load) {
+  let cached;
+  return () => cached ??= load().catch((error) => {
+    cached = undefined;
+    throw error;
+  });
+}
+
 export function renderChannels(view, sub, query) {
-  let timeline = null;
+  let preview = null;
+  let stopSetup = null;
+  const defaultFillerClips = editorReference(api.fillerClips);
+  const programmingReferences = {
+    fillerFolders: editorReference(api.fillerFolders),
+    fillerClips: (folder = "", query = "") => folder || query ? api.fillerClips(folder, query) : defaultFillerClips(),
+    playout: editorReference(api.playout),
+  };
   const state = {
     channels: [], groups: [], liveEnabled: false, filter: query.get("group") || "all", search: "",
     selected: sub[0] === "new" ? "new" : sub[0] ? Number(sub[0]) : null,
-    previewTimer: null, liveTimer: null, disposed: false, confirmDelete: false, confirmDuplicate: false, dragIndex: null,
-    previewDate: "", previewRun: 0, exampleRun: 0, compareRun: 0,
-    // Each collection's own list, for marking collection blocks in the order example (per page visit).
+    liveTimer: null, disposed: false, confirmDelete: false, confirmDuplicate: false, dragIndex: null,
+    previewDate: "", compareRun: 0, compareKey: null,
+    // Each collection's own list, for marking collection blocks in Preview (per editor visit).
     collectionInfo: new Map(),
   };
+  const guidedDraft = state.selected === "new" && query.get("setup") === "channel" && !setupDismissed();
+  const showViewingHandoff = Number.isInteger(state.selected) && query.get("watch") === "jellyfin" && !setupDismissed();
+  let scheduleCheck = 0;
 
   view.innerHTML = `
     <div class="page-head"><h1>Channels</h1><span class="spacer"></span>
+      ${state.selected != null ? '<a class="btn" href="#/channels" id="back-to-lineup">Back to lineup</a>' : ""}
+      <a class="btn" id="watch-in-jellyfin" href="#/settings?section=integrations-panel" hidden>Watch in Jellyfin</a>
       <button type="button" class="btn primary" id="new-channel">New channel</button></div>
-    <div class="channels-layout">
+    <section class="panel channel-setup" id="first-channel-saved" hidden>
+      <h2>Your first channel is saved</h2>
+      <p class="meta" id="first-channel-status" role="status">You can set up playback in Jellyfin now or come back later.</p>
+      <div class="field-row">
+        <a class="btn primary" id="first-channel-watch" href="#/settings?section=integrations-panel">Watch in Jellyfin</a>
+        <button type="button" class="btn primary" id="first-channel-content" hidden>Review content</button>
+        <a class="btn" href="#/channels">Do this later</a>
+      </div>
+    </section>
+    <section class="panel channel-setup" id="channel-setup" tabindex="-1" aria-labelledby="channel-setup-heading" hidden></section>
+    <section id="channel-lineup"${state.selected != null ? " hidden" : ""}><p class="empty">Loading…</p></section>
+    <div class="channels-layout" id="channels-layout"${state.selected == null ? " hidden" : ""}>
+      <label class="field channel-switcher"><span>Switch channel</span><select id="channel-switcher"></select></label>
       <aside class="channel-sidebar">
         <input type="search" id="channel-search" placeholder="Search name or number" aria-label="Search channels">
         <select id="channel-filter" aria-label="Filter by group"></select>
@@ -105,26 +171,120 @@ export function renderChannels(view, sub, query) {
       <section class="channel-editor" id="editor"><p class="empty">Loading…</p></section>
     </div>`;
 
-  view.querySelector("#new-channel").addEventListener("click", () => navigate(["channels", "new"]));
+  function showEmptyLineup(focus = false) {
+    const lineup = view.querySelector("#channel-lineup");
+    const setup = view.querySelector("#channel-setup");
+    const newChannel = view.querySelector("#new-channel");
+    const skipped = setupDismissed();
+    stopSetup?.();
+    stopSetup = null;
+    setup.innerHTML = "";
+    setup.hidden = skipped;
+    lineup.hidden = !skipped;
+    newChannel.hidden = !skipped;
+    if (skipped) {
+      lineup.innerHTML = `<p class="empty">No channels yet. <button type="button" class="btn small" data-resume-setup>Resume setup</button></p>
+        ${drafts.has("new") ? '<p><a href="#/channels/new">Resume new channel draft</a></p>' : ""}`;
+      lineup.querySelector("[data-resume-setup]").addEventListener("click", () => {
+        setSetupDismissed(false);
+        showEmptyLineup(true);
+      });
+      if (focus) newChannel.focus();
+      return;
+    }
+    stopSetup = renderSetup(setup, { channelCount: 0, onSkip: () => {
+      setSetupDismissed(true);
+      showEmptyLineup(true);
+    } });
+    if (focus) setup.focus();
+  }
+
+  async function checkFirstChannelSchedule() {
+    if (!showViewingHandoff) return;
+    const notice = view.querySelector("#first-channel-saved");
+    if (notice.hidden) return;
+    const run = ++scheduleCheck;
+    const data = await api.channelLineup().catch(() => null);
+    if (state.disposed || run !== scheduleCheck) return;
+    const row = data?.channels.find(({ channel }) => channel.id === state.selected);
+    const needsMedia = row && !row.hasScheduledMedia && !row.isLive;
+    notice.querySelector("#first-channel-status").textContent = needsMedia
+      ? "Nothing playable is scheduled yet. Add content or adjust the schedule, then save again."
+      : "You can set up playback in Jellyfin now or come back later.";
+    notice.querySelector("#first-channel-watch").hidden = !!needsMedia;
+    notice.querySelector("#first-channel-content").hidden = !needsMedia;
+  }
+
+  view.querySelector("#first-channel-content").addEventListener("click", () => {
+    view.querySelector("#sec-content")?.scrollIntoView();
+    view.querySelector("#add-content")?.focus({ preventScroll: true });
+  });
+
+  view.querySelector("#new-channel").addEventListener("click", () => {
+    const group = state.selected == null ? rememberedLineup.filter : state.filter;
+    navigate(["channels", "new"], /^\d+$/.test(group) ? new URLSearchParams({ group }) : undefined);
+  });
   view.querySelector("#channel-search").addEventListener("input", (e) => { state.search = e.target.value.trim().toLowerCase(); renderList(); });
   view.querySelector("#channel-filter").addEventListener("change", (e) => { state.filter = e.target.value; renderList(); });
+  view.querySelector("#channel-switcher").addEventListener("change", (e) => {
+    if (e.target.value) navigate(["channels", e.target.value]);
+  });
 
   load();
 
   async function load() {
-    try {
-      const [data, live] = await Promise.all([api.channels(), api.liveSettings()]);
-      state.liveEnabled = live.enabled;
-      if (state.disposed) return;
-      state.channels = data.channels;
-      state.groups = data.groups;
-    } catch (error) {
-      document.getElementById("editor").innerHTML = `<p class="empty">${h(error.message)}</p>`;
+    if (state.selected == null) {
+      const lineup = view.querySelector("#channel-lineup");
+      try {
+        const data = await api.channelLineup();
+        if (state.disposed) return;
+        const resume = query.get("setup") === "resume";
+        if (resume) {
+          setSetupDismissed(false);
+          const remaining = new URLSearchParams(query);
+          remaining.delete("setup");
+          history.replaceState(null, "", "#/channels" + (remaining.size ? "?" + remaining : ""));
+        }
+        if (data.channels.length) {
+          if (query.has("group")) rememberedLineup.filter = state.filter;
+          view.querySelector("#watch-in-jellyfin").hidden = false;
+          renderChannelLineup(lineup, data, {
+            memory: rememberedLineup, isDisposed: () => state.disposed,
+            isDirty: (id) => drafts.get(id)?.dirty,
+            resumeDraft: drafts.has("new"),
+            onRenumber: updateRenumberedDrafts,
+            showRenumber: query.get("action") === "renumber",
+          });
+        } else {
+          showEmptyLineup(resume);
+        }
+      } catch (error) {
+        if (!state.disposed) lineup.innerHTML = `<p class="empty">${h(error.message)}</p>`;
+      }
       return;
     }
-    if (state.selected == null && state.channels.length) {
-      navigate(["channels", String(state.channels[0].id)]);
+    try {
+      const [data, live, next] = await Promise.all([
+        api.channels(), api.liveSettings(),
+        state.selected === "new" ? api.nextChannelNumber().catch(() => null) : null,
+      ]);
+      state.liveEnabled = live.enabled;
+      if (state.disposed) return;
+      state.nextNumber = next?.number;
+      state.numberingFull = !!next && next.number == null;
+      state.channels = data.channels;
+      state.groups = data.groups;
+      view.querySelector("#watch-in-jellyfin").hidden = state.channels.length === 0;
+      view.querySelector("#first-channel-saved").hidden = !showViewingHandoff || !state.channels.some(channel => channel.id === state.selected);
+      checkFirstChannelSchedule();
+    } catch (error) {
+      if (!state.disposed) view.querySelector("#editor").innerHTML = `<p class="empty">${h(error.message)}</p>`;
       return;
+    }
+    if (!["all", "favorites"].includes(state.filter) && !state.groups.some((group) => group.id === Number(state.filter))) state.filter = "all";
+    if (rememberedLineup.returnTo != null && typeof window !== "undefined") {
+      view.querySelector("#back-to-lineup").focus?.({ preventScroll: true });
+      window.scrollTo(0, 0);
     }
     renderFilter();
     renderList();
@@ -141,6 +301,7 @@ export function renderChannels(view, sub, query) {
 
   function renderList() {
     const list = document.getElementById("channel-list");
+    const switcher = document.getElementById("channel-switcher");
     let channels = state.channels;
     if (state.filter === "favorites") channels = channels.filter((c) => c.favorite);
     else if (state.filter !== "all") channels = channels.filter((c) => c.groupIDs.includes(Number(state.filter)));
@@ -159,37 +320,38 @@ export function renderChannels(view, sub, query) {
         <span class="unsaved-dot" aria-label="Unsaved">●</span></a></li>`);
     }
     list.innerHTML = rows.join("") || `<li class="meta" style="padding:8px">No channels match.</li>`;
+    const options = state.channels.map((channel) => {
+      const draft = drafts.get(channel.id);
+      const label = draft?.dirty ? `${draft.name || channel.name} · unsaved` : channel.name;
+      return [channel.id, `${channel.number} ${label}`];
+    });
+    if (state.selected === "new" || drafts.has("new")) options.unshift(["new", drafts.get("new")?.name || "New channel draft"]);
+    switcher.innerHTML = options.map(([value, label]) =>
+      `<option value="${value}"${value === state.selected ? " selected" : ""}>${h(label)}</option>`).join("");
+    switcher.disabled = options.length < 2;
   }
 
   async function openSelected() {
     const editor = document.getElementById("editor");
     state.confirmDelete = false;
     state.confirmDuplicate = false;
-    if (state.selected == null) {
-      editor.innerHTML = `<div class="empty"><p>No channels yet.</p><p><button type="button" class="btn primary" id="first">Create your first channel</button></p></div>`;
-      editor.querySelector("#first").addEventListener("click", () => navigate(["channels", "new"]));
-      return;
-    }
     if (state.selected === "new") {
       if (!drafts.has("new")) {
-        const highest = Math.max(100, ...state.channels.map((c) => c.number));
-        drafts.set("new", { id: null, name: "", number: String(Math.min(999, highest + 1)), logoURL: "", favorite: false,
-          orderMode: "custom", groupIDs: state.filter !== "all" && state.filter !== "favorites" ? [Number(state.filter)] : [],
-          entries: [], followCollectionOrder: true, programming: defaultProgramming(), source: "library", liveURL: "", liveQuality: "best",
-          liveStatus: null, hasUploadedLogo: false, logo: null, dirty: true, saved: null,
-          pendingLogo: null, pendingLogoURL: null, removeUpload: false });
+        const groupIDs = state.filter !== "all" && state.filter !== "favorites" ? [Number(state.filter)] : [];
+        drafts.set("new", newChannelDraft(groupIDs));
       }
       renderEditor();
       return;
     }
-    if (!drafts.has(state.selected)) {
+    if (!drafts.get(state.selected)?.dirty) {
       try {
         const detail = await api.channel(state.selected);
+        if (state.disposed) return;
         const draft = fromDetail(detail);
         draft.saved = JSON.stringify(draftBody(draft));
         drafts.set(state.selected, draft);
       } catch (error) {
-        editor.innerHTML = `<p class="empty">${h(error.message)}</p>`;
+        if (!state.disposed) editor.innerHTML = `<p class="empty">${h(error.message)}</p>`;
         return;
       }
     }
@@ -203,21 +365,24 @@ export function renderChannels(view, sub, query) {
   function markDirty() {
     const d = current();
     d.dirty = isDirty(d);
+    if (!d.dirty && !d.saving) d.saveError = null;
     state.confirmDuplicate = false;
     renderStatus();
     renderDuplicate();
     renderLiveStatus();
     renderList();
-    schedulePreview();
-    timeline?.update();
+    preview?.update({ immediate: false });
+    invalidateCompare(d);
   }
 
   function validation(d) {
     if (!d.name.trim()) return "Give the channel a name.";
-    const number = Number(d.number);
-    if (!Number.isInteger(number) || number < 1 || number > 999) return "Channel numbers run from 1 to 999.";
-    const clash = state.channels.find((c) => c.number === number && c.id !== d.id);
-    if (clash) return `Channel ${number} is already ${clash.name}.`;
+    if (d.id != null || d.number !== "") {
+      const number = Number(d.number);
+      if (!Number.isInteger(number) || number < 1 || number > 999) return "Channel numbers run from 1 to 999.";
+      const clash = state.channels.find((c) => c.number === number && c.id !== d.id);
+      if (clash) return `Channel ${number} is already ${clash.name}.`;
+    }
     if (d.source === "live" && !d.liveURL.trim()) return "Enter the creator's Twitch or YouTube URL or @handle.";
     return null;
   }
@@ -226,7 +391,7 @@ export function renderChannels(view, sub, query) {
   function saveNote(d) {
     const base = d.id == null
       ? "Save channel creates it and builds its schedule."
-      : "Saving rebuilds the schedule after the program airing now and its filler break. What's on now keeps playing.";
+      : "Name, number, groups, favorite and logo changes keep the current schedule. Programming changes take effect after the current program and its filler break.";
     const logo = d.pendingLogo ? " The new logo upload is applied on save." : d.removeUpload ? " The uploaded logo is removed on save." : "";
     return base + logo;
   }
@@ -238,21 +403,31 @@ export function renderChannels(view, sub, query) {
   }
 
   function renderEditor() {
-    timeline?.dispose(); timeline = null;
+    preview?.dispose(); preview = null;
+    state.compareKey = null;
+    ++state.compareRun;
     const d = current();
     const editor = document.getElementById("editor");
     const logo = shownLogo(d);
     const live = d.source === "live";
     editor.innerHTML = `
+      ${guidedDraft ? `<div class="panel channel-setup">
+        <div class="setup-heading"><h2>Create your first channel</h2>
+          <button type="button" class="btn small" data-skip-channel-setup>Skip for now</button></div>
+        <p>Pick a show or movies, name the channel, and use Preview to see what plays next. Then choose Save channel.</p>
+      </div>` : ""}
       <div class="editor-main">
         <div class="editor-head">
           <span id="head-logo">${logo ? `<img src="${h(logo)}" alt="" class="logo-lg">` : `<div class="logo-lg placeholder">Logo</div>`}</span>
           <div class="editor-fields">
             <div class="field-row">
-              <label class="field number"><span>Number</span><input id="f-number" inputmode="numeric" maxlength="3" value="${h(d.number)}"></label>
+              <label class="field number"><span>Number</span><input id="f-number" inputmode="numeric" maxlength="3" value="${h(d.number)}"
+                ${d.id == null ? `placeholder="${h(state.nextNumber ?? "Auto")}" aria-describedby="f-number-help"` : ""}></label>
               <label class="field grow"><span>Name</span><input id="f-name" maxlength="80" value="${h(d.name)}" placeholder="Channel name"></label>
               <button type="button" class="icon-btn star-toggle ${d.favorite ? "on" : ""}" id="f-favorite" aria-pressed="${d.favorite}" title="Favorite (saved with the channel)">${d.favorite ? "★" : "☆"}</button>
             </div>
+            ${d.id == null ? `<p class="meta" id="f-number-help">${state.numberingFull ? "All channel numbers from 1 to 999 are in use. Free a number before saving."
+              : "Leave the number blank to assign the next available one on save."}</p>` : ""}
           </div>
         </div>
 
@@ -262,10 +437,12 @@ export function renderChannels(view, sub, query) {
           <div class="ch-save-row">
             <div id="status" class="editor-status ch-save-state" aria-live="polite"></div>
             <span class="spacer"></span>
+            <button type="button" class="btn" id="open-preview" aria-haspopup="dialog" aria-controls="schedule-preview">Preview</button>
             <button type="button" class="btn primary" id="save">Save channel</button>
             ${d.id ? `<button type="button" class="btn" id="revert">Discard unsaved changes</button>`
               : `<button type="button" class="btn" id="discard">Discard new channel</button>`}
           </div>
+          <p class="ch-save-error" id="save-error" role="alert"${d.saveError ? "" : " hidden"}>${h(d.saveError || "")}</p>
           <p class="meta ch-save-note" id="save-note">${h(saveNote(d))}</p>
         </div>
 
@@ -291,6 +468,7 @@ export function renderChannels(view, sub, query) {
               <button type="button" class="btn" id="add-content">Add content</button></div>
             <div id="start-paths"></div>
             <ol class="entry-list" id="entries"></ol>
+          <p class="callout" id="blocked-entry" role="status" hidden></p>
           </div>
         </section>
 
@@ -301,21 +479,21 @@ export function renderChannels(view, sub, query) {
             <p class="meta grow" id="order-help">${h(orderHelp(d))}</p>
           </div>
           <div id="follow"></div>
-          <div id="order-example" class="ch-order-example" aria-live="polite"><p class="meta">Loading an example…</p></div>
           <details id="order-compare" class="ch-order-compare" ${d.programming.mode === "programmed" ? "hidden" : ""}>
-            <summary>Compare orders with this content</summary><div id="order-compare-body"></div></details>
+            <summary>Compare orders</summary>
+            <button type="button" class="btn small" id="refresh-order-compare">Run comparison</button>
+            <div id="order-compare-body"></div></details>
         </section>
 
         <section class="ch-section" id="sec-schedule" aria-label="Schedule">
           <div id="programming"></div>
-          <div id="schedule-timeline"></div>
         </section>
 
         <section class="ch-section" id="sec-appearance" aria-labelledby="sec-appearance-h">
           <div class="panel">
             <h2 id="sec-appearance-h">Appearance</h2>
             <h3>Logo</h3>
-            <p class="meta">Square, 500 × 500, ideally a transparent PNG. Uploads up to 2 MB (PNG, SVG, WebP or JPEG); the Apple TV can't show SVG and uses the generated logo instead. A generated logo is used when none is set. Uploads and removals wait for Save channel.</p>
+            <p class="meta">Upload a PNG, SVG, WebP or JPEG up to 2 MB. A square 500 × 500 transparent PNG works well, including in the PrimeTime Apple TV app. PrimeTime generates a logo if you leave this blank. Uploads and removals apply when you save the channel.</p>
             <div id="logo-fields"></div>
             <h3>Groups</h3>
             <p class="meta">Groups filter the guide. Ticking a group is saved with the channel.</p>
@@ -335,14 +513,13 @@ export function renderChannels(view, sub, query) {
           <div class="field-row"><span id="duplicate-area"></span><span id="delete-area"></span></div>
         </section>` : ""}
       </div>
-      <aside class="upnext panel">
-        <h2>Up next</h2>
-        <label class="field"><span>Preview date (blank = now)</span><input type="date" id="preview-date" value="${h(state.previewDate)}"></label>
-        <div id="upnext"><p class="meta">Loading…</p></div>
-        <p class="meta">Without unsaved changes this is the actual schedule; with them it previews the draft.</p>
-      </aside>`;
+      <dialog class="ch-preview" id="schedule-preview" aria-labelledby="schedule-preview-title"></dialog>`;
 
     const bind = (id, event, fn) => editor.querySelector(id)?.addEventListener(event, fn);
+    bind("[data-skip-channel-setup]", "click", () => {
+      setSetupDismissed(true);
+      navigate(["channels"]);
+    });
     bind("#f-name", "input", (e) => { d.name = e.target.value; markDirty(); });
     bind("#f-number", "input", (e) => { d.number = e.target.value.replace(/\D/g, ""); e.target.value = d.number; markDirty(); });
     bind("#f-favorite", "click", (e) => {
@@ -363,13 +540,13 @@ export function renderChannels(view, sub, query) {
     bind("#f-live-quality", "change", (e) => { d.liveQuality = e.target.value; markDirty(); });
     bind("#save", "click", save);
     bind("#revert", "click", revert);
-    bind("#discard", "click", () => { releaseStagedLogo(drafts.get("new")); drafts.delete("new"); navigate(["channels"]); state.selected = null; load(); });
+    bind("#discard", "click", () => { releaseStagedLogo(drafts.get("new")); drafts.delete("new"); navigate(["channels"]); });
     bind("#add-content", "click", () => openContentPicker(PICKER_TABS[0][0]));
     bind("#add-rule", "click", () => editRule(null));
     bind("#add-group", "click", addGroup);
     bind("#new-group", "keydown", (e) => { if (e.key === "Enter") addGroup(); });
-    bind("#preview-date", "input", (e) => { state.previewDate = e.target.value; timeline?.update({ date: state.previewDate }); document.getElementById("programming").selectProgrammingDate?.(state.previewDate); loadUpNext(); });
-    bind("#order-compare", "toggle", (e) => { if (e.target.open) loadCompare(); });
+    bind("#order-compare", "toggle", (e) => { if (e.target.open && state.compareKey == null) loadCompare(); });
+    bind("#refresh-order-compare", "click", loadCompare);
     editor.querySelectorAll("[data-jump]").forEach((b) => b.addEventListener("click", () =>
       document.getElementById(b.dataset.jump)?.scrollIntoView({ block: "start", behavior: "smooth" })));
     renderDelete();
@@ -382,18 +559,18 @@ export function renderChannels(view, sub, query) {
     clearInterval(state.liveTimer);
     if (d.id && d.source === "live") state.liveTimer = setInterval(refreshLiveStatus, 30_000);
     mountProgramming();
-    timeline = createScheduleTimeline(document.getElementById("schedule-timeline"), {
+    preview = createSchedulePreview(document.getElementById("schedule-preview"), {
+      trigger: document.getElementById("open-preview"),
       getDraft: current,
+      getRequest: previewRequest,
+      renderList: renderPreviewList,
+      initialDate: state.previewDate,
       onEditSlot: (selection) => document.getElementById("programming").selectProgrammingSlot?.(selection),
       onDateChange: (date) => {
         state.previewDate = date;
-        document.getElementById("preview-date").value = date;
         document.getElementById("programming").selectProgrammingDate?.(date);
-        loadUpNext();
       },
     });
-    if (state.previewDate) timeline.update({ date: state.previewDate, immediate: true });
-    loadUpNext();
   }
 
   function orderHelp(d) {
@@ -439,13 +616,9 @@ export function renderChannels(view, sub, query) {
       if (compare) compare.hidden = d.programming.mode === "programmed";
       renderEntries();
     };
-    renderProgramming(document.getElementById("programming"), d, markDirty, refreshContent, (date) => {
-      state.previewDate = date;
-      document.getElementById("preview-date").value = date;
-      timeline?.update({ date });
-      loadUpNext();
-      document.getElementById("preview-date").scrollIntoView({ block: "center" });
-    });
+    const programming = document.getElementById("programming");
+    renderProgramming(programming, d, markDirty, refreshContent, (date) => preview?.open(date), programmingReferences);
+    if (state.previewDate) programming.selectProgrammingDate?.(state.previewDate);
   }
 
   function renderStatus() {
@@ -453,12 +626,20 @@ export function renderChannels(view, sub, query) {
     const el = document.getElementById("status");
     if (!el) return;
     const problem = validation(d);
-    el.innerHTML = problem ? `<span class="badge flagged">${h(problem)}</span>`
+    el.innerHTML = d.saving ? '<span class="meta">Saving channel…</span>'
+      : problem ? `<span class="badge flagged">${h(problem)}</span>`
       : d.id == null ? `<span class="badge slow">New channel · not saved yet</span>`
       : d.dirty ? `<span class="badge slow">Unsaved changes</span>` : `<span class="meta">All changes saved</span>`;
-    document.getElementById("save").disabled = !!problem || !d.dirty;
+    document.getElementById("save").disabled = !!problem || !d.dirty || !!d.saving;
     const revert = document.getElementById("revert");
-    if (revert) revert.disabled = !d.dirty;
+    if (revert) revert.disabled = !d.dirty || !!d.saving;
+    const discard = document.getElementById("discard");
+    if (discard) discard.disabled = !!d.saving;
+    const error = document.getElementById("save-error");
+    if (error) {
+      error.hidden = !d.saveError;
+      if (error.textContent !== (d.saveError || "")) error.textContent = d.saveError || "";
+    }
     const note = document.getElementById("save-note");
     if (note) note.textContent = saveNote(d);
     document.getElementById("savebar")?.classList?.toggle("dirty", !!d.dirty);
@@ -584,6 +765,7 @@ export function renderChannels(view, sub, query) {
     const d = current();
     const tabs = [...PICKER_TABS.filter(([k]) => k === firstTab), ...PICKER_TABS.filter(([k]) => k !== firstTab)];
     openPicker({ title: title || `Add to ${d.name || "channel"}`, owner: d, tabs,
+      returnFocus: () => document.getElementById("add-content"),
       onChange: () => {
         if (nameFromFirst && !d.name.trim() && d.entries.length) {
           d.name = d.entries[0].title.slice(0, 80);
@@ -599,15 +781,31 @@ export function renderChannels(view, sub, query) {
     const el = document.getElementById("start-paths");
     if (!el) return;
     if (d.entries.length) { el.innerHTML = ""; return; }
-    el.innerHTML = `<div class="ch-start"><p><b>Start with what this channel plays.</b> <span class="meta">Pick a starting point, or use Add content and Add Smart Rule at any time.</span></p>
-      <div class="ch-start-grid">${START_PATHS.map(([key, label, help]) =>
-        `<button type="button" class="ch-start-path" data-start="${key}"><b>${h(label)}</b><span class="meta">${h(help)}</span></button>`).join("")}</div></div>`;
+    const paths = d.id == null ? START_PATHS : START_PATHS.filter(([key]) => key !== "tag");
+    const grid = (items) => `<div class="ch-start-grid">${items.map(([key, label, help]) =>
+      `<button type="button" class="ch-start-path" data-start="${key}"><b>${h(label)}</b><span class="meta">${h(help)}</span></button>`).join("")}</div>`;
+    el.innerHTML = guidedDraft ? `<div class="ch-start">${grid(paths.slice(0, 2))}
+      <details><summary>More starting points</summary>${grid(paths.slice(2))}</details></div>`
+      : `<div class="ch-start"><p><b>Start with what this channel plays.</b> <span class="meta">Pick a starting point, or use Add content and Add Smart Rule at any time.</span></p>${grid(paths)}</div>`;
     el.querySelectorAll("[data-start]").forEach((b) => b.addEventListener("click", () => {
       const key = b.dataset.start;
       if (key === "rule") { editRule(null); return; }
+      if (key === "tag") { startFromTag(); return; }
       const titles = { series: "Choose a show", movie: "Choose movies", collections: "Choose a collection" };
       openContentPicker(key, { title: titles[key], nameFromFirst: key !== "movie" });
     }));
+  }
+
+  function startFromTag() {
+    const d = current();
+    openJellyfinTagPicker((selection) => {
+      if (state.disposed || current() !== d || d.entries.length) return;
+      if (!d.name.trim()) {
+        d.name = Array.from(selection.rule.rows[0].value[0]).slice(0, 80).join("");
+        document.getElementById("f-name").value = d.name;
+      }
+      applyRule(d, null, selection);
+    });
   }
 
   function renderFollow() {
@@ -628,25 +826,32 @@ export function renderChannels(view, sub, query) {
     openRuleEditor({
       rule: entry?.rule, types: entry?.ruleTypes || ["movie", "show", "episode", "video"],
       title: `Smart Rule for ${d.name || "this channel"}`, saveLabel: "Use this rule",
-      onSave: ({ rule, types, summary }) => {
-        const updated = { kind: "rule", refID: 0, rule, ruleTypes: types, title: "Smart Rule", subtitle: summary, status: "ok" };
-        if (index == null) d.entries.push(updated); else {
-          for (const t of [...d.programming.templates, ...(d.programming.overrides || []).map((o) => o.template)]) for (const s of t.slots) {
-            if (s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(entry))) s.entry = entryBody(updated);
-          }
-          d.entries[index] = updated;
-        }
-        renderEntries();
-        mountProgramming();
-        markDirty();
-        toast(index == null ? "Smart Rule added to the draft. Save channel to keep it." : "Smart Rule changed in the draft. Save channel to keep it.");
-      },
+      onSave: (selection) => applyRule(d, entry, selection),
     });
+  }
+
+  function applyRule(d, entry, { rule, types, summary }) {
+    if (state.disposed || current() !== d) return;
+    const updated = { kind: "rule", refID: 0, rule, ruleTypes: types, title: "Smart Rule", subtitle: summary, status: "ok" };
+    if (entry == null) d.entries.push(updated); else {
+      const index = d.entries.indexOf(entry);
+      if (index < 0) return;
+      for (const t of [...d.programming.templates, ...(d.programming.overrides || []).map((o) => o.template)]) for (const s of t.slots) {
+        if (s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(entry))) s.entry = entryBody(updated);
+      }
+      d.entries[index] = updated;
+    }
+    renderEntries();
+    mountProgramming();
+    markDirty();
+    toast(entry == null ? "Smart Rule added to the draft. Save channel to keep it." : "Smart Rule changed in the draft. Save channel to keep it.");
   }
 
   function renderEntries() {
     const d = current();
     const el = document.getElementById("entries");
+    const blocked = document.getElementById("blocked-entry");
+    blocked.hidden = true;
     const custom = d.orderMode === "custom" || d.programming.mode === "programmed";
     renderFollow();
     renderStartPaths();
@@ -670,8 +875,17 @@ export function renderChannels(view, sub, query) {
     el.querySelectorAll("li[data-index]").forEach((li) => {
       const index = Number(li.dataset.index);
       li.querySelector("[data-remove]").addEventListener("click", () => {
-        if ([...d.programming.templates, ...(d.programming.overrides || []).map((o) => o.template)].some((t) => t.slots.some((s) => s.entry && JSON.stringify(entryBody(s.entry)) === JSON.stringify(entryBody(d.entries[index]))))) {
-          toast("A schedule slot uses this entry. Change its source before removing it."); return;
+        const slot = blockingSlot(d.programming, d.entries[index]);
+        if (slot) {
+          blocked.innerHTML = `Change the source in <a href="#programming" data-blocking-slot>${h(slot.label)}</a> before removing this entry.`;
+          blocked.hidden = false;
+          const link = blocked.querySelector("[data-blocking-slot]");
+          link.addEventListener("click", (event) => {
+            event.preventDefault();
+            document.getElementById("programming").selectProgrammingSlot?.(slot);
+          });
+          link.focus();
+          return;
         }
         d.entries.splice(index, 1); renderEntries(); mountProgramming(); markDirty();
       });
@@ -695,14 +909,10 @@ export function renderChannels(view, sub, query) {
     markDirty();
   }
 
-  // MARK: Up next and the order example
+  // MARK: Schedule Preview
 
-  function schedulePreview() {
-    clearTimeout(state.previewTimer);
-    state.previewTimer = setTimeout(() => {
-      loadUpNext();
-      if (document.getElementById("order-compare")?.open) loadCompare();
-    }, 300);
+  function schedulingKey({ orderMode, entries, followCollectionOrder, programming }) {
+    return JSON.stringify([orderMode, entries, followCollectionOrder, programming]);
   }
 
   function previewBody(d, overrides = {}) {
@@ -710,48 +920,17 @@ export function renderChannels(view, sub, query) {
       programming: d.programming, date: null, ...overrides };
   }
 
-  async function loadUpNext() {
-    const d = current();
-    const el = document.getElementById("upnext");
-    if (!el || !d) return;
-    const run = ++state.previewRun;
-    const usesDraft = d.dirty || d.id == null;
-    // A date preview is a different window, so the order example fetches its own.
-    if (state.previewDate) loadOrderExample();
-    try {
-      const result = usesDraft || state.previewDate
-        ? await api.preview(previewBody(d, { date: state.previewDate || null }))
-        : await api.upNext(d.id);
-      if (state.disposed || current() !== d || run !== state.previewRun) return;
-      if (!state.previewDate) renderOrderExample(result, usesDraft);
-      const now = Date.now();
-      const previewTime = (date) => result.timeZone ? new Date(date).toLocaleTimeString(undefined, { timeZone: result.timeZone, hour: "numeric", minute: "2-digit" }) : formatTime(date);
-      el.innerHTML = `${d.dirty ? `<p class="badge slow">Preview of unsaved changes</p>` : ""}
-        ${result.timeZone ? `<p class="meta">Times in ${h(result.timeZone)}${state.previewDate ? ` · ${h(state.previewDate)}` : ""}</p>` : ""}
-
-        ${result.airings.filter(a => a.airingKind === "offAir").map(a => `<p class="callout">Off air ${previewTime(a.start)} to ${previewTime(a.end)}</p>`).join("")}
-        ${result.airings.length ? `<ol class="upnext-list">${result.airings.map((a) => {
-          const live = new Date(a.start).getTime() <= now && new Date(a.end).getTime() > now;
-          return `<li class="${live ? "live" : ""}"><span class="time">${live ? "Now" : previewTime(a.start)}</span>
-            <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}${a.airingKind && a.airingKind !== "program" ? `<span class="badge">${h(({ filler: "Break", fallback: "Between programs", offAir: "Off air" })[a.airingKind] || "Program")}</span>` : ""}${a.outPoint != null && !a.loop ? `<span class="meta">Plays ${formatRuntime(a.outPoint * 10000000)}</span>` : ""}${a.loop ? `<span class="meta">Looped to fill the gap</span>` : ""}</span>
-            <span class="meta">${a.airingKind === "live" ? "Live now" : formatRuntime((new Date(a.end) - new Date(a.start)) * 10_000)}</span></li>`;
-        }).join("")}</ol>` : `<p class="meta">Nothing to schedule. Add content that can play.</p>`}`;
-    } catch (error) {
-      if (run === state.previewRun) el.innerHTML = `<p class="meta">${h(error.message)}</p>`;
-    }
-  }
-
-  async function loadOrderExample() {
-    const d = current();
-    if (!d || !document.getElementById("order-example")) return;
-    try {
-      const result = await api.preview(previewBody(d));
-      if (state.disposed || current() !== d) return;
-      renderOrderExample(result, true);
-    } catch (error) {
-      const el = document.getElementById("order-example");
-      if (el && current() === d) el.innerHTML = `<p class="meta">${h(error.message)}</p>`;
-    }
+  function previewRequest(d, date, mode) {
+    const body = previewBody(d, { date: date || null });
+    const saved = d.saved ? JSON.parse(d.saved) : null;
+    const schedule = schedulingKey(body);
+    const source = saved && schedule === schedulingKey(saved) ? "saved" : "draft";
+    const fallback = d.source === "live" || !!saved?.liveCreator;
+    const scope = date || mode === "timeline" ? "day" : `${source}-upcoming`;
+    const key = JSON.stringify([scope, source, d.id, body.date, schedule]);
+    const load = scope === "day" ? () => api.timeline(body)
+      : scope === "saved-upcoming" ? () => api.upNext(d.id) : () => api.preview(body);
+    return { scope, source, fallback, key, load };
   }
 
   /// Each collection entry's own play list, from the existing collection APIs. Used only to mark blocks.
@@ -775,49 +954,70 @@ export function renderChannels(view, sub, query) {
       || (airing.kind === "episode" && airing.seriesTitle && info.series.has(airing.seriesTitle)))) || null;
   }
 
-  async function renderOrderExample(result, usesDraft) {
+  async function renderPreviewList(result, { day, forecast, fallback }) {
     const d = current();
-    const run = ++state.exampleRun;
-    const programs = result.airings.filter(isProgram).slice(0, EXAMPLE_LENGTH);
+    const limit = day ? 30 : 10;
+    const airings = day ? result.blocks.map((b) => ({ ...b, airingKind: b.kind, kind: b.mediaKind })) : result.airings;
+    const shown = airings.slice(0, limit);
     const collectionEntries = d.entries.filter((e) => COLLECTION_KINDS.includes(e.kind));
     const follow = d.followCollectionOrder && collectionEntries.length > 0;
     const collections = follow
       ? await Promise.all(collectionEntries.map(async (entry) => ({ key: entryKey(entry), info: await collectionInfo(entry) }))) : [];
-    const el = document.getElementById("order-example");
-    if (!el || state.disposed || current() !== d || run !== state.exampleRun) return;
-    if (!programs.length) {
-      el.innerHTML = `<h3>What plays next</h3><p class="meta">Nothing to schedule yet. Add content that can play.</p>`;
-      return;
-    }
-    // Group consecutive airings from the same collection into one visible block.
+    const now = Date.now();
+    const time = (date) => formatTime(date, result.timeZone);
+    const notes = [
+      day && result.historical ? "Past date reconstructed using today's library and settings." : "",
+      forecast && fallback ? "This forecast shows the library fallback. A live creator stream can take precedence." : "",
+      day && (result.truncated || airings.length > limit) ? "The list shows the first 30 blocks. Open Timeline for more of the day." : "",
+      collections.some((c) => c.info?.partial) ? "Collection outlines match the first 40 items of each long collection." : "",
+      follow ? "Collection outlines illustrate membership. An airing may belong to more than one source."
+        : collectionEntries.length ? "Collection items are mixed into the channel's order." : "",
+    ].filter(Boolean);
+    if (!shown.length) return `<p class="meta">Nothing to schedule. Add content that can play.</p>
+      ${notes.map(note => `<p class="meta">${h(note)}</p>`).join("")}`;
+
     const groups = [];
-    for (const airing of programs) {
-      const block = follow ? blockFor(airing, collections) : null;
+    for (const airing of shown) {
+      const block = follow && isProgram(airing) ? blockFor(airing, collections) : null;
       const last = groups.at(-1);
       if (block && last?.block?.key === block.key) last.airings.push(airing);
       else groups.push({ block, airings: [airing] });
     }
-    const item = (a) => `<li><b>${h(a.title)}</b>${a.subtitle ? ` <span class="meta">${h(a.subtitle)}</span>` : ""}</li>`;
-    const notes = [
-      usesDraft ? "The next programs a save would schedule, from the server's preview of this draft." : "The next programs actually scheduled.",
-      "Filler breaks are left out; times are in Up next.",
-      d.programming.mode === "programmed" ? "Each Schedule slot sets its own order." : d.orderMode === "random" ? "Shuffle reshuffles every night, so later days differ." : "",
-      follow ? "Collection brackets illustrate membership from each collection's own list. Overlapping sources can differ; these brackets do not identify the scheduled source." : collectionEntries.length ? "Collection items are mixed into the channel's order." : "",
-      collections.some((c) => c.info?.partial) ? "Long collections are matched by their first 40 items, so later ones may be unmarked." : "",
-    ].filter(Boolean);
-    el.innerHTML = `<h3>What plays next</h3>
-      <ol class="ch-sequence">${groups.map((g) => g.block
-        ? `<li class="ch-block"><span class="ch-block-label">Collection block · ${h(g.block.info.title)} · illustrative</span><ol>${g.airings.map(item).join("")}</ol></li>`
-        : g.airings.map(item).join("")).join("")}</ol>
-      <p class="meta">${h(notes.join(" "))}</p>`;
+    const item = (a) => {
+      const ends = new Date(a.end).getTime(), starts = new Date(a.start).getTime();
+      const onNow = (!forecast || (a.preserved && !fallback)) && starts <= now && ends > now;
+      const kind = { live: "Live stream", filler: "Break", fallback: "Fallback clip", offAir: "Off air" }[a.airingKind];
+      const slotButton = a.slotID && !a.preserved
+        ? `<button type="button" class="btn small" data-preview-slot="${h(a.slotID)}" data-preview-template="${h(a.templateID)}">Edit slot</button>` : "";
+      return `<li class="${onNow ? "live" : ""}"><span class="time">${h(time(a.start))}–${h(time(a.end))}</span>
+        <span class="t"><b>${h(a.title)}</b>${a.subtitle ? `<span class="meta">${h(a.subtitle)}</span>` : ""}
+          ${kind ? `<span class="badge">${h(kind)}</span>` : ""}
+          ${a.trimmed || (a.outPoint != null && !a.loop) ? '<span class="meta">Cut to fit</span>' : ""}
+          ${a.loop ? '<span class="meta">Loops to fill the gap</span>' : ""}
+          ${a.preserved ? '<span class="meta">Kept when saving</span>' : ""}
+          ${slotButton}</span>
+        <span class="meta">${onNow ? "On now" : formatRuntime((ends - starts) * 10_000)}</span></li>`;
+    };
+    return `<ol class="upnext-list">${groups.map(group => group.block
+      ? `<li class="ch-block"><span class="ch-block-label">Collection · ${h(group.block.info.title)}</span><ol>${group.airings.map(item).join("")}</ol></li>`
+      : group.airings.map(item).join("")).join("")}</ol>
+      ${notes.map(note => `<p class="meta">${h(note)}</p>`).join("")}`;
+  }
+
+  function invalidateCompare(d) {
+    if (state.compareKey == null || state.compareKey === schedulingKey(previewBody(d))) return;
+    state.compareKey = null;
+    ++state.compareRun;
+    document.getElementById("order-compare-body").innerHTML = '<p class="meta">Schedule changed. Run comparison to update the results.</p>';
   }
 
   /// Server previews of this draft with each channel order, so the choice shows real titles.
   async function loadCompare() {
     const d = current();
     const out = document.getElementById("order-compare-body");
-    if (!out || !d) return;
+    if (!out || !d || d.programming.mode === "programmed") return;
     const run = ++state.compareRun;
+    state.compareKey = schedulingKey(previewBody(d));
     if (!d.entries.length) { out.innerHTML = `<p class="meta">Add content to compare orders.</p>`; return; }
     out.innerHTML = `<p class="meta">Asking the server for each order…</p>`;
     const results = await Promise.all(ORDER_MODES.map(([mode]) =>
@@ -837,44 +1037,61 @@ export function renderChannels(view, sub, query) {
 
   async function save() {
     const d = current();
-    if (validation(d)) return;
-    const button = document.getElementById("save");
-    button.disabled = true;
+    if (d.saving || validation(d)) return;
+    d.saving = true;
+    renderStatus();
+    let detail;
     try {
-      const detail = d.id == null ? await api.createChannel(draftBody(d)) : await api.saveChannel(d.id, draftBody(d));
-      let fresh = fromDetail(detail);
-      // Staged logo changes need the saved channel's ID, so they follow the channel save.
-      let logoError = null;
-      const logoStaged = !!d.pendingLogo || (d.removeUpload && detail.hasUploadedLogo);
-      if (logoStaged) {
-        try {
-          if (d.pendingLogo) await api.uploadLogo(fresh.id, d.pendingLogo); else await api.removeLogo(fresh.id);
-          fresh = fromDetail(await api.channel(fresh.id));
-        } catch (error) { logoError = error; }
+      detail = d.id == null ? await api.createChannel(draftBody(d)) : await api.saveChannel(d.id, draftBody(d));
+    } catch (error) {
+      d.saving = false;
+      d.saveError = `Could not save the channel. ${error.message}`;
+      if (!state.disposed && current() === d) renderStatus();
+      return;
+    }
+    let fresh = fromDetail(detail);
+    // Staged logo changes need the saved channel's ID, so they follow the channel save.
+    let logoError = null;
+    const logoStaged = !!d.pendingLogo || (d.removeUpload && detail.hasUploadedLogo);
+    if (logoStaged) {
+      try {
+        if (d.pendingLogo) await api.uploadLogo(fresh.id, d.pendingLogo); else await api.removeLogo(fresh.id);
+        fresh = fromDetail(await api.channel(fresh.id));
+      } catch (error) { logoError = error; }
+    }
+    fresh.saved = JSON.stringify(draftBody(fresh));
+    if (logoError) {
+      fresh.pendingLogo = d.pendingLogo; fresh.pendingLogoURL = d.pendingLogoURL; fresh.removeUpload = d.removeUpload;
+      fresh.dirty = true;
+      fresh.saveError = `The channel was saved. The logo change failed. ${logoError.message} Save again to retry.`;
+    } else {
+      releaseStagedLogo(d);
+      toast(`Saved ${fresh.number} ${fresh.name}`);
+    }
+    d.saving = false;
+    drafts.delete(d.id ?? "new");
+    drafts.set(fresh.id, fresh);
+    if (d.id == null) {
+      if (!state.disposed) {
+        const params = !state.channels.length && !setupDismissed() ? new URLSearchParams({ watch: "jellyfin" }) : undefined;
+        navigate(["channels", String(fresh.id)], params);
       }
-      fresh.saved = JSON.stringify(draftBody(fresh));
-      if (logoError) {
-        fresh.pendingLogo = d.pendingLogo; fresh.pendingLogoURL = d.pendingLogoURL; fresh.removeUpload = d.removeUpload;
-        fresh.dirty = true;
-        toast(`Saved ${fresh.number} ${fresh.name}, but the logo didn't change: ${logoError.message} Save again to retry.`);
-      } else {
-        releaseStagedLogo(d);
-        toast(`Saved ${fresh.number} ${fresh.name}`);
-      }
-      drafts.delete(d.id ?? "new");
-      drafts.set(fresh.id, fresh);
-      const data = await api.channels();
+      return;
+    }
+    if (state.disposed) return;
+    const data = await api.channels().catch(() => null);
+    if (state.disposed) return;
+    if (data) {
       state.channels = data.channels;
       state.groups = data.groups;
-      if (d.id == null) { navigate(["channels", String(fresh.id)]); return; }
-      renderFilter();
-      renderList();
-      renderEditor();
-      setTimeout(refreshLiveStatus, 2000);
-    } catch (error) {
-      toast(error.message);
-      renderStatus();
+    } else {
+      state.channels = state.channels.map((channel) => channel.id === fresh.id ? { ...channel, ...detail.channel } : channel);
     }
+    renderFilter();
+    renderList();
+    renderEditor();
+    checkFirstChannelSchedule();
+    setTimeout(refreshLiveStatus, 2000);
   }
 
   function revert() {
@@ -907,9 +1124,7 @@ export function renderChannels(view, sub, query) {
       releaseStagedLogo(d);
       drafts.delete(d.id);
       toast(`Deleted ${d.name}`);
-      state.selected = null;
       navigate(["channels"]);
-      load();
     } catch (error) {
       toast(error.message);
     }
@@ -952,11 +1167,23 @@ export function renderChannels(view, sub, query) {
 
   return () => {
     state.disposed = true;
-    timeline?.dispose();
-    clearTimeout(state.previewTimer);
+    stopSetup?.();
+    preview?.dispose();
     clearInterval(state.liveTimer);
     closeModal();
   };
+}
+
+function updateRenumberedDrafts(changes) {
+  for (const { channelID, to } of changes) {
+    const draft = drafts.get(channelID);
+    if (!draft?.saved) continue;
+    const saved = JSON.parse(draft.saved);
+    if (Number(draft.number) === saved.number) draft.number = String(to);
+    saved.number = to;
+    draft.saved = JSON.stringify(saved);
+    draft.dirty = isDirty(draft);
+  }
 }
 
 function kindLabel(kind) {

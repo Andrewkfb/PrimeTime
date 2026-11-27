@@ -8,6 +8,7 @@ struct JellyfinCollectionInfo: Codable, Sendable {
     var title: String
     var count: Int
     var providerID: String
+    var importedCollectionID: Int?
 }
 
 struct CollectionList: ResponseCodable {
@@ -24,6 +25,19 @@ struct JellyfinCollectionDetail: ResponseCodable {
 }
 
 struct CollectionDeleted: ResponseCodable { var channels: [Int] }
+
+struct JellyfinImportRequest: Codable { var ids: [Int] }
+
+struct JellyfinImportResult: Codable, Sendable {
+    enum Status: String, Codable, Sendable { case imported, skipped, failed }
+
+    var jellyfinID: Int
+    var status: Status
+    var collectionID: Int? = nil
+    var message: String? = nil
+}
+
+struct JellyfinImportResponse: ResponseCodable { var results: [JellyfinImportResult] }
 
 /// Collection previews for drafts: an unsaved new collection (no ID) or edits to a saved one.
 struct CollectionPreviewRequest: Codable {
@@ -48,12 +62,27 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
         if !ids.isEmpty { try await playout.rebuild(channelIDs: ids) }
     }
 
+    @Sendable func jellyfinSnapshot(id: Int, title: String, availableOnly: Bool) throws -> CollectionDraft {
+        var draft = CollectionDraft(title: title)
+        draft.ruleTypes = [.movie]
+        draft.entries = try db.query("""
+            SELECT i.id, i.kind FROM provider_collection_items c JOIN items i ON i.id = c.item_id
+            WHERE c.collection_id = ? AND (? = 0 OR i.missing = 0) ORDER BY c.position
+            """, id, availableOnly).compactMap { member in
+            guard let kind = EntryKind(rawValue: member.string("kind") ?? "") else { return nil }
+            return CollectionEntry(kind: kind, refID: member.int("id")!)
+        }
+        return draft
+    }
+
     api.get("collections") { _, _ -> CollectionList in
         let jellyfin = try db.query("""
-            SELECT c.id, c.title, c.provider_id, (SELECT COUNT(*) FROM provider_collection_items m WHERE m.collection_id = c.id) AS n
-            FROM provider_collections c WHERE c.missing = 0 ORDER BY c.sort_title
+            SELECT c.id, c.title, c.provider_id, imported.id AS imported_id,
+                   (SELECT COUNT(*) FROM provider_collection_items m WHERE m.collection_id = c.id) AS n
+            FROM provider_collections c LEFT JOIN collections imported ON imported.jellyfin_import_id = c.provider_id
+            WHERE c.missing = 0 ORDER BY c.sort_title, c.id
             """).map { JellyfinCollectionInfo(id: $0.int("id")!, title: $0.string("title")!, count: $0.int("n") ?? 0,
-                                               providerID: $0.string("provider_id") ?? "") }
+                                               providerID: $0.string("provider_id") ?? "", importedCollectionID: $0.int("imported_id")) }
         return CollectionList(collections: try store.summaries(index: try RuleIndex.load(db)), jellyfin: jellyfin)
     }
 
@@ -105,21 +134,48 @@ func addCollectionRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppS
         return try detail(copy)
     }
 
-    // A PrimeTime copy of a Jellyfin collection: its members in Jellyfin's order, sorted by hand.
+    // Keep the original single-copy behavior for existing clients.
     api.post("collections/from-jellyfin/:id") { _, context -> CollectionDetail in
         let id = try context.parameters.require("id", as: Int.self)
-        guard let row = try db.query("SELECT title FROM provider_collections WHERE id = ?", id).first else { throw HTTPError(.notFound) }
-        var draft = CollectionDraft(title: row.string("title") ?? "Collection")
-        draft.ruleTypes = [.movie]
-        draft.entries = try db.query("""
-            SELECT i.id, i.kind FROM provider_collection_items c JOIN items i ON i.id = c.item_id
-            WHERE c.collection_id = ? ORDER BY c.position
-            """, id).compactMap { member in
-            guard let kind = EntryKind(rawValue: member.string("kind") ?? "") else { return nil }
-            return CollectionEntry(kind: kind, refID: member.int("id")!)
+        let copy = try db.transaction {
+            guard let row = try db.query("SELECT title FROM provider_collections WHERE id = ?", id).first else {
+                throw HTTPError(.notFound)
+            }
+            let draft = try jellyfinSnapshot(id: id, title: row.string("title") ?? "Collection", availableOnly: false)
+            return try store.create(draft, now: isoNow())
         }
-        let copy = try db.transaction { try store.create(draft, now: isoNow()) }
         return try detail(copy)
+    }
+
+    api.post("collections/from-jellyfin") { request, context -> JellyfinImportResponse in
+        let body = try await request.decode(as: JellyfinImportRequest.self, context: context)
+        var seen = Set<Int>()
+        let results = body.ids.filter { seen.insert($0).inserted }.map { id -> JellyfinImportResult in
+            do {
+                // Roll back only this snapshot if it fails, and make its source link atomic with the copy.
+                return try db.transaction {
+                    guard let source = try db.query("SELECT provider_id, title, missing FROM provider_collections WHERE id = ?", id).first,
+                          let providerID = source.string("provider_id") else {
+                        return .init(jellyfinID: id, status: .failed, message: "This collection is no longer in the synced library.")
+                    }
+                    if let existing = try db.query("SELECT id FROM collections WHERE jellyfin_import_id = ?", providerID).first?.int("id") {
+                        return .init(jellyfinID: id, status: .skipped, collectionID: existing, message: "Already imported.")
+                    }
+                    guard source.int("missing") == 0 else {
+                        return .init(jellyfinID: id, status: .failed, message: "This collection is no longer in the synced library.")
+                    }
+                    let draft = try jellyfinSnapshot(id: id, title: source.string("title") ?? "Collection", availableOnly: true)
+                    let copy = try store.create(draft, now: isoNow())
+                    try db.run("UPDATE collections SET jellyfin_import_id = ? WHERE id = ?", providerID, copy)
+                    return .init(jellyfinID: id, status: .imported, collectionID: copy)
+                }
+            } catch let error as ChannelValidationError {
+                return .init(jellyfinID: id, status: .failed, message: error.description)
+            } catch {
+                return .init(jellyfinID: id, status: .failed, message: "PrimeTime could not save this collection. Try again.")
+            }
+        }
+        return JellyfinImportResponse(results: results)
     }
 
     api.get("jellyfin-collections/:id") { _, context -> JellyfinCollectionDetail in

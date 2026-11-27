@@ -35,8 +35,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
-        AppDelegate.model.refresh()
-        AppDelegate.model.live.resumeAfterBackground()
+        AppDelegate.model.foreground()
     }
 
     func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {

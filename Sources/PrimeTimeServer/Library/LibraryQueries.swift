@@ -8,6 +8,7 @@ struct LibraryCounts: Codable, Sendable, Equatable {
     var series = 0
     var episodes = 0
     var videos = 0
+    var playable = 0
     var videoGroups = 0
     var collections = 0
     var flagged = 0
@@ -135,8 +136,13 @@ struct LibraryQueries {
 
     func counts() throws -> LibraryCounts {
         var counts = LibraryCounts()
-        for row in try db.query("SELECT kind, COUNT(*) AS n FROM items WHERE missing = 0 GROUP BY kind") {
+        for row in try db.query("""
+            SELECT kind, COUNT(*) AS n,
+                   SUM(kind IN ('movie', 'episode', 'video') AND (\(ProgramList.playable))) AS playable
+            FROM items WHERE missing = 0 GROUP BY kind
+            """) {
             let n = row.int("n") ?? 0
+            counts.playable += row.int("playable") ?? 0
             switch row.string("kind") {
             case "movie": counts.movies = n
             case "series": counts.series = n

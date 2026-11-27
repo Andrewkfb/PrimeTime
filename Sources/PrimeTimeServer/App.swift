@@ -25,6 +25,7 @@ struct AppServices: Sendable {
     var sync: LibrarySync
     var playout: PlayoutService
     var live: LiveMonitor?
+    var liveTVAdapter: LiveTVAdapter?
     var webhookSecret: String?
     /// fanart.tv logo suggestions; nil without FANART_API_KEY.
     var fanart: FanartClient?
@@ -87,6 +88,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     }
     addBackupRoutes(router.group("api"), services: services)
     addSetupRoutes(router.group("api"), services: services)
+    addLiveTVViewingRoute(router.group("api"), services: services)
     addSystemRoutes(router.group("api"), services: services)
     addLibraryRoutes(router.group("api"), services: services)
     addChannelRoutes(router.group("api"), services: services)
@@ -102,7 +104,7 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
 
 func requireProvider(_ provider: (any LibraryProvider)?) throws -> any LibraryProvider {
     guard let provider else {
-        throw HTTPError(.serviceUnavailable, message: "Jellyfin is not connected. Open the Library page and connect Jellyfin (or set JELLYFIN_URL and JELLYFIN_API_KEY on the container).")
+        throw HTTPError(.serviceUnavailable, message: "Jellyfin is not connected. Open Channels or Library to connect Jellyfin (or set JELLYFIN_URL and JELLYFIN_API_KEY on the container).")
     }
     return provider
 }
@@ -112,7 +114,11 @@ func upstream<T>(_ body: () async throws -> T) async throws -> T {
     do {
         return try await body()
     } catch let error as JellyfinError {
-        if case .userRequired = error { throw HTTPError(.badGateway, message: error.description) }
+        switch error {
+        case .userRequired, .playbackUserRequired:
+            throw HTTPError(.badGateway, message: error.description)
+        default: break
+        }
         throw HTTPError(.badGateway, message: "Jellyfin connection failed. Check its address, API key and availability.")
     } catch let error as HTTPError {
         throw error
@@ -164,7 +170,7 @@ enum PrimeTimeServer {
     /// Runs one generation of the server. Returns true when asked to reload (the port is released and
     /// the background work has stopped), false when the process is shutting down.
     static func runGeneration(_ configuration: ServerConfiguration, db: Database, log: OperationLog, isReload: Bool) async throws -> Bool {
-        let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0) }
+        let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0, source: configuration.jellyfinSource) }
         let live = LiveMonitor(configuration: try LiveConfiguration(), db: db, log: log)
         var isDirectory: ObjCBool = false
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
@@ -174,6 +180,7 @@ enum PrimeTimeServer {
                                    publicDirectory: hasPublic ? configuration.publicDirectory : nil,
                                    configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, live: live, log: log)
         assembled.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
+        assembled.liveTVAdapter = configuration.liveTVAdapterURL.map { LiveTVAdapter(baseURL: $0) }
         assembled.credentials = CredentialStore(directory: configuration.configDirectory)
         assembled.jellyfinSource = configuration.jellyfinSource
         assembled.reload = { reloadSignal.fire() }

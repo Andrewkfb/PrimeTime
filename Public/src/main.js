@@ -54,7 +54,7 @@ export function navigate(path, query) {
 
 function route() {
   const { path, query } = currentRoute();
-  const section = path[0] || "library";
+  const section = path[0] || "channels";
   document.querySelectorAll("[data-nav]").forEach((a) => a.classList.toggle("active", a.dataset.nav === section));
   if (cleanup) { cleanup(); cleanup = null; }
   if (section === "settings") {
@@ -70,9 +70,9 @@ function route() {
   }
 }
 
-export function formatTime(iso) {
+export function formatTime(iso, timeZone) {
   const date = new Date(iso);
-  return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return date.toLocaleTimeString(undefined, { timeZone, hour: "numeric", minute: "2-digit" });
 }
 
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
