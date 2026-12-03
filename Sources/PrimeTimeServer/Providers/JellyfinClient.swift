@@ -154,6 +154,19 @@ struct JellyfinClient: LibraryProvider {
 
     // MARK: LibraryProvider
 
+    func libraryScan() async -> ProviderLibraryScan? {
+        guard let tasks = try? await get([JellyfinScheduledTask].self, "ScheduledTasks"),
+              let scan = tasks.first(where: { $0.key == "RefreshLibrary" }) else { return nil }
+        switch scan.state {
+        case "Running", "Cancelling":
+            return ProviderLibraryScan(active: true, lastFinishedAt: scan.lastExecutionResult?.endTimeUTC)
+        case "Idle":
+            return ProviderLibraryScan(active: false, lastFinishedAt: scan.lastExecutionResult?.endTimeUTC)
+        default:
+            return nil
+        }
+    }
+
     func libraries() async throws -> [ProviderLibrary] {
         try await get([VirtualFolder].self, "Library/VirtualFolders").map {
             ProviderLibrary(id: $0.itemID, name: $0.name, kind: $0.collectionType, locations: $0.locations ?? [])
@@ -440,6 +453,21 @@ struct JellyfinClient: LibraryProvider {
 }
 
 // MARK: DTOs (only the fields PrimeTime uses)
+
+private struct JellyfinScheduledTask: Decodable {
+    let key: String?
+    let state: String?
+    let lastExecutionResult: Execution?
+
+    enum CodingKeys: String, CodingKey {
+        case key = "Key", state = "State", lastExecutionResult = "LastExecutionResult"
+    }
+
+    struct Execution: Decodable {
+        let endTimeUTC: String?
+        enum CodingKeys: String, CodingKey { case endTimeUTC = "EndTimeUtc" }
+    }
+}
 
 private struct VirtualFolder: Decodable {
     let itemID: String

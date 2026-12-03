@@ -192,8 +192,9 @@ enum PrimeTimeServer {
         let background = [
             Task {
                 try? await services.playout.refreshAll()
-                let lastSuccess = await services.sync.status.lastSuccessAt
-                if isReload || (lastSuccess.map({ Date().timeIntervalSince($0) > 86_400 }) ?? true) {
+                let syncAtStartup = await services.sync.status
+                if isReload || syncAtStartup.waitingForScan
+                    || (syncAtStartup.lastSuccessAt.map({ Date().timeIntervalSince($0) > 86_400 }) ?? true) {
                     await services.sync.startFull(trigger: isReload ? "reconnect" : "startup")
                 }
                 while !Task.isCancelled {
@@ -204,8 +205,10 @@ enum PrimeTimeServer {
                     do {
                         // Successful full sync already refreshed playout through afterSync. Keep
                         // extending the last usable cache when the provider is absent/unavailable.
-                        let syncFailed = await services.sync.status.state == "failed"
-                        if provider == nil || syncFailed { try await services.playout.refreshAll() }
+                        let sync = await services.sync.status
+                        if provider == nil || sync.state == "failed" || sync.waitingForScan {
+                            try await services.playout.refreshAll()
+                        }
                         try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastNightly', ?)", isoNow())
                         log.record(.nightly, outcome: .succeeded)
                     } catch { log.record(.nightly, outcome: .failed) }

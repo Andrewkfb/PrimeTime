@@ -18,6 +18,7 @@ struct SyncSummary: Codable, Sendable, Equatable {
 
 struct SyncStatus: ResponseCodable, Sendable, Equatable {
     var state = "idle" // idle, running, failed
+    var waitingForScan = false
     var trigger: String?
     var step: String?
     var stepIndex = 0
@@ -42,24 +43,35 @@ actor LibrarySync {
     private(set) var status = SyncStatus()
     private var queue: Task<Void, Never>?
     private var fullSyncQueued = false
+    private var scanRetry: Task<Void, Never>?
+    private var recheckAfterScan = false
+    private var shuttingDown = false
     private var pendingUserData: Set<String> = []
     private var userDebounce: Task<Void, Never>?
     private var pendingChanged: Set<String> = []
     private var pendingRemoved: Set<String> = []
     private var debounce: Task<Void, Never>?
     private var runCounter = 0
+    private let scanRetryDelay: Duration
     private let afterUserData: (@Sendable () async -> Void)?
     private let afterSync: (@Sendable () async -> Void)?
 
-    init(db: Database, provider: (any LibraryProvider)?, log: OperationLog? = nil, afterUserData: (@Sendable () async -> Void)? = nil, afterSync: (@Sendable () async -> Void)? = nil) {
+    init(db: Database, provider: (any LibraryProvider)?, log: OperationLog? = nil,
+         scanRetryDelay: Duration = .seconds(60), afterUserData: (@Sendable () async -> Void)? = nil,
+         afterSync: (@Sendable () async -> Void)? = nil) {
         self.log = log
         self.db = db
         self.provider = provider
+        self.scanRetryDelay = scanRetryDelay
         self.afterUserData = afterUserData
         self.afterSync = afterSync
         if let row = try? db.query("SELECT finished_at FROM sync_runs WHERE status = 'ok' ORDER BY id DESC LIMIT 1").first,
            let finished = row.string("finished_at") {
             status.lastSuccessAt = ISO8601DateFormatter().date(from: finished)
+        }
+        if provider != nil {
+            let latest = try? db.query("SELECT status FROM sync_runs WHERE trigger <> 'webhook' ORDER BY id DESC LIMIT 1").first
+            status.waitingForScan = latest?.string("status") == "deferred"
         }
     }
 
@@ -67,6 +79,8 @@ actor LibrarySync {
 
     /// Stops queued and running work (the server is being rebuilt with different credentials) and waits for it.
     func shutdown() async {
+        shuttingDown = true
+        scanRetry?.cancel(); scanRetry = nil
         userDebounce?.cancel(); userDebounce = nil
         debounce?.cancel(); debounce = nil
         let running = queue
@@ -77,7 +91,7 @@ actor LibrarySync {
     /// Starts a full sync in the background. Returns false if one is already running or queued.
     @discardableResult
     func startFull(trigger: String, recheck: Bool = false) -> Bool {
-        guard provider != nil, !isRunning, !fullSyncQueued else { return false }
+        guard provider != nil, !shuttingDown, !isRunning, !fullSyncQueued else { return false }
         fullSyncQueued = true
         enqueue { await $0.performFull(trigger: trigger, recheck: recheck) }
         return true
@@ -85,7 +99,7 @@ actor LibrarySync {
 
     /// Runs a full sync and waits for it (scheduler and tests).
     func runFull(trigger: String, recheck: Bool = false) async {
-        guard provider != nil else { return }
+        guard provider != nil, !shuttingDown else { return }
         fullSyncQueued = true
         enqueue { await $0.performFull(trigger: trigger, recheck: recheck) }
         await queue?.value
@@ -168,7 +182,8 @@ actor LibrarySync {
         log?.record(trigger == "webhook" ? .webhook : .sync, outcome: .started)
         runCounter += 1
         let started = Date()
-        status = SyncStatus(state: "running", trigger: trigger, step: Self.steps[0], stepIndex: 0,
+        status = SyncStatus(state: "running", waitingForScan: status.waitingForScan,
+                            trigger: trigger, step: Self.steps[0], stepIndex: 0,
                             startedAt: started, lastSuccessAt: status.lastSuccessAt)
         let iso = ISO8601DateFormatter().string(from: started)
         let runID = try? db.insert("INSERT INTO sync_runs (trigger, started_at, status) VALUES (?, ?, 'running')", trigger, iso)
@@ -181,8 +196,9 @@ actor LibrarySync {
         status.detail = detail
     }
 
-    private func finish(runID: Int64, summary: SyncSummary?, error: Error?) {
-        log?.record(status.trigger == "webhook" ? .webhook : .sync, outcome: error == nil ? .succeeded : .failed)
+    private func finish(runID: Int64, summary: SyncSummary?, error: Error?, deferred: Bool = false) {
+        log?.record(status.trigger == "webhook" ? .webhook : .sync,
+                    outcome: deferred ? .deferred : error == nil ? .succeeded : .failed)
         let finished = Date()
         status.finishedAt = finished
         status.summary = summary
@@ -194,19 +210,30 @@ actor LibrarySync {
         } else {
             status.state = "idle"
             status.step = nil
-            status.lastSuccessAt = finished
+            if !deferred { status.lastSuccessAt = finished }
         }
         let summaryJSON = summary.flatMap { try? String(decoding: JSONEncoder().encode($0), as: UTF8.self) }
         _ = try? db.run("UPDATE sync_runs SET finished_at = ?, status = ?, error = ?, summary = ? WHERE id = ?",
-                    ISO8601DateFormatter().string(from: finished), error == nil ? "ok" : "failed",
+                    ISO8601DateFormatter().string(from: finished), deferred ? "deferred" : error == nil ? "ok" : "failed",
                     status.error, summaryJSON, runID)
     }
 
     private func performFull(trigger: String, recheck: Bool) async {
         fullSyncQueued = false
-        guard let provider else { return }
+        guard let provider, !shuttingDown else { return }
+        scanRetry?.cancel()
+        scanRetry = nil
+        let recheck = recheck || recheckAfterScan
+        recheckAfterScan = false
+        status.waitingForScan = false
         let (stamp, runID) = begin(trigger: trigger)
         do {
+            let initialScan = await provider.libraryScan()
+            try Task.checkCancellation()
+            if initialScan?.active == true {
+                deferFull(runID: runID, trigger: trigger, recheck: recheck)
+                return
+            }
             let libraries = try await provider.libraries().filter(LibraryWriter.isSupported)
             step(1)
             var fetched: [(ProviderLibrary, [ProviderItem])] = []
@@ -216,6 +243,12 @@ actor LibrarySync {
             }
             step(2)
             let collections = try await provider.collections()
+            let finalScan = await provider.libraryScan()
+            try Task.checkCancellation()
+            if let finalScan, finalScan.active || (initialScan != nil && finalScan.lastFinishedAt != initialScan?.lastFinishedAt) {
+                deferFull(runID: runID, trigger: trigger, recheck: recheck)
+                return
+            }
             step(3)
             let writer = LibraryWriter(db: db, stamp: stamp)
             var summary = try db.transaction {
@@ -232,6 +265,23 @@ actor LibrarySync {
         } catch {
             finish(runID: runID, summary: nil, error: error)
         }
+    }
+
+    private func deferFull(runID: Int64, trigger: String, recheck: Bool) {
+        status.waitingForScan = true
+        finish(runID: runID, summary: nil, error: nil, deferred: true)
+        guard !shuttingDown else { return }
+        recheckAfterScan = recheck
+        scanRetry = Task { [weak self, scanRetryDelay] in
+            do { try await Task.sleep(for: scanRetryDelay) } catch { return }
+            await self?.retryAfterScan(trigger: trigger)
+        }
+    }
+
+    private func retryAfterScan(trigger: String) {
+        guard !Task.isCancelled, !shuttingDown, !fullSyncQueued else { return }
+        fullSyncQueued = true
+        enqueue { await $0.performFull(trigger: trigger, recheck: false) }
     }
 
     private func performIncremental(changed: [String], removed: [String]) async {

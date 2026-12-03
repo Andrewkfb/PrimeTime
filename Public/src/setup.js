@@ -4,6 +4,7 @@ import { renderConnectForm } from "./jellyfin-connect.js";
 
 const ENV_NOTE = "Configured by container environment variables.";
 const SYNC_POLL_MS = 1500;
+export const JELLYFIN_SCAN_WAIT = "Waiting for Jellyfin’s library scan. PrimeTime will retry automatically.";
 const SETUP_DISMISSED_KEY = "primetime.setupDismissed";
 let dismissed = false;
 
@@ -97,12 +98,14 @@ export function renderSetup(root, { channelCount: initialChannelCount = null, on
       state = `<p class="setup-state" role="status">Syncing${count}${step}…${sync.detail ? ` <span class="meta">${h(sync.detail)}</span>` : ""}</p>`;
     } else if (syncError) {
       state = `<p class="setup-state bad" role="status">Couldn't start the sync: ${h(syncError)}</p>`;
+    } else if (sync.waitingForScan) {
+      state = `<p class="setup-state" role="status">${JELLYFIN_SCAN_WAIT}</p>`;
     } else if (sync.state === "failed") {
       state = `<p class="setup-state bad" role="status">The last sync failed${sync.error ? `: ${h(sync.error)}` : "."}</p>`;
     } else if (sync.lastSuccessAt) {
       state = `<p class="setup-state ok">Last synced ${h(when(sync.lastSuccessAt))}.</p>`;
     }
-    const label = running ? "Syncing…" : sync.state === "failed" || syncError ? "Try again" : sync.lastSuccessAt ? "Sync again" : "Sync library";
+    const label = running ? "Syncing…" : sync.waitingForScan ? "Check again" : sync.state === "failed" || syncError ? "Try again" : sync.lastSuccessAt ? "Sync again" : "Sync library";
     return `${state}<button type="button" class="btn primary" data-setup-sync ${running ? "disabled" : ""}>${label}</button>`;
   }
 
@@ -136,17 +139,24 @@ export function renderSetup(root, { channelCount: initialChannelCount = null, on
     followSync();
   }
 
-  function followSync() {
+  function followSync(delay = SYNC_POLL_MS) {
     clearTimeout(syncTimer);
     syncTimer = setTimeout(async () => {
       if (disposed) return;
       let sync;
-      try { sync = await api.syncStatus(); } catch { if (!disposed) followSync(); return; }
+      try { sync = await api.syncStatus(); } catch { if (!disposed) followSync(delay); return; }
       if (disposed) return;
+      const previous = latest?.sync;
       if (latest) latest.sync = sync;
-      if (sync.state === "running") { paintSync(sync); followSync(); return; }
+      if (sync.state === "running" || sync.waitingForScan) {
+        if (sync.state === "running" || previous?.state !== sync.state || previous?.waitingForScan !== sync.waitingForScan) {
+          paintSync(sync);
+        }
+        followSync(sync.waitingForScan && sync.state !== "running" ? 5000 : SYNC_POLL_MS);
+        return;
+      }
       await refresh();
-    }, SYNC_POLL_MS);
+    }, delay);
   }
 
   // MARK: Checks
@@ -227,21 +237,22 @@ export function renderSetup(root, { channelCount: initialChannelCount = null, on
       if (disposed || run !== refreshRun) return;
       const sync = library.sync || {};
       const running = sync.state === "running";
+      const checking = running || sync.waitingForScan;
       const counts = library.counts;
       const empty = counts?.playable === 0;
       const synced = !!sync.lastSuccessAt && library.configured !== false && !empty;
       const hasChannel = channelCount > 0;
       const complete = synced && hasChannel;
-      const connection = (synced || running) && !editing ? null : await testLibraryConnection();
+      const connection = (synced || checking) && !editing ? null : await testLibraryConnection();
       if (disposed || run !== refreshRun) return;
-      const canSync = synced || running || connection?.ok;
+      const canSync = synced || checking || connection?.ok;
       // Without a readable connection status, show the read-only guidance rather than forms.
       const editable = !!jellyfin && jellyfin.source !== "environment";
       latest = { sync };
       // Never replace a form the person is typing in. A running sync is still followed in its own step.
       if (editing && root.querySelector?.("form")) {
         if (connection) paintConnectionStatus(connection, jellyfin);
-        if (!complete && running) followSync();
+        if (!complete && checking) followSync(running ? SYNC_POLL_MS : 5000);
         return;
       }
 
@@ -252,7 +263,7 @@ export function renderSetup(root, { channelCount: initialChannelCount = null, on
           : '<p class="meta">Connection settings could not be loaded. Retry the connection check or open Settings → Library and Jellyfin.</p>';
       const syncIntro = "<p>PrimeTime reads your Jellyfin libraries so you can build channels. Videos stay in Jellyfin. A large library can take a few minutes.</p>";
       const hasMedia = [counts?.movies, counts?.episodes, counts?.videos].some(count => count > 0);
-      const emptyHelp = sync.lastSuccessAt && empty && !running
+      const emptyHelp = sync.lastSuccessAt && empty && !checking
         ? `<p class="setup-state bad" role="status">${hasMedia
           ? 'The synced library has no media PrimeTime can schedule. Review <a href="#/library/flagged">Playback issues</a>, then sync again after fixing the media in Jellyfin.'
           : "The synced library has no movies, episodes or videos. Check that Jellyfin has scanned your media, then sync again."}</p>` : "";
@@ -295,7 +306,7 @@ export function renderSetup(root, { channelCount: initialChannelCount = null, on
         details?.addEventListener("toggle", () => { if (details.open) opened.add(key); else opened.delete(key); });
       }
       root.dispatchEvent(new Event("setupstate"));
-      if (!complete && running) followSync();
+      if (!complete && checking) followSync(running ? SYNC_POLL_MS : 5000);
     } catch (error) {
       if (disposed || run !== refreshRun) return;
       root.hidden = false;

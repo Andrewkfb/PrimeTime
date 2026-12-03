@@ -72,7 +72,7 @@ final class OperationLog: @unchecked Sendable {
         return data
     }
     enum Event: String { case sync, webhook, nightly, live, playback, startup, batch }
-    enum Outcome: String { case started, succeeded, failed, live, offline, unavailable }
+    enum Outcome: String { case started, succeeded, failed, deferred, live, offline, unavailable }
 }
 
 struct SetupStatus: ResponseCodable { var tvConnected: Bool }

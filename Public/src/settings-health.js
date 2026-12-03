@@ -41,6 +41,10 @@ export function healthItems(status, { liveEnabled = false } = {}) {
   if (!full) {
     items.push({ level: "warning", title: "Your library hasn't been synced",
       detail: "Channels need a synced library.", action: pageLink("#/library", "Sync on the Library page") });
+  } else if (full.status === "deferred") {
+    items.push({ level: "warning", title: "Library sync is waiting for Jellyfin",
+      detail: "PrimeTime keeps the last synced library and retries after Jellyfin's scan.",
+      action: pageLink("#/library", "View library sync") });
   } else if (full.status === "failed") {
     items.push({ level: "problem", title: "The last library sync failed",
       detail: `${formatDateTime(full.finishedAt || full.startedAt) || "Recently"}. Channels keep the last synced library until a sync succeeds.`,

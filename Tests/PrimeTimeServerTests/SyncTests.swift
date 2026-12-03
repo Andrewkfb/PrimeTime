@@ -12,6 +12,7 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     private var _items: [String: [ProviderItem]] = [:]
     private var _collections: [ProviderCollection] = []
     private var _files: [String: [UInt8]] = [:]
+    private var pendingScans: [ProviderLibraryScan] = []
     private(set) var rangeReads = 0
     private var _played: [String] = []
     var played: [String] { lock.withLock { _played } }
@@ -32,6 +33,11 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
 
     func remove(_ id: String) {
         lock.withLock { _items = _items.mapValues { $0.filter { $0.id != id } } }
+    }
+
+    func setScans(_ scans: [ProviderLibraryScan]) { lock.withLock { pendingScans = scans } }
+    func libraryScan() async -> ProviderLibraryScan? {
+        lock.withLock { pendingScans.isEmpty ? nil : pendingScans.removeFirst() }
     }
 
     func libraries() async throws -> [ProviderLibrary] { lock.withLock { _libraries } }
@@ -103,6 +109,90 @@ let moviesLibrary = ProviderLibrary(id: "lib-movies", name: "Movies", kind: "mov
 let showsLibrary = ProviderLibrary(id: "lib-shows", name: "Shows", kind: "tvshows", locations: ["/media/Shows"])
 let videosLibrary = ProviderLibrary(id: "lib-videos", name: "Videos", kind: "homevideos", locations: ["/media/Videos"])
 let musicLibrary = ProviderLibrary(id: "lib-music", name: "Music", kind: "music", locations: ["/media/Music"])
+
+@Test func fullSyncDefersWhileJellyfinScansOrWhenAScanFinishesDuringTheRead() async throws {
+    let db = try testDatabase()
+    let provider = FakeProvider()
+    sampleLibrary(provider)
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "test")
+    let firstSuccess = try #require(await sync.status.lastSuccessAt)
+    let initial = ProviderLibraryScan(active: false, lastFinishedAt: "first")
+    let running = ProviderLibraryScan(active: true, lastFinishedAt: "first")
+    let finished = ProviderLibraryScan(active: false, lastFinishedAt: "second")
+    provider.remove("m2")
+
+    for scans in [[running], [initial, running], [initial, finished]] {
+        provider.setScans(scans)
+        await sync.runFull(trigger: "schedule")
+        #expect(await sync.status.waitingForScan)
+        #expect(await sync.status.lastSuccessAt == firstSuccess)
+        #expect(try db.query("SELECT missing FROM items WHERE provider_id = 'm2'").first?.bool("missing") == false)
+        #expect(try db.query("SELECT status FROM sync_runs ORDER BY id DESC LIMIT 1").first?.string("status") == "deferred")
+    }
+    #expect(await LibrarySync(db: db, provider: provider).status.waitingForScan)
+
+    provider.setScans([finished, finished])
+    await sync.runFull(trigger: "manual")
+    #expect(await !sync.status.waitingForScan)
+    #expect(try db.query("SELECT missing FROM items WHERE provider_id = 'm2'").first?.bool("missing") == true)
+    await sync.shutdown()
+}
+
+@Test func aDeferredFullSyncRetriesAfterTheScan() async throws {
+    let db = try testDatabase()
+    let provider = FakeProvider()
+    sampleLibrary(provider)
+    let finished = ProviderLibraryScan(active: false, lastFinishedAt: "finished")
+    provider.setScans([ProviderLibraryScan(active: true), finished, finished])
+    let sync = LibrarySync(db: db, provider: provider, scanRetryDelay: .milliseconds(20))
+    await sync.runFull(trigger: "schedule")
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(5))
+    while await sync.status.lastSuccessAt == nil && clock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(await sync.status.lastSuccessAt != nil)
+    #expect(await !sync.status.waitingForScan)
+    #expect(try db.query("SELECT status FROM sync_runs ORDER BY id").compactMap { $0.string("status") } == ["deferred", "ok"])
+    await sync.shutdown()
+}
+
+@Test func jellyfinLibraryScanUsesTheGlobalScanTask() async throws {
+    let configuration = try JellyfinConfiguration(url: "http://fixture/jellyfin", apiKey: "fixture")
+    let client = JellyfinClient(configuration: configuration) { request in
+        #expect(request.url?.path == "/jellyfin/ScheduledTasks")
+        return HTTPResult(status: 200, data: Data(#"[{"Key":"Other","State":"Idle"},{"Key":"RefreshLibrary","State":"Cancelling","LastExecutionResult":{"EndTimeUtc":"2026-12-02T00:00:00Z"}}]"#.utf8))
+    }
+    #expect(await client.libraryScan() == ProviderLibraryScan(active: true, lastFinishedAt: "2026-12-02T00:00:00Z"))
+    let unavailable = JellyfinClient(configuration: configuration) { _ in HTTPResult(status: 403, data: Data()) }
+    #expect(await unavailable.libraryScan() == nil)
+}
+
+@Test func seriesDetailsWarnOnlyWhenEpisodePathsSuggestSeparateSeasonTrees() async throws {
+    let db = try testDatabase()
+    let provider = FakeProvider()
+    let path = "/media/Shows/Netflix"
+    let series = ProviderItem(id: "category", kind: .series, title: "Netflix Presents: The Characters", path: path)
+    var first = video("first", path + "/One/Season 01/Episode.mp4")
+    first.kind = .episode
+    first.seriesID = series.id
+    var second = first
+    second.id = "second"
+    second.path = path + "/Two/S01/Episode.mp4"
+    provider.set(libraries: [showsLibrary], items: [showsLibrary.id: [series, first, second]])
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "test")
+    let seriesID = try #require(try db.query("SELECT id FROM items WHERE provider_id = 'category'").first?.int("id"))
+    let queries = LibraryQueries(db: db)
+    #expect(try queries.item(id: seriesID, provider: provider)?.possibleSeriesFolderMismatch == true)
+
+    first.path = path + "/Season 01/Episode.mp4"
+    second.path = path + "/Season 02/Episode.mp4"
+    provider.set(libraries: [showsLibrary], items: [showsLibrary.id: [series, first, second]])
+    await sync.runFull(trigger: "test")
+    #expect(try queries.item(id: seriesID, provider: provider)?.possibleSeriesFolderMismatch == nil)
+}
 
 func sampleLibrary(_ provider: FakeProvider) {
     var movie = video("m1", "/media/Movies/Heat (1995).mp4", size: Int64(slowFile.count))

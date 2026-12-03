@@ -4,7 +4,7 @@ import { escapeHTML as h, formatDateTime } from "./main.js";
 
 const LOG_EVENTS = { startup: "Server start", sync: "Library sync", webhook: "Webhook sync", nightly: "Nightly extension",
   live: "Live status", playback: "Playback problem", batch: "Metadata batch" };
-const LOG_OUTCOMES = { started: "Started", succeeded: "Succeeded", failed: "Failed", live: "Live", offline: "Offline", unavailable: "Unavailable" };
+const LOG_OUTCOMES = { started: "Started", succeeded: "Succeeded", failed: "Failed", deferred: "Deferred", live: "Live", offline: "Offline", unavailable: "Unavailable" };
 const PROBLEM_OUTCOMES = new Set(["failed", "unavailable"]);
 
 export async function renderLogsPanel(el, isDisposed = () => false) {

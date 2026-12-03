@@ -108,6 +108,7 @@ struct ItemDetail: ResponseCodable, Sendable {
     /// Channels that use this item (M2).
     var usedBy: [String]
     var seasons: [EpisodeGroup]?
+    var possibleSeriesFolderMismatch: Bool? = nil
 }
 
 struct VideoGroupDetail: ResponseCodable, Sendable {
@@ -311,7 +312,9 @@ struct LibraryQueries {
         let problems = Self.problems(row.string("problems"))
         let streams = Self.decode([ProviderStream].self, row.string("streams")) ?? []
         let providerID = row.string("provider_id")!
+        let path = row.string("path")
         var seasons: [EpisodeGroup]?
+        var possibleSeriesFolderMismatch: Bool?
         if row.string("kind") == "series" {
             let episodes = try db.query("""
                 SELECT items.*, NULL AS series_title FROM items
@@ -327,8 +330,10 @@ struct LibraryQueries {
                 groups[groups.count - 1].episodes.append(entry(episode))
             }
             seasons = groups
+            if let path, Self.hasSeparateSeasonTrees(seriesPath: path, episodes: episodes) {
+                possibleSeriesFolderMismatch = true
+            }
         }
-        let path = row.string("path")
         return ItemDetail(
             entry: entry(row), overview: row.string("overview"), path: path, providerID: providerID,
             providerURL: provider?.webURL(itemID: providerID).absoluteString, libraryName: row.string("library_name"),
@@ -342,7 +347,33 @@ struct LibraryQueries {
             problems: problems.map { ProblemInfo(code: $0.rawValue, summary: $0.summary) },
             advice: problems.isEmpty ? nil : Eligibility.advice(for: problems),
             fixCommand: path.flatMap { Eligibility.fixCommand(path: $0, problems: problems, streams: streams) },
-            played: row.bool("played") ?? false, favorite: row.bool("favorite") ?? false, usedBy: [], seasons: seasons)
+            played: row.bool("played") ?? false, favorite: row.bool("favorite") ?? false, usedBy: [], seasons: seasons,
+            possibleSeriesFolderMismatch: possibleSeriesFolderMismatch)
+    }
+
+    /// Two distinct subfolders with season directories suggest that a series record is a category.
+    private static func hasSeparateSeasonTrees(seriesPath: String, episodes: [Row]) -> Bool {
+        func components(_ path: String) -> [Substring] { path.split { $0 == "/" || $0 == "\\" } }
+        func isSeason(_ component: Substring) -> Bool {
+            let name = component.lowercased()
+            if name.hasPrefix("season ") { return Int(name.dropFirst(7)) != nil }
+            return name.hasPrefix("s") && Int(name.dropFirst()) != nil
+        }
+
+        let root = components(seriesPath)
+        guard !root.isEmpty else { return false }
+        var branches: Set<Substring> = []
+        for episode in episodes where episode.bool("missing") != true {
+            guard let path = episode.string("path") else { continue }
+            let parts = components(path)
+            guard parts.starts(with: root) else { continue }
+            let folders = parts.dropFirst(root.count).dropLast()
+            guard let branch = folders.first, !isSeason(branch),
+                  folders.dropFirst().contains(where: isSeason) else { continue }
+            branches.insert(branch)
+            if branches.count > 1 { return true }
+        }
+        return false
     }
 
     func videoGroup(id: Int) throws -> VideoGroupDetail? {

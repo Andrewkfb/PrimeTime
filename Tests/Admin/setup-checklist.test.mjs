@@ -15,7 +15,7 @@ function harness(overrides = {}, apiOverrides = {}, options = {}) {
   };
   const calls = [], timers = [], events = [], root = new Element();
   root.dispatchEvent = event => events.push(event.type);
-  const sync = () => ({ state: state.syncState, lastSuccessAt: state.synced ? '2026-11-10T12:00:00Z' : null, error: state.syncError,
+  const sync = () => ({ state: state.syncState, waitingForScan: state.waitingForScan, lastSuccessAt: state.synced ? '2026-11-10T12:00:00Z' : null, error: state.syncError,
     step: state.syncStep, stepIndex: 1, stepCount: 4 });
   const api = {
     library: async () => { calls.push('library'); return { sync: sync(), counts: state.counts }; },
@@ -114,6 +114,20 @@ test('sync is not offered before Jellyfin is connected', async () => {
   assert.equal(phases(root).sync, 'current');
   assert.equal(root.querySelector('[data-setup-sync]'), null);
   assert.equal(root.querySelector('[data-setup-checks]'), null, 'checks wait for a connection');
+});
+
+test('setup follows a sync deferred during a Jellyfin scan', async () => {
+  const { root, calls, timers, state } = harness({ synced: false, waitingForScan: true, channels: 0 });
+  await settle();
+  const slot = root.querySelector('[data-slot="sync"]');
+  assert.match(slot.all, /Waiting for Jellyfin’s library scan/);
+  assert.match(slot.all, /Check again/);
+  assert.ok(!calls.includes('testConnection'));
+  state.waitingForScan = false;
+  state.synced = true;
+  fire(timers, 5000);
+  await settle();
+  assert.deepEqual(phases(root), { sync: 'done', channel: 'current' });
 });
 
 test('the disconnected 503 keeps the connect form in Channels and Library', async () => {

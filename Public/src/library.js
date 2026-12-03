@@ -2,7 +2,7 @@
 import { api } from "./api.js";
 import { escapeHTML as h, toast, formatRuntime, formatDate, formatDateTime, navigate } from "./main.js";
 import { stageChannelEntries } from "./channels.js";
-import { renderSetup, setSetupDismissed, setupDismissed } from "./setup.js";
+import { JELLYFIN_SCAN_WAIT, renderSetup, setSetupDismissed, setupDismissed } from "./setup.js";
 import { openModal, closeModal } from "./picker.js";
 
 const TABS = [
@@ -85,7 +85,7 @@ export function renderLibrary(view, sub, query) {
     renderTabs();
     renderCallout();
     renderGenres();
-    if (state.overview.sync.state === "running") schedulePoll();
+    if (state.overview.sync.state === "running" || state.overview.sync.waitingForScan) schedulePoll();
   }
 
   function renderConnection() {
@@ -96,10 +96,12 @@ export function renderLibrary(view, sub, query) {
       return;
     }
     const running = sync.state === "running";
+    const waiting = sync.waitingForScan && !running;
     const last = sync.lastSuccessAt ? formatDateTime(sync.lastSuccessAt) : "Never";
-    const result = sync.state === "failed" ? `<span class="badge flagged">Failed</span> ${h(sync.error || "")}`
+    const result = waiting ? `<span role="status">${JELLYFIN_SCAN_WAIT}</span>`
+      : sync.state === "failed" ? `<span class="badge flagged">Failed</span> ${h(sync.error || "")}`
       : sync.summary ? h(summaryText(sync.summary)) : "";
-    const collapsed = view.querySelector("#setup-checklist")?.dataset.complete === "true" && !running && sync.state !== "failed";
+    const collapsed = view.querySelector("#setup-checklist")?.dataset.complete === "true" && !running && !waiting && sync.state !== "failed";
     el.innerHTML = `<details ${collapsed ? "" : "open"}><summary>Jellyfin · ${sync.lastSuccessAt ? `Last synced ${h(last)}` : "Never synced"}${sync.state === "failed" ? " · Sync failed" : ""}</summary><div class="field-row">
       <div>
         <h2>Jellyfin</h2>
@@ -115,7 +117,7 @@ export function renderLibrary(view, sub, query) {
       </div>
       <div class="actions">
         <button type="button" class="btn" id="test-connection">Test connection</button>
-        <button type="button" class="btn primary" id="sync-now" ${running ? "disabled" : ""}>${running ? "Syncing…" : "Sync now"}</button>
+        <button type="button" class="btn primary" id="sync-now" ${running ? "disabled" : ""}>${running ? "Syncing…" : waiting ? "Check again" : "Sync now"}</button>
       </div></div></details>`;
     el.querySelector("#test-connection").addEventListener("click", testConnection);
     el.querySelector("#sync-now").addEventListener("click", startSync);
@@ -161,7 +163,8 @@ export function renderLibrary(view, sub, query) {
       if (state.disposed) return;
       try {
         const sync = await api.syncStatus();
-        const finished = state.overview.sync.state === "running" && sync.state !== "running";
+        const previous = state.overview.sync;
+        const finished = (previous.state === "running" || previous.waitingForScan) && sync.state !== "running" && !sync.waitingForScan;
         state.overview.sync = sync;
         if (finished) {
           toast(sync.state === "failed" ? "Sync failed" : "Library synced");
@@ -169,12 +172,14 @@ export function renderLibrary(view, sub, query) {
           loadEntries(false);
           return;
         }
-        renderConnection();
-        if (sync.state === "running") schedulePoll();
+        if (sync.state === "running" || previous.state !== sync.state || previous.waitingForScan !== sync.waitingForScan) {
+          renderConnection();
+        }
+        if (sync.state === "running" || sync.waitingForScan) schedulePoll();
       } catch {
         schedulePoll();
       }
-    }, 800);
+    }, state.overview.sync.waitingForScan && state.overview.sync.state !== "running" ? 5000 : 800);
   }
 
   function renderCallout() {
@@ -454,6 +459,9 @@ function renderItemDrawer(drawer, d) {
   drawer.innerHTML = `
     ${drawerHead(e, e.kind === "video" || e.kind === "episode" ? "wide-art" : "", meta)}
     ${e.kind === "series" ? '<div data-channel-actions></div>' : ""}
+    ${d.possibleSeriesFolderMismatch ? `<div class="callout warn">
+      <span><strong>Check this series in Jellyfin.</strong> Its episodes are in separate folders with their own seasons. If the series path is a category folder, set that folder as a library location in Jellyfin, scan the library, then sync PrimeTime again.</span>
+    </div>` : ""}
     ${d.overview ? `<p>${h(d.overview)}</p>` : ""}
     ${e.genres.length ? `<div class="chips">${e.genres.map((g) => `<span class="chip">${h(g)}</span>`).join("")}</div>` : ""}
     ${d.problems.length ? `<h3>Problems</h3><ul>${d.problems.map((p) => `<li>${h(p.summary)}</li>`).join("")}</ul>

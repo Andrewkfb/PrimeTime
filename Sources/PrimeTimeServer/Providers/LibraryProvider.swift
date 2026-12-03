@@ -92,6 +92,11 @@ struct ProviderCollection: Sendable, Equatable {
     var itemIDs: [String]
 }
 
+struct ProviderLibraryScan: Sendable, Equatable {
+    var active: Bool
+    var lastFinishedAt: String?
+}
+
 struct ProviderVideoFolder: Sendable, Equatable {
     var id: String
     var path: String
@@ -101,6 +106,8 @@ struct ProviderVideoFolder: Sendable, Equatable {
 /// Backend-neutral library access. Jellyfin is the only implementation; Plex or a native scanner
 /// can be added later.
 protocol LibraryProvider: Sendable {
+    /// Nil when the provider does not expose a library scan status.
+    func libraryScan() async -> ProviderLibraryScan?
     func libraries() async throws -> [ProviderLibrary]
     /// All playable items and their containers (series, seasons) in one library.
     func items(in library: ProviderLibrary) async throws -> [ProviderItem]
@@ -150,6 +157,8 @@ struct CollectionPublishingInfo: Sendable {
 }
 
 extension LibraryProvider {
+    func libraryScan() async -> ProviderLibraryScan? { nil }
+
     func userData(ids: [String]) async throws -> [ProviderUserDataChange] {
         try await items(ids: ids).map { ProviderUserDataChange(id: $0.id, userData: $0.userData) }
     }
