@@ -56,6 +56,9 @@ struct JellyfinClient: LibraryProvider {
     let transport: Transport
     /// Web setup can sync the catalog before any Jellyfin user's data is selected.
     let readsMetadataOnly: Bool
+    /// Paged `/Items` reads. A 200-item page with people and streams can take Jellyfin well over 10 seconds
+    /// to build on a NAS, so these get their own longer timeouts; everything else stays short.
+    let libraryTransport: Transport
     private let userCache = UserCache()
     private let playbackAccess = PlaybackAccess()
 
@@ -63,13 +66,14 @@ struct JellyfinClient: LibraryProvider {
         self.configuration = configuration
         self.transport = transport ?? Self.defaultTransport()
         self.readsMetadataOnly = source == .saved && configuration.userID == nil
+        self.libraryTransport = transport ?? Self.defaultTransport(requestTimeout: 120, resourceTimeout: 300)
     }
 
-    /// The real network transport: short timeouts and no redirects, so credentials can't be forwarded.
-    static func defaultTransport() -> Transport {
+    /// The real network transport: short timeouts by default and no redirects, so credentials can't be forwarded.
+    static func defaultTransport(requestTimeout: TimeInterval = 10, resourceTimeout: TimeInterval = 30) -> Transport {
         let settings = URLSessionConfiguration.ephemeral
-        settings.timeoutIntervalForRequest = 10
-        settings.timeoutIntervalForResource = 30
+        settings.timeoutIntervalForRequest = requestTimeout
+        settings.timeoutIntervalForResource = resourceTimeout
         let session = URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
         return { request in
             let (data, response) = try await session.data(for: request)
@@ -104,8 +108,9 @@ struct JellyfinClient: LibraryProvider {
         return request
     }
 
-    private func get<T: Decodable>(_ type: T.Type, _ path: String, query: [String: String] = [:]) async throws -> T {
-        let result = try await transport(request(url(path, query: query)))
+    private func get<T: Decodable>(_ type: T.Type, _ path: String, query: [String: String] = [:],
+                                   libraryRead: Bool = false) async throws -> T {
+        let result = try await (libraryRead ? libraryTransport : transport)(request(url(path, query: query)))
         guard result.status == 200 else {
             throw JellyfinError.rejected(status: result.status, endpoint: path,
                                          parameters: result.status == 400 ? Self.rejectedParameters(result.data) : [])
@@ -146,7 +151,7 @@ struct JellyfinClient: LibraryProvider {
         var items: [JellyfinItem] = []
         while true {
             query["startIndex"] = String(items.count)
-            let page = try await get(JellyfinItemPage.self, "Items", query: query)
+            let page = try await get(JellyfinItemPage.self, "Items", query: query, libraryRead: true)
             items += page.items
             if page.items.isEmpty || items.count >= page.totalRecordCount { return items }
         }
