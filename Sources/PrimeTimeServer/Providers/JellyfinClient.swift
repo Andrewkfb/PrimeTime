@@ -237,7 +237,7 @@ struct JellyfinClient: LibraryProvider {
         for set in sets {
             let members = try await allItems(["parentId": set.id])
             collections.append(ProviderCollection(
-                id: set.id, title: set.name, sortTitle: set.sortName, overview: set.overview,
+                id: set.id, title: set.name ?? "Untitled collection", sortTitle: set.sortName, overview: set.overview,
                 imageTag: set.imageTags?["Primary"], itemIDs: members.map(\.id)))
         }
         return collections
@@ -510,7 +510,8 @@ struct JellyfinItemPage: Decodable {
 
 struct JellyfinItem: Decodable {
     let id: String
-    let name: String
+    /// Jellyfin can omit or null the name of an item it has not finished identifying.
+    let name: String?
     let type: String
     let sortName: String?
     let path: String?
@@ -575,12 +576,12 @@ struct JellyfinItem: Decodable {
     }
 
     struct NameOnly: Decodable {
-        let name: String
+        let name: String?
         enum CodingKeys: String, CodingKey { case name = "Name" }
     }
 
     struct Person: Decodable {
-        let name: String
+        let name: String?
         let role: String?
         let type: String?
         enum CodingKeys: String, CodingKey { case name = "Name", role = "Role", type = "Type" }
@@ -598,6 +599,17 @@ struct JellyfinItem: Decodable {
         }
     }
 
+    /// The item's name, or a stand-in when Jellyfin has none: "Season 2", "Episode 5", the file name or "Untitled".
+    private func displayTitle(_ kind: ProviderItemKind) -> String {
+        if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty { return name }
+        if kind == .season, let indexNumber { return indexNumber == 0 ? "Specials" : "Season \(indexNumber)" }
+        if kind == .episode, let indexNumber { return "Episode \(indexNumber)" }
+        if let path, case let file = ((path as NSString).lastPathComponent as NSString).deletingPathExtension, !file.isEmpty {
+            return file
+        }
+        return "Untitled"
+    }
+
     var providerItem: ProviderItem? {
         let kind: ProviderItemKind
         switch type {
@@ -611,7 +623,7 @@ struct JellyfinItem: Decodable {
         // Some NFO writers put a full date (20221026) in the year field.
         let year = productionYear.map { $0 > 9999 ? Int(String($0).prefix(4)) ?? $0 : $0 }
         return ProviderItem(
-            id: id, kind: kind, title: name, sortTitle: sortName, path: path, overview: overview, year: year,
+            id: id, kind: kind, title: displayTitle(kind), sortTitle: sortName, path: path, overview: overview, year: year,
             premiereDate: premiereDate, officialRating: officialRating, communityRating: communityRating,
             criticRating: criticRating,
             seriesID: kind == .episode || kind == .season ? seriesID : nil,
@@ -625,8 +637,10 @@ struct JellyfinItem: Decodable {
                                title: $0.title, width: $0.width, height: $0.height, channels: $0.channels,
                                channelLayout: $0.channelLayout, bitRate: $0.bitRate, isDefault: $0.isDefault ?? false)
             },
-            people: (people ?? []).map { ProviderPerson(name: $0.name, role: $0.role, type: $0.type ?? "Unknown") },
-            genres: genres ?? [], tags: tags ?? [], studios: (studios ?? []).map(\.name), providerIDs: providerIDs ?? [:],
+            people: (people ?? []).compactMap { person in
+                person.name.flatMap { $0.isEmpty ? nil : ProviderPerson(name: $0, role: person.role, type: person.type ?? "Unknown") }
+            },
+            genres: genres ?? [], tags: tags ?? [], studios: (studios ?? []).compactMap(\.name), providerIDs: providerIDs ?? [:],
             imageTag: imageTags?["Primary"], dateAdded: dateCreated,
             userData: ProviderUserData(
                 played: userData?.played ?? false, favorite: userData?.isFavorite ?? false,

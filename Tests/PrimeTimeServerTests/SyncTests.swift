@@ -631,3 +631,23 @@ private actor LimitLog {
         _ = try await provider.items(in: ProviderLibrary(id: "m", name: "Movies", kind: "movies", locations: []))
     }
 }
+
+@Test func itemsWithoutNamesGetStandInTitlesInsteadOfFailingTheSync() async throws {
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { _ in
+        HTTPResult(status: 200, data: Data(#"""
+        {"Items":[
+          {"Id":"s1","Name":"Show","Type":"Series","Path":"/tv/Show"},
+          {"Id":"se1","Type":"Season","SeriesId":"s1","IndexNumber":1},
+          {"Id":"e1","Name":null,"Type":"Episode","SeriesId":"s1","SeasonId":"se1","IndexNumber":3,"ParentIndexNumber":1,
+           "Path":"/tv/Show/Season 1/Show - S01E03.mp4","People":[{"Name":null,"Type":"Actor"},{"Name":"Ann","Type":"Actor"}],
+           "Studios":[{"Name":null},{"Name":"Net"}]},
+          {"Id":"e2","Name":"  ","Type":"Episode","SeriesId":"s1","SeasonId":"se1","Path":"/tv/Show/Season 1/Extra Bit.mkv"},
+          {"Id":"se0","Type":"Season","SeriesId":"s1","IndexNumber":0}
+        ],"TotalRecordCount":5}
+        """#.utf8))
+    })
+    let items = try await provider.items(in: ProviderLibrary(id: "tv", name: "Shows", kind: "tvshows", locations: []))
+    #expect(items.map(\.title) == ["Show", "Season 1", "Episode 3", "Extra Bit", "Specials"])
+    #expect(items[2].people.map(\.name) == ["Ann"])
+    #expect(items[2].studios == ["Net"])
+}
