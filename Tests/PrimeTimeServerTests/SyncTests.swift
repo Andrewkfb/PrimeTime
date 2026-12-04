@@ -599,3 +599,35 @@ func sampleLibrary(_ provider: FakeProvider) {
         #expect(message == "Reading \u{201C}TV\u{201D} failed: Jellyfin sent an item PrimeTime couldn't read (at .Items[2].Name).")
     }
 }
+
+@Test func slowLibraryPagesAreRetriedSmallerInsteadOfFailingTheSync() async throws {
+    let limits = LimitLog()
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { request in
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let limit = Int(query.first { $0.name == "limit" }?.value ?? "") ?? 0
+        let start = Int(query.first { $0.name == "startIndex" }?.value ?? "") ?? 0
+        await limits.append(limit)
+        // Jellyfin can only build up to 12 items in time.
+        if limit > 12 { throw URLError(.timedOut) }
+        let total = 30
+        let items = (start..<min(start + limit, total)).map { #"{"Id":"m\#($0)","Name":"Film \#($0)","Type":"Movie"}"# }
+        return HTTPResult(status: 200, data: Data(#"{"Items":[\#(items.joined(separator: ","))],"TotalRecordCount":\#(total)}"#.utf8))
+    })
+    let items = try await provider.items(in: ProviderLibrary(id: "m", name: "Movies", kind: "movies", locations: []))
+    #expect(items.map(\.id) == (0..<30).map { "m\($0)" })
+    #expect(await limits.values.prefix(4) == [50, 25, 12, 12])
+}
+
+private actor LimitLog {
+    var values: [Int] = []
+    func append(_ value: Int) { values.append(value) }
+}
+
+@Test func libraryPagesThatTimeOutAtTheSmallestSizeStillFail() async throws {
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { _ in
+        throw URLError(.timedOut)
+    })
+    await #expect(throws: URLError.self) {
+        _ = try await provider.items(in: ProviderLibrary(id: "m", name: "Movies", kind: "movies", locations: []))
+    }
+}

@@ -48,7 +48,13 @@ private actor UserCache {
 
 struct JellyfinClient: LibraryProvider {
     typealias Transport = @Sendable (URLRequest) async throws -> HTTPResult
+    /// Items per request when looking items up by ID (bounds the URL length).
     static let pageSize = 200
+    /// Items per page when reading a whole library. Each item carries people, streams and sources, which a
+    /// NAS-hosted Jellyfin can take minutes to build for 200 items; a page that times out is retried at half
+    /// the size, down to `minimumLibraryPageSize`.
+    static let libraryPageSize = 50
+    static let minimumLibraryPageSize = 5
     static let fields = "Path,Genres,Tags,People,Overview,ProviderIds,MediaStreams,MediaSources,DateCreated,"
         + "SortName,ParentId,OfficialRating,PremiereDate,Studios"
 
@@ -66,7 +72,7 @@ struct JellyfinClient: LibraryProvider {
         self.configuration = configuration
         self.transport = transport ?? Self.defaultTransport()
         self.readsMetadataOnly = source == .saved && configuration.userID == nil
-        self.libraryTransport = transport ?? Self.defaultTransport(requestTimeout: 120, resourceTimeout: 300)
+        self.libraryTransport = transport ?? Self.defaultTransport(requestTimeout: 60, resourceTimeout: 180)
     }
 
     /// The real network transport: short timeouts by default and no redirects, so credentials can't be forwarded.
@@ -147,11 +153,18 @@ struct JellyfinClient: LibraryProvider {
         query["fields"] = fields
         query["enableImageTypes"] = "Primary"
         query["imageTypeLimit"] = "1"
-        query["limit"] = String(Self.pageSize)
+        var limit = Self.libraryPageSize
         var items: [JellyfinItem] = []
         while true {
             query["startIndex"] = String(items.count)
-            let page = try await get(JellyfinItemPage.self, "Items", query: query, libraryRead: true)
+            query["limit"] = String(limit)
+            let page: JellyfinItemPage
+            do {
+                page = try await get(JellyfinItemPage.self, "Items", query: query, libraryRead: true)
+            } catch let error as URLError where error.code == .timedOut && limit > Self.minimumLibraryPageSize {
+                limit = max(Self.minimumLibraryPageSize, limit / 2)
+                continue
+            }
             items += page.items
             if page.items.isEmpty || items.count >= page.totalRecordCount { return items }
         }
