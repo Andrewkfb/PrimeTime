@@ -474,3 +474,37 @@ func sampleLibrary(_ provider: FakeProvider) {
     #expect(await sync.status.state == "idle")
     #expect(try db.query("SELECT favorite FROM video_groups WHERE provider_id = 'folder'").first?.bool("favorite") == true)
 }
+
+@Test func fullSyncFailureNamesTheLibraryAndReasonWithoutLeakingDetails() async throws {
+    let db = try testDatabase()
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture-secret", userID: "viewer"), transport: { request in
+        let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+        let parent = parts?.queryItems?.first { $0.name == "parentId" }?.value
+        switch (request.url!.path, parent) {
+        case ("/Library/VirtualFolders", _):
+            return HTTPResult(status: 200, data: Data(#"[{"ItemId":"m","Name":"Movies","CollectionType":"movies"},{"ItemId":"t","Name":"TV Shows","CollectionType":"tvshows"}]"#.utf8))
+        case ("/Items", "m"):
+            return HTTPResult(status: 200, data: Data(#"{"Items":[{"Id":"1","Name":"Film","Type":"Movie","Path":"/m/Film.mp4"}],"TotalRecordCount":1}"#.utf8))
+        default:
+            throw URLError(.timedOut, userInfo: [NSURLErrorFailingURLStringErrorKey: "http://fixture/Items?api_key=fixture-secret"])
+        }
+    })
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "manual")
+    let status = await sync.status
+    #expect(status.state == "failed")
+    #expect(status.error == "Reading \u{201C}TV Shows\u{201D} failed: Jellyfin took too long to respond.")
+    #expect(status.error?.contains("fixture-secret") == false)
+}
+
+@Test func decodingFailuresReportOnlyTheFieldPath() throws {
+    struct Page: Decodable { var Items: [Item]; struct Item: Decodable { var Name: String } }
+    let data = Data(#"{"Items":[{"Name":"ok"},{"Name":"/private/path"},{"Name":42}]}"#.utf8)
+    do {
+        _ = try JSONDecoder().decode(Page.self, from: data)
+        Issue.record("expected a decoding error")
+    } catch {
+        let message = SyncStepError.describe(SyncStepError(context: "Reading \u{201C}TV\u{201D}", underlying: error))
+        #expect(message == "Reading \u{201C}TV\u{201D} failed: Jellyfin sent an item PrimeTime couldn't read (at .Items[2].Name).")
+    }
+}

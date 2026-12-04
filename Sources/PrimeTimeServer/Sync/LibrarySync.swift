@@ -189,8 +189,7 @@ actor LibrarySync {
         status.detail = nil
         if let error {
             status.state = "failed"
-            // Provider errors may include URLs or paths; keep the message generic but useful.
-            status.error = (error as? JellyfinError)?.description ?? "Sync failed: \(type(of: error))."
+            status.error = SyncStepError.describe(error)
         } else {
             status.state = "idle"
             status.step = nil
@@ -212,7 +211,11 @@ actor LibrarySync {
             var fetched: [(ProviderLibrary, [ProviderItem])] = []
             for library in libraries {
                 status.detail = library.name
-                fetched.append((library, try await provider.items(in: library)))
+                do {
+                    fetched.append((library, try await provider.items(in: library)))
+                } catch {
+                    throw SyncStepError(context: "Reading \u{201C}\(library.name)\u{201D}", underlying: error)
+                }
             }
             step(2)
             let collections = try await provider.collections()
@@ -311,5 +314,44 @@ actor LibrarySync {
             }
             status.detail = "\(done) of \(candidates.count)"
         }
+    }
+}
+
+/// Names the step a sync failed in and why, without the raw error text: provider and transport errors can
+/// carry URLs, tokens or paths.
+struct SyncStepError: Error {
+    var context: String
+    var underlying: Error
+
+    static func describe(_ error: Error) -> String {
+        if let step = error as? SyncStepError { return "\(step.context) failed: \(reason(step.underlying))" }
+        if let jellyfin = error as? JellyfinError { return jellyfin.description }
+        return "Sync failed: \(reason(error))"
+    }
+
+    private static func reason(_ error: Error) -> String {
+        if let jellyfin = error as? JellyfinError { return jellyfin.description }
+        if let url = error as? URLError {
+            switch url.code {
+            case .timedOut: return "Jellyfin took too long to respond."
+            case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
+                return "PrimeTime lost its connection to Jellyfin."
+            default: return "network error \(url.code.rawValue)."
+            }
+        }
+        if let decoding = error as? DecodingError {
+            // Coding keys and indexes only, never values.
+            let path: [CodingKey]
+            switch decoding {
+            case .typeMismatch(_, let context), .valueNotFound(_, let context), .dataCorrupted(let context): path = context.codingPath
+            case .keyNotFound(let key, let context): path = context.codingPath + [key]
+            @unknown default: path = []
+            }
+            let keys = path.map { $0.intValue.map { "[\($0)]" } ?? "." + $0.stringValue }.joined()
+                .filter { $0.isLetter || $0.isNumber || "[]._".contains($0) }
+            return "Jellyfin sent an item PrimeTime couldn't read" + (keys.isEmpty ? "." : " (at \(keys.prefix(120))).")
+        }
+        if error is CancellationError { return "it was cancelled." }
+        return "\(type(of: error))."
     }
 }
