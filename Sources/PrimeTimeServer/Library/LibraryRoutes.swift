@@ -35,7 +35,6 @@ func addLibraryRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let provider = try requireProvider(provider)
         do {
             let libraries = try await provider.libraries()
-            if let jellyfin = provider as? JellyfinClient, !jellyfin.readsMetadataOnly { _ = try await jellyfin.userID() }
             return ConnectionTest(ok: true, libraries: libraries.map(\.mediaLibrary))
         } catch let error as JellyfinError {
             switch error {

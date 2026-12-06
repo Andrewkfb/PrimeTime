@@ -6,28 +6,27 @@ import { openPicker, closeModal, KIND_LABELS } from "./picker.js";
 import { openRuleEditor } from "./rules.js";
 import { openJellyfinTagPicker } from "./jellyfin-tag.js";
 import { openCollectionImport } from "./collection-import.js";
+import { personalDataSource } from "./jellyfin-connect.js";
+import { ruleNeedsRepair } from "./entries.js";
 
 const SORTS = [["custom", "Custom"], ["alpha", "Alphabetical"], ["release", "Date Released"], ["added", "Date Added"], ["updated", "Date Updated"],
-  ["watched", "Date Watched"], ["favorited", "Date Favorited"], ["rating", "Rating"], ["duration", "Duration"]];
+  ["favorited", "Date Favorited"], ["rating", "Rating"], ["duration", "Duration"]];
+// Retired sorts stay readable on saved collections until someone explicitly chooses a replacement.
+const RETIRED_SORTS = { watched: "Date Watched (retired)" };
+const RETIRED_SORT_HELP = "Date Watched is no longer available. PrimeTime keeps this collection's last resolved order until you choose another sort and save.";
+const sortLabel = (sortBy) => SORTS.find(([v]) => v === sortBy)?.[1] || RETIRED_SORTS[sortBy] || sortBy;
 const SORT_HELP = {
   custom: ["Hand-added items play in the order you arrange them. Smart Rule matches follow, A to Z.", "The custom order, played back to front."],
   alpha: ["A to Z by title, ignoring “The”, “A” and “An”.", "Z to A by title."],
   release: ["Oldest to newest by original release or first air date.", "Newest to oldest by release date."],
   added: ["Most recently added to the library first.", "Earliest added first."],
   updated: ["Newest episodes and videos first.", "Oldest first."],
-  watched: ["Most recently watched first. Unwatched items go last.", "Unwatched items first, then the longest since watched."],
   favorited: ["Most recently favorited first. Items that aren't favorites go last.", "Items that aren't favorites first, then the oldest favorites."],
   rating: ["Highest rated first.", "Lowest rated first."],
   duration: ["Shortest first.", "Longest first."],
 };
 const FILTERS = [["all", "All"], ["movie", "Movies"], ["tv", "TV"], ["video", "Videos"], ["mixed", "Mixed"], ["smart", "Smart"], ["order", "Play in order"]];
 const TYPE_LABEL = { movie: "Movies", tv: "TV", video: "Videos", mixed: "Mixed", empty: "Empty" };
-const AUTOPLAY_HELP = {
-  default: "Follows the Auto Play setting in Settings → TV apps, which applies to all TV apps.",
-  next: "When an item ends, the next one starts on its own.",
-  prompt: "When an item ends, a card shows what's next. Nothing plays until you pick it.",
-  off: "Playback stops after each item and returns to the collection.",
-};
 const PICKER_TABS = [["movie", "Movies"], ["series", "Shows"], ["episode", "Episodes"], ["videoGroup", "Video folders"], ["video", "Videos"]];
 const RULE_TYPE_LABEL = { movie: "Movies", show: "Shows", episode: "Episodes", video: "Videos" };
 
@@ -40,7 +39,7 @@ export function hasUnsavedCollections() {
 
 function emptyDraft() {
   return { title: "New collection", sortName: null, entries: [], rule: null, ruleTypes: ["movie", "show"], sortBy: "custom", direction: "forward",
-    playback: "browse", autoplay: "default", inMovies: false, imageURL: null };
+    playback: "browse", imageURL: null };
 }
 
 function body(draft) {
@@ -78,6 +77,7 @@ export function renderCollections(view, sub) {
     list: [], jellyfin: [], q: "", type: "all", confirmDelete: false, disposed: false, previewTimer: null, previewSeq: 0, dragIndex: null,
     selected: sub[0] === "new" ? "new" : sub[0] === "jellyfin" ? { jellyfin: Number(sub[1]) } : sub[0] ? Number(sub[0]) : null,
   };
+  let personalData;
 
   view.innerHTML = `
     <div class="page-head"><h1>Collections <span class="meta" id="co-count"></span></h1><span class="spacer"></span>
@@ -230,7 +230,6 @@ export function renderCollections(view, sub) {
     const focusID = keepFocus ? document.activeElement?.id : null;
     const caret = keepFocus && document.activeElement?.selectionStart != null ? document.activeElement.selectionStart : null;
     const d = c.draft, det = c.detail;
-    const type = det?.summary.type || "empty";
     const custom = d.sortBy === "custom", canDrag = custom && d.direction === "forward";
     el.innerHTML = `
       <div class="panel co-head" id="co-head"></div>
@@ -246,7 +245,7 @@ export function renderCollections(view, sub) {
             ${c.id == null && !d.rule ? '<button type="button" class="btn small" id="co-rule-tag">Start from a Jellyfin tag</button>' : ""}</div>
             <label class="field"><span>Name</span><input id="co-name" maxlength="80" value="${h(d.title)}"></label>
             <label class="field"><span>Sort Name</span><input id="co-sortname" maxlength="80" value="${h(d.sortName || "")}" placeholder="Same as the name"></label>
-            <p class="meta">Only used to sort the list of collections. It isn't shown in TV apps.</p>
+            <p class="meta">Only used to sort the list of collections.</p>
             <div class="field"><span>Image</span>
               <div class="co-image">${artHTML(d.title, c.hasImage ? det?.summary.imageURL : d.imageURL, det?.summary.countText || "", "preview-art")}
                 <div class="co-image-controls">
@@ -263,35 +262,31 @@ export function renderCollections(view, sub) {
         <div class="co-side">
           <section class="panel"><h2>Sort</h2>
             <div class="field-row">
-              <label class="field grow"><span>Sort by</span><select id="co-sortby">${SORTS.map(([v, l]) => `<option value="${v}" ${v === d.sortBy ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+              <label class="field grow"><span>Sort by</span><select id="co-sortby">${sortOptions(c).map(([v, l]) => `<option value="${v}" ${v === d.sortBy ? "selected" : ""}>${h(l)}</option>`).join("")}</select></label>
               <div class="segmented" role="group" aria-label="Order">
                 <button type="button" data-dir="forward" aria-pressed="${d.direction === "forward"}">Forward</button>
                 <button type="button" data-dir="reverse" aria-pressed="${d.direction === "reverse"}">Reverse</button></div>
             </div>
-            <p class="meta">${h(SORT_HELP[d.sortBy][d.direction === "reverse" ? 1 : 0])}</p>
+            ${RETIRED_SORTS[d.sortBy] ? `<p class="badge flagged" id="co-sort-retired">${h(det?.sortError || RETIRED_SORT_HELP)}</p>`
+              : `<p class="meta">${h(SORT_HELP[d.sortBy]?.[d.direction === "reverse" ? 1 : 0] || "")}</p>`}
+            ${!RETIRED_SORTS[d.sortBy] && det?.sortError ? `<p class="badge flagged" id="co-sort-error">${h(det.sortError)}</p>` : ""}
+            ${d.sortBy === "favorited" ? `<p class="meta" id="co-sort-account">${h(personalDataSource(null))}</p>` : ""}
           </section>
-          <section class="panel"><h2>Playback</h2>
-            <div class="segmented" role="group" aria-label="Playback">
+          <section class="panel"><h2>Channel order</h2>
+            <div class="segmented" role="group" aria-label="Channel order">
               <button type="button" data-playback="order" aria-pressed="${d.playback === "order"}">Play in order</button>
-              <button type="button" data-playback="browse" aria-pressed="${d.playback === "browse"}">Browse only</button></div>
-            ${d.playback === "order" ? `<label class="field" style="margin-top:10px"><span>Auto Play</span><select id="co-autoplay">
-                ${[["default", "Default (server setting)"], ["next", "Play Next Item"], ["prompt", "Prompt"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${v === d.autoplay ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-              <p class="meta">${h(AUTOPLAY_HELP[d.autoplay])}</p>`
-              : `<p class="meta">Shows as a shelf to pick from; nothing auto-plays.</p>`}
-          </section>
-          <section class="panel"><h2>Where it appears in TV apps</h2>
-            <p><span class="chip">${h(TYPE_LABEL[type])}</span> <span class="meta">Type, set by what it holds.</span></p>
-            ${type === "movie" ? `<label class="switch-row"><input type="checkbox" id="co-inmovies" ${d.inMovies ? "checked" : ""}>
-              <span><b>Also show in the Movies section</b><span class="meta">${d.inMovies ? "Appears on the Collections shelf and in Movies." : "Appears on the Collections shelf only."}</span></span></label>`
-              : `<p class="meta">${type === "empty" ? "Add content to see where it appears. " : ""}Appears on the Collections shelf.</p>`}
+              <button type="button" data-playback="browse" aria-pressed="${d.playback === "browse"}">Any order</button></div>
+            <p class="meta">${d.playback === "order" ? "A channel created from this collection starts in this collection's order."
+              : "A channel created from a sorted movie collection starts in Random order. Other collections start in their own order."}</p>
           </section>
           <section class="panel"><h2>Smart Rule ${d.rule && det ? `<span class="badge ok">${plural(det.ruleMatches, "match", "matches")}</span>` : ""}</h2>
-            ${d.rule ? `<div class="co-rule"><code>${h(det?.ruleError ? d.rule.expr || "" : ruleText(d, det))}</code>
-                ${det?.ruleError ? `<p class="badge flagged">${h(det.ruleError)}</p>` : ""}
+            ${d.rule ? `<div class="co-rule"><code>${h(det?.ruleError ? d.rule.expr || summaryFromRows(d.rule) : ruleText(d, det))}</code>
+                ${det?.ruleError ? `<p class="badge flagged" id="co-rule-error">${h(det.ruleError)}</p>`
+                  : ruleNeedsRepair(d.rule) ? `<p class="badge flagged" id="co-rule-error">Uses a retired Watched or Unwatched condition. PrimeTime keeps the last resolved matches until you edit the rule and save.</p>` : ""}
                 <p class="meta">Looks at ${d.ruleTypes.map((t) => RULE_TYPE_LABEL[t]).join(", ") || "nothing"}. ${det ? (det.items.some((i) => i.hand)
                   ? `Adds ${plural(det.ruleMatches, "more item")} to what you picked by hand.` : `Matches ${plural(det.ruleMatches, "item")}.`) : ""} Matches update after each library sync.</p>
                 <div class="field-row"><button type="button" class="btn small" id="co-rule-edit">Edit rule</button><button type="button" class="btn small" id="co-rule-remove">Remove</button></div></div>`
-              : `<p class="meta">Fill this collection automatically, for example every unwatched comedy or every episode with “Christmas” in the title. Rule matches join anything you pick by hand.</p>
+              : `<p class="meta">Fill this collection automatically, for example every favorited comedy or every episode with “Christmas” in the title. Rule matches join anything you pick by hand.</p>
                 <button type="button" class="btn small" id="co-rule-add">Add Smart Rule</button>`}
           </section>
           <section class="panel"><h2>Used by channels</h2>
@@ -304,7 +299,7 @@ export function renderCollections(view, sub) {
             <button type="button" class="btn primary small" id="co-add">Add content</button></div>
           <p class="meta">${custom ? (canDrag ? `Drag hand-added items to set the order, or use the arrow buttons. Whole shows and video folders stay live.${d.rule ? " Smart Rule matches follow, A to Z." : ""}`
             : "Order is Reverse, so the custom order plays back to front. Switch Order to Forward to rearrange.")
-            : `Sorted by ${SORTS.find(([v]) => v === d.sortBy)[1]}${d.direction === "reverse" ? ", reversed" : ""}. Switch Sort to Custom to arrange items by hand.`}</p>
+            : `Sorted by ${h(sortLabel(d.sortBy))}${d.direction === "reverse" ? ", reversed" : ""}. Switch Sort to Custom to arrange items by hand.`}</p>
           <ul class="co-tiles" id="co-tiles"></ul>
         </section>
       </div>`;
@@ -326,6 +321,11 @@ export function renderCollections(view, sub) {
         });
       }
     }
+    const accountNote = el.querySelector("#co-sort-account");
+    if (accountNote) {
+      personalData ||= api.jellyfinConnection().catch(() => null);
+      personalData.then((info) => { accountNote.textContent = personalDataSource(info); });
+    }
     renderHead();
     renderPlays();
     renderTiles(canDrag);
@@ -335,6 +335,15 @@ export function renderCollections(view, sub) {
       target?.focus();
       if (caret != null && target?.setSelectionRange) target.setSelectionRange(caret, caret);
     }
+  }
+
+  /// Supported sorts, plus a retired sort while the draft or the saved collection still uses it, so the saved
+  /// order is shown as is and can be restored before Save. Choosing a supported sort is the explicit repair.
+  function sortOptions(c) {
+    let savedSort = null;
+    try { savedSort = c.saved ? JSON.parse(c.saved).sortBy : null; } catch { /* unsaved draft */ }
+    const retired = [...new Set([c.draft.sortBy, savedSort])].filter((v) => RETIRED_SORTS[v]);
+    return [...SORTS, ...retired.map((v) => [v, RETIRED_SORTS[v]])];
   }
 
   function ruleText(d, det) {
@@ -357,7 +366,7 @@ export function renderCollections(view, sub) {
         <div class="grow"><div class="co-kick">PrimeTime collection · ${h(TYPE_LABEL[type])}${d.playback === "order" ? " · Plays in order" : ""}</div>
           <h2 class="co-name">${h(d.title || "Untitled collection")}</h2>
           <div class="meta">${[det?.summary.countText, det?.playSeconds ? formatLong(det.playSeconds) : null,
-            SORTS.find(([v]) => v === d.sortBy)[1] + (d.direction === "reverse" ? ", reversed" : ""),
+            sortLabel(d.sortBy) + (d.direction === "reverse" ? ", reversed" : ""),
             d.rule && det ? plural(det.ruleMatches, "rule match", "rule matches") : null].filter(Boolean).map(h).join(" · ")}
             ${c.dirty ? ` <span class="badge slow">${c.id == null ? "Not saved yet" : "Unsaved changes"}</span>` : ""}</div></div>
         <div class="actions">
@@ -389,7 +398,7 @@ export function renderCollections(view, sub) {
     if (c.draft.rule) notes.push(`${plural(det.fromRule, "item")} ${det.fromRule === 1 ? "comes" : "come"} from the Smart Rule.`);
     if (det.skipped) notes.push(`${plural(det.skipped, "item")} skipped: not playable.`);
     el.innerHTML = `<div class="field-row"><h2 class="grow">Plays as</h2><span class="meta">${plural(det.playCount, "item")} · ${formatLong(det.playSeconds)}</span></div>
-      <p class="meta">The order for on-demand Play. A channel uses it too when its “Follow each collection's own order” switch is on (the default).</p>
+      <p class="meta">The collection's own order. A channel uses it when its “Follow each collection's own order” switch is on (the default).</p>
       ${det.plays.length ? `<ol class="upnext-list">${det.plays.map((p) => `<li><span class="time">${clock(p.offset)}</span>
         <span class="t"><b>${h(p.title)}</b>${p.subtitle ? `<span class="meta">${h(p.subtitle)}</span>` : ""}</span><span class="meta">${clock(p.seconds)}</span></li>`).join("")}</ol>`
         : `<p class="empty">Nothing to play yet. Add content or a Smart Rule.</p>`}
@@ -461,8 +470,6 @@ export function renderCollections(view, sub) {
     on("#co-sortname", "input", (e) => { d.sortName = e.target.value || null; changed(false); });
     on("#co-imageurl", "change", (e) => { d.imageURL = e.target.value.trim() || null; changed(); });
     on("#co-sortby", "change", (e) => { d.sortBy = e.target.value; changed(); });
-    on("#co-autoplay", "change", (e) => { d.autoplay = e.target.value; changed(); });
-    on("#co-inmovies", "change", (e) => { d.inMovies = e.target.checked; changed(); });
     el.querySelectorAll("[data-dir]").forEach((b) => b.addEventListener("click", () => { d.direction = b.dataset.dir; changed(); }));
     el.querySelectorAll("[data-playback]").forEach((b) => b.addEventListener("click", () => { d.playback = b.dataset.playback; changed(); }));
     on("#co-add", "click", addContent);

@@ -6,6 +6,7 @@ import PrimeTimeCore
 // PrimeTime's cache IDs (which keep the provider ID and path), like channel entries.
 
 enum CollectionSort: String, Codable, Sendable, CaseIterable {
+    /// `watched` (Date Watched) is retired: it still decodes so saved collections keep their captured order.
     case custom, alpha, release, added, updated, watched, favorited, rating, duration
 }
 
@@ -31,8 +32,22 @@ struct CollectionDraft: Codable, Sendable, Equatable {
     var autoplay: String = "default"
     var inMovies: Bool = false
     var imageURL: String?
+    /// Attached when the saved collection uses a retired filter or sort; never encoded.
+    var legacy: LegacyResult?
+
+    enum CodingKeys: String, CodingKey {
+        case title, sortName, entries, rule, ruleTypes, sortBy, direction, playback, autoplay, inMovies, imageURL
+    }
 
     init(title: String) { self.title = title }
+
+    /// watchedFilter and/or dateWatchedSort; empty for a supported configuration.
+    var retiredReasons: [String] {
+        var reasons: [String] = []
+        if rule.map(RuleExpression.usesRetiredTerms) == true { reasons.append(RetiredRules.watchedFilter) }
+        if sortBy == .watched { reasons.append(RetiredRules.dateWatchedSort) }
+        return reasons
+    }
 
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -78,6 +93,8 @@ struct CollectionSummary: ResponseCodable, Sendable {
     var playback: String
     var imageURL: String?
     var updatedAt: String
+    /// retained or needsRepair when the collection uses a removed Watched filter or Date Watched sort.
+    var repair: String?
 }
 
 struct CollectionItemInfo: Codable, Sendable {
@@ -117,8 +134,12 @@ struct CollectionDetail: ResponseCodable, Sendable {
     var ruleMatches: Int
     var ruleSummary: String?
     var ruleError: String?
+    /// Why the saved sort can't be applied (a removed Date Watched sort).
+    var sortError: String?
     var usedBy: [UsedByChannel]
     var hasUploadedImage: Bool
+    /// Set when the collection uses a removed Watched filter or Date Watched sort.
+    var retired: RetiredSettingsStatus?
 }
 
 struct UsedByChannel: Codable, Sendable {
@@ -152,7 +173,18 @@ struct CollectionStore {
             guard let kind = EntryKind(rawValue: $0.string("kind") ?? "") else { return nil }
             return CollectionEntry(kind: kind, refID: $0.int("ref_id")!)
         }
+        try attachLegacy(&draft, id: id)
         return draft
+    }
+
+    /// Gives a draft that uses retired settings the result saved for this collection, when the draft still matches it.
+    func attachLegacy(_ draft: inout CollectionDraft, id: Int?) throws {
+        guard !draft.retiredReasons.isEmpty else { draft.legacy = nil; return }
+        guard let id, id > 0 else {
+            draft.legacy = LegacyResult(reasons: draft.retiredReasons, snapshot: nil, capturedAt: nil)
+            return
+        }
+        draft.legacy = try RetiredRules.collection(id: id, draft: draft, db: db)
     }
 
     func summaries(index: RuleIndex) throws -> [CollectionSummary] {
@@ -178,7 +210,7 @@ struct CollectionStore {
             id: id, title: draft.title, sortName: draft.sortName, type: type,
             countText: Self.countText(resolved, type: type, play: play), smart: draft.rule != nil, playback: draft.playback,
             imageURL: imageFile != nil ? "/api/collections/\(id)/image?v=\(stableHash(imageFile! + updatedAt) % 1_000_000)" : draft.imageURL,
-            updatedAt: updatedAt)
+            updatedAt: updatedAt, repair: draft.legacy.map { RetiredSettingsStatus($0).state })
     }
 
     func detail(id: Int, index: RuleIndex) throws -> CollectionDetail? {
@@ -190,6 +222,8 @@ struct CollectionStore {
 
     /// A detail for any draft, saved or not (the editor previews unsaved changes this way).
     func detail(id: Int, draft: CollectionDraft, index: RuleIndex, imageFile: String?, updatedAt: String) throws -> CollectionDetail {
+        var draft = draft
+        if draft.legacy == nil { try attachLegacy(&draft, id: id) }
         let resolved = resolve(draft, index: index)
         let play = self.play(draft, resolved: resolved, index: index)
         var offset = 0
@@ -204,14 +238,21 @@ struct CollectionStore {
         if let rule = draft.rule {
             do { _ = try RuleExpression.node(for: rule) } catch { ruleError = error.message }
         }
+        var sortError: String?
+        if let legacy = draft.legacy {
+            let status = RetiredSettingsStatus(legacy)
+            if legacy.reasons.contains(RetiredRules.watchedFilter) { ruleError = status.message }
+            if legacy.reasons.contains(RetiredRules.dateWatchedSort) { sortError = status.message }
+        }
         return CollectionDetail(
             id: id, draft: draft,
             summary: summary(id: id, draft: draft, resolved: resolved, index: index, imageFile: imageFile, updatedAt: updatedAt),
             items: resolved.map { describe($0, index: index) }, plays: plays, playCount: play.itemIDs.count, playSeconds: play.seconds,
             skipped: play.skipped, fromRule: play.fromRule, live: play.live,
             ruleMatches: resolved.filter { $0.rule && !$0.hand }.count,
-            ruleSummary: draft.rule.map { RuleExpression.summary(for: $0) }, ruleError: ruleError,
-            usedBy: try usedBy(kind: .primeCollection, refID: id), hasUploadedImage: imageFile != nil)
+            ruleSummary: draft.rule.map { RuleExpression.summary(for: $0) }, ruleError: ruleError, sortError: sortError,
+            usedBy: try usedBy(kind: .primeCollection, refID: id), hasUploadedImage: imageFile != nil,
+            retired: draft.legacy.map(RetiredSettingsStatus.init))
     }
 
     func usedBy(kind: EntryKind, refID: Int) throws -> [UsedByChannel] {
@@ -226,6 +267,17 @@ struct CollectionStore {
     /// Hand-picked entries first, then rule matches not already covered (a hand-picked show covers its
     /// episodes, a hand-picked group its videos), in shelf order.
     func resolve(_ draft: CollectionDraft, index: RuleIndex, forward: Bool = false) -> [ResolvedEntry] {
+        if !draft.retiredReasons.isEmpty {
+            // Retired settings are never re-evaluated: the captured shelf, or nothing until repaired.
+            let entries = (draft.legacy?.snapshot?.entries ?? []).map {
+                ResolvedEntry(entry: CollectionEntry(kind: $0.kind, refID: $0.refID), hand: $0.hand, rule: $0.rule)
+            }
+            return forward && draft.direction == "reverse" ? entries.reversed() : entries
+        }
+        return evaluate(draft, index: index, forward: forward, allowRetired: false)
+    }
+
+    private func evaluate(_ draft: CollectionDraft, index: RuleIndex, forward: Bool, allowRetired: Bool) -> [ResolvedEntry] {
         var seen: [CollectionEntry: Int] = [:]
         var list: [ResolvedEntry] = []
         var wholeShows: Set<Int> = [], wholeGroups: Set<Int> = []
@@ -236,7 +288,7 @@ struct CollectionStore {
             if entry.kind == .videoGroup { wholeGroups.insert(entry.refID) }
         }
         let handCount = list.count
-        if let rule = draft.rule, let node = try? RuleExpression.node(for: rule) {
+        if let rule = draft.rule, let node = try? RuleExpression.node(for: rule, allowRetired: allowRetired) {
             for item in index.evaluate(node, types: draft.ruleTypes) {
                 let entry = CollectionEntry(kind: Self.entryKind(item), refID: item.id)
                 if let position = seen[entry] {
@@ -262,7 +314,30 @@ struct CollectionStore {
     /// The play order: each entry's playable items (live shows and groups expand), deduplicated. Sorts other than
     /// Custom go item by item.
     func play(_ draft: CollectionDraft, resolved: [ResolvedEntry]? = nil, index: RuleIndex) -> CollectionPlay {
-        let entries = resolved.map { draft.direction == "reverse" ? $0.reversed() : $0 } ?? resolve(draft, index: index, forward: true)
+        if !draft.retiredReasons.isEmpty {
+            // The captured play order; items gone from the library or no longer playable are skipped.
+            let snapshot = draft.legacy?.snapshot
+            var ids: [Int] = [], skipped = 0
+            for id in snapshot?.itemIDs ?? [] {
+                if index.item(id)?.playable == true { ids.append(id) } else { skipped += 1 }
+            }
+            let seconds = ids.reduce(0) { $0 + Int(((index.item($1)?.runtimeMinutes ?? 0) * 60).rounded()) }
+            return CollectionPlay(itemIDs: ids, seconds: seconds, skipped: skipped, fromRule: snapshot?.fromRule ?? 0, live: snapshot?.live ?? [])
+        }
+        return evaluatePlay(draft, resolved: resolved, index: index, allowRetired: false)
+    }
+
+    /// The upgrade capture: the collection's shelf and play order with the old meaning of its retired settings.
+    func captureLegacy(_ draft: CollectionDraft, index: RuleIndex) -> LegacySnapshot {
+        let shelf = evaluate(draft, index: index, forward: false, allowRetired: true)
+        let play = evaluatePlay(draft, resolved: shelf, index: index, allowRetired: true)
+        return LegacySnapshot(entries: shelf.map { .init(kind: $0.entry.kind, refID: $0.entry.refID, hand: $0.hand, rule: $0.rule) },
+                              itemIDs: play.itemIDs, fromRule: play.fromRule, live: play.live)
+    }
+
+    private func evaluatePlay(_ draft: CollectionDraft, resolved: [ResolvedEntry]?, index: RuleIndex, allowRetired: Bool) -> CollectionPlay {
+        let entries = resolved.map { draft.direction == "reverse" ? $0.reversed() : $0 }
+            ?? evaluate(draft, index: index, forward: true, allowRetired: allowRetired)
         var seen: Set<Int> = []
         var ids: [Int] = []
         var skipped = 0, fromRule = 0
@@ -455,7 +530,8 @@ struct CollectionStore {
 
     // MARK: Writing
 
-    func validate(_ draft: CollectionDraft) throws -> CollectionDraft {
+    /// `keepRetired` accepts retired settings that match the saved collection unchanged (a rename, new artwork).
+    func validate(_ draft: CollectionDraft, keepRetired: Bool = false) throws -> CollectionDraft {
         var draft = draft
         draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !draft.title.isEmpty, draft.title.count <= 80 else {
@@ -472,9 +548,12 @@ struct CollectionStore {
         }
         guard draft.entries.count <= 5000 else { throw ChannelValidationError(description: "Too many items.") }
         if let rule = draft.rule {
-            do { _ = try RuleExpression.node(for: rule) } catch {
+            do { _ = try RuleExpression.node(for: rule, allowRetired: keepRetired) } catch {
                 throw ChannelValidationError(description: "Smart Rule: \(error.message)")
             }
+        }
+        if !keepRetired, !draft.retiredReasons.isEmpty {
+            throw ChannelValidationError(description: RetiredRules.saveMessage)
         }
         if let url = draft.imageURL?.trimmingCharacters(in: .whitespaces), !url.isEmpty {
             guard let components = URLComponents(string: url), ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
@@ -497,8 +576,16 @@ struct CollectionStore {
     }
 
     func update(id: Int, _ draft: CollectionDraft, now: String) throws {
-        guard try db.query("SELECT id FROM collections WHERE id = ?", id).first != nil else { throw HTTPError(.notFound) }
-        try write(id: id, try validate(draft), now: now)
+        guard let saved = try self.draft(id: id) else { throw HTTPError(.notFound) }
+        // Retired settings may stay only exactly as saved; the captured result belongs to that configuration.
+        let unchanged = !draft.retiredReasons.isEmpty && !saved.retiredReasons.isEmpty
+            && RetiredRules.fingerprint(collection: draft) == RetiredRules.fingerprint(collection: saved)
+        if !draft.retiredReasons.isEmpty, !unchanged {
+            throw ChannelValidationError(description: RetiredRules.saveMessage
+                + " Until then this collection keeps its items and order; only its name, artwork and playback settings can change.")
+        }
+        try write(id: id, try validate(draft, keepRetired: unchanged), now: now)
+        if !unchanged { try RetiredRules.removeCollection(id: id, db: db) }
     }
 
     private func write(id: Int, _ draft: CollectionDraft, now: String) throws {
@@ -522,6 +609,7 @@ struct CollectionStore {
     func delete(id: Int) throws -> [Int] {
         let channels = try usedBy(kind: .primeCollection, refID: id).map(\.id)
         try db.run("DELETE FROM collections WHERE id = ?", id)
+        try RetiredRules.removeCollection(id: id, db: db)
         for channel in channels {
             let entries = try ChannelStore(db: db).entries(channelID: channel).filter { !($0.kind == .primeCollection && $0.refID == id) }
             try ChannelStore(db: db).replaceEntries(channelID: channel, entries)

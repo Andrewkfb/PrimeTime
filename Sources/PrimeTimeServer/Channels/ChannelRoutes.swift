@@ -95,7 +95,7 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
     addScheduleTimelineRoute(api, services: services)
     addChannelLineupRoutes(api, services: services)
     let store = ChannelStore(db: services.db)
-    let guide = GuideQueries(db: services.db, provider: services.provider)
+    let guide = GuideQueries(db: services.db, provider: services.usesPrivateTuner ? nil : services.provider)
     let playout = services.playout
     let settings = SettingsStore(db: services.db)
 
@@ -142,11 +142,13 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         return LiveChannelStatus(creator: creator, status: await services.live?.status(channelID: id, creator: creator) ?? .checking)
     }
 
-    api.get("channels/:id/live/stream") { _, context -> LiveStreamResponse in
-        let id = try context.parameters.require("id", as: Int.self)
-        guard let creator = try store.liveCreator(channelID: id), let live = services.live else { throw HTTPError(.notFound) }
-        do { return LiveStreamResponse(url: try await live.resolve(channelID: id, creator: creator).absoluteString) }
-        catch { throw HTTPError(.serviceUnavailable, message: "Live stream is unavailable. Try again shortly.") }
+    if !services.usesPrivateTuner {
+        api.get("channels/:id/live/stream") { _, context -> LiveStreamResponse in
+            let id = try context.parameters.require("id", as: Int.self)
+            guard let creator = try store.liveCreator(channelID: id), let live = services.live else { throw HTTPError(.notFound) }
+            do { return LiveStreamResponse(url: try await live.resolve(channelID: id, creator: creator).absoluteString) }
+            catch { throw HTTPError(.serviceUnavailable, message: "Live stream is unavailable. Try again shortly.") }
+        }
     }
 
     api.delete("channels/:id") { _, context -> Response in
@@ -386,18 +388,7 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
             throw HTTPError(.badRequest, message: "Pass channel=<number> or id=<channel ID>.")
         }
         guard let channel else { throw HTTPError(.notFound) }
-        let now = Int(Date().timeIntervalSince1970)
-        if let creator = try store.liveCreator(channelID: channel.id),
-           let status = await services.live?.status(channelID: channel.id, creator: creator), status.state == "live" {
-            let liveAiring = LiveOverlay.apply([], channelID: channel.id, status: status,
-                                               from: Date(timeIntervalSince1970: Double(now)),
-                                               to: Date(timeIntervalSince1970: Double(now + 14_400)),
-                                               now: Date(timeIntervalSince1970: Double(now))).first
-            return NowResponse(channel: channel, current: liveAiring, next: nil)
-        }
-        let upcoming = try guide.upcoming(channelID: channel.id, after: now, count: 2)
-        let current = upcoming.first.flatMap { $0.start.timeIntervalSince1970 <= Double(now) ? $0 : nil }
-        return NowResponse(channel: channel, current: current, next: current == nil ? upcoming.first : upcoming.dropFirst().first)
+        return try await guide.now(channel: channel, at: Date(), live: services.live)
     }
 
     // MARK: Settings
@@ -410,36 +401,38 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         return body
     }
 
-    api.get("settings/appletv") { _, _ in try settings.appleTV() }
+    if !services.usesPrivateTuner {
+        api.get("settings/appletv") { _, _ in try settings.appleTV() }
 
-    api.get("settings/transition-clips") { _, _ -> TransitionClipList in
-        let rows = try services.db.query("""
-            SELECT id, title, relative_path, problems FROM items
-            WHERE kind = 'video' AND missing = 0 AND runtime_ticks > 0 AND runtime_ticks <= 30000000
-            ORDER BY relative_path, title LIMIT 200
-            """)
-        return TransitionClipList(clips: rows.filter {
-            !LibraryQueries.problems($0.string("problems")).contains(where: \.blocksPlayback)
-        }.map {
-            TransitionClipInfo(id: $0.int("id") ?? 0, title: $0.string("title") ?? "",
-                               path: $0.string("relative_path"))
-        })
-    }
+        api.get("settings/transition-clips") { _, _ -> TransitionClipList in
+            let rows = try services.db.query("""
+                SELECT id, title, relative_path, problems FROM items
+                WHERE kind = 'video' AND missing = 0 AND runtime_ticks > 0 AND runtime_ticks <= 30000000
+                ORDER BY relative_path, title LIMIT 200
+                """)
+            return TransitionClipList(clips: rows.filter {
+                !LibraryQueries.problems($0.string("problems")).contains(where: \.blocksPlayback)
+            }.map {
+                TransitionClipInfo(id: $0.int("id") ?? 0, title: $0.string("title") ?? "",
+                                   path: $0.string("relative_path"))
+            })
+        }
 
-    api.put("settings/appletv") { request, context -> AppleTVSettings in
-        let body = try await request.decode(as: AppleTVSettings.self, context: context)
-        guard body.isValid else {
-            throw HTTPError(.badRequest, message: "Banner 3, 5 or 8 s; guide window 120, 150 or 180 min; hold 0, 2 or 3 s; a clip needs a video.")
+        api.put("settings/appletv") { request, context -> AppleTVSettings in
+            let body = try await request.decode(as: AppleTVSettings.self, context: context)
+            guard body.isValid else {
+                throw HTTPError(.badRequest, message: "Banner 3, 5 or 8 s; guide window 120, 150 or 180 min; hold 0, 2 or 3 s; a clip needs a video.")
+            }
+            if body.transition == .clip {
+                guard let id = body.transitionClipItemID,
+                      let row = try services.db.query("SELECT runtime_ticks, problems FROM items WHERE id = ? AND kind = 'video' AND missing = 0", id).first,
+                      let ticks = row.int64("runtime_ticks"), ticks > 0, ticks <= 30_000_000,
+                      !LibraryQueries.problems(row.string("problems")).contains(where: \.blocksPlayback)
+                else { throw HTTPError(.badRequest, message: "Choose a playable video clip no longer than 3 seconds.") }
+            }
+            try settings.setAppleTV(body)
+            return body
         }
-        if body.transition == .clip {
-            guard let id = body.transitionClipItemID,
-                  let row = try services.db.query("SELECT runtime_ticks, problems FROM items WHERE id = ? AND kind = 'video' AND missing = 0", id).first,
-                  let ticks = row.int64("runtime_ticks"), ticks > 0, ticks <= 30_000_000,
-                  !LibraryQueries.problems(row.string("problems")).contains(where: \.blocksPlayback)
-            else { throw HTTPError(.badRequest, message: "Choose a playable video clip no longer than 3 seconds.") }
-        }
-        try settings.setAppleTV(body)
-        return body
     }
 
     api.get("playout") { _, _ -> PlayoutInfo in
@@ -460,7 +453,7 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let locations = Dictionary(uniqueKeysWithValues: libraries.map { row in
             (row.int("id")!, (row.string("locations").flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) }) ?? [])
         })
-        let rows = try services.db.query("SELECT path, library_id FROM items WHERE path IS NOT NULL AND missing = 0 AND kind IN ('movie','episode','video')")
+        let rows = try services.db.query("SELECT path, library_id FROM items WHERE path IS NOT NULL AND \(LibrarySQL.schedulable())")
         var paths = Set<String>()
         for row in rows {
             let roots = locations[row.int("library_id") ?? -1] ?? []
@@ -508,7 +501,8 @@ func addChannelRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
             }
             kinds = [entryKind]
         }
-        return try pickerSearch(db: services.db, kinds: kinds, text: text, offset: offset, limit: limit)
+        return try pickerSearch(db: services.db, kinds: kinds, text: text, offset: offset, limit: limit,
+                                schedulableOnly: services.usesPrivateTuner)
     }
 }
 
@@ -532,8 +526,8 @@ private struct PickerQuery {
     let decode: (Row) -> PickerResult
 }
 
-private func pickerSearch(db: Database, kinds: [EntryKind], text: String, offset: Int, limit: Int) throws -> PickerPage {
-    let queries = kinds.compactMap { pickerQuery(kind: $0, text: text) }
+private func pickerSearch(db: Database, kinds: [EntryKind], text: String, offset: Int, limit: Int, schedulableOnly: Bool) throws -> PickerPage {
+    let queries = kinds.compactMap { pickerQuery(kind: $0, text: text, schedulableOnly: schedulableOnly) }
     return try db.withLock {
         var page = PickerPage(results: [], total: 0, offset: offset)
         for query in queries {
@@ -553,16 +547,20 @@ private func pickerSearch(db: Database, kinds: [EntryKind], text: String, offset
     }
 }
 
-private func pickerQuery(kind: EntryKind, text: String) -> PickerQuery? {
+private func pickerQuery(kind: EntryKind, text: String, schedulableOnly: Bool) -> PickerQuery? {
     let pattern = "%" + LibraryQueries.likeEscaped(text) + "%"
+    func eligible(_ alias: String) -> String { schedulableOnly ? LibrarySQL.schedulable(alias) : "\(alias).missing = 0" }
     switch kind {
     case .movie, .series, .video:
+        let showEpisodes = "SELECT COUNT(*) FROM items e WHERE e.series_id = i.id AND e.kind = 'episode' AND \(eligible("e"))"
+        let filter = kind == .series ? "i.missing = 0" : eligible("i")
+        let withEpisodes = kind == .series && schedulableOnly ? "AND (\(showEpisodes)) > 0" : ""
         return PickerQuery(fields: """
             i.id, i.title, i.year, g.name AS group_name,
-              (SELECT COUNT(*) FROM items e WHERE e.series_id = i.id AND e.kind = 'episode' AND e.missing = 0) AS episodes
+              (\(showEpisodes)) AS episodes
             """, matching: """
             FROM items i LEFT JOIN video_groups g ON g.id = i.video_group_id
-            WHERE i.kind = ? AND i.missing = 0 AND i.title LIKE ? ESCAPE '\\'
+            WHERE i.kind = ? AND \(filter) AND i.title LIKE ? ESCAPE '\\' \(withEpisodes)
             """, order: "i.sort_title, i.id", values: [kind.rawValue, pattern]) { row in
             let subtitle = kind == .series ? "\(row.int("episodes") ?? 0) episodes"
                 : kind == .video ? row.string("group_name") : row.int("year").map(String.init)
@@ -575,7 +573,7 @@ private func pickerQuery(kind: EntryKind, text: String) -> PickerQuery? {
         return PickerQuery(fields: "e.id, e.title, e.season_number, e.episode_number, s.title AS series_title", matching: """
             FROM items e
             LEFT JOIN items s ON s.id = e.series_id
-            WHERE e.kind = 'episode' AND e.missing = 0 AND (e.title LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\')
+            WHERE e.kind = 'episode' AND \(eligible("e")) AND (e.title LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\')
             """, order: "s.sort_title, e.season_number, e.episode_number, e.id", values: [pattern, pattern]) { row in
             let code = [row.int("season_number").map { "S\($0)" }, row.int("episode_number").map { "E\($0)" }].compactMap { $0 }.joined()
             return PickerResult(kind: .episode, refID: row.int("id")!, title: row.string("title")!,
@@ -583,13 +581,15 @@ private func pickerQuery(kind: EntryKind, text: String) -> PickerQuery? {
                                 imageURL: "/api/images/items/\(row.int("id")!)")
         }
     case .videoGroup:
+        let videos = "SELECT COUNT(*) FROM items v WHERE v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND \(eligible("v"))"
+        let withVideos = schedulableOnly ? "AND (\(videos)) > 0" : ""
         return PickerQuery(fields: """
             g.id, g.name, g.path, l.name AS library_name,
-              (SELECT COUNT(*) FROM items v WHERE v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0) AS videos,
+              (\(videos)) AS videos,
               \(LibrarySQL.firstVideo)
             """, matching: """
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
-            WHERE g.missing = 0 AND g.name LIKE ? ESCAPE '\\'
+            WHERE g.missing = 0 AND g.name LIKE ? ESCAPE '\\' \(withVideos)
             """, order: "g.name COLLATE NOCASE, g.id", values: [pattern]) { row in
             PickerResult(kind: .videoGroup, refID: row.int("id")!, title: row.string("name")!,
                          subtitle: "\(row.int("videos") ?? 0) videos · \(row.string("path") ?? row.string("library_name") ?? "")",

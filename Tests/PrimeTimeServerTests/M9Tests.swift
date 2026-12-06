@@ -190,3 +190,13 @@ private actor MirrorFixture {
     await other.refresh(id)
     #expect(try await !other.status(id).message.contains("secret-value"))
 }
+
+@Test func jellyfinMirrorPublishesWithTheAPIKeyAloneWhenNoPlaybackUserIsSaved() async throws {
+    // The bundled install withdraws viewer sign-in, so a saved connection usually has no playback user.
+    let fixture = MirrorFixture()
+    let client = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key"),
+                                source: .saved) { try await fixture.transport($0) }
+    _ = try await client.mirrorCollection(marker: "owned", remoteID: nil, title: "Movies", itemIDs: ["m1"])
+    #expect(await fixture.members == ["m1"])
+    #expect(await fixture.metadata["name"] == "Movies · PrimeTime")
+}

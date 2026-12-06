@@ -1,25 +1,9 @@
-# Optional overlay: normal PrimeTime deployments do not build or start this service.
+# Compatibility overlay. docker-compose.yml now starts the Jellyfin Live TV tuner
+# by default from the PrimeTime image, so this file changes nothing. It is kept
+# so the older command still works:
+#   docker compose -f docker-compose.yml -f docker-compose.live-tv.yml \
+#     --profile jellyfin-live-tv up -d
+# New installs can use docker-compose.yml alone.
 services:
   jellyfin-live-tv:
-    profiles: [jellyfin-live-tv]
-    build: ./jellyfin-live-tv
-    image: primetime-jellyfin-live-tv:local
-    restart: unless-stopped
     init: true
-    ports:
-      - "${PRIMETIME_BIND_IP:?Set the NAS LAN IP}:8091:8091"
-    environment:
-      PRIMETIME_URL: http://primetime:8090
-      PRIMETIME_PUBLIC_URL: http://${PRIMETIME_BIND_IP}:8090
-      LIVETV_PUBLIC_URL: http://${PRIMETIME_BIND_IP}:8091
-      LIVETV_TUNERS: ${LIVETV_TUNERS:-1}
-    depends_on:
-      - primetime
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    read_only: true
-    tmpfs:
-      - /tmp:size=16m,mode=1777
-    pids_limit: 128

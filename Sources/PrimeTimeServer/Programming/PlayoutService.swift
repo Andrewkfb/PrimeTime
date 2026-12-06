@@ -47,6 +47,7 @@ actor PlayoutService {
             let previousOverrides = try store.draft(id: id)?.programming.overrides
             let saved = try store.update(id: id, draft, now: updatedAt)
             let engine = try ScheduleEngine.load(channelID: id, draft: saved, db: db, calendar: calendar)
+            guard !engine.needsRepair else { return }
             let fingerprint = engine.fingerprint
             guard try storedFingerprint(channelID: id) != fingerprint else { return }
             try replaceFutureAirings(channelID: id, engine: engine, fingerprint: fingerprint,
@@ -56,7 +57,7 @@ actor PlayoutService {
 
     /// Replaces everything after the current airing. The current airing keeps playing.
     func rebuild(channelID: Int, context: ExpansionContext? = nil, resetStart: Bool = true) throws {
-        guard let engine = try channelEngine(channelID, context: context) else { return }
+        guard let engine = try channelEngine(channelID, context: context), !engine.needsRepair else { return }
         try db.transaction {
             try replaceFutureAirings(channelID: channelID, engine: engine, fingerprint: engine.fingerprint, resetStart: resetStart)
         }
@@ -84,7 +85,8 @@ actor PlayoutService {
 
     /// Extends the playout to the 7-day horizon, or rebuilds it when the program list changed.
     func refresh(channelID: Int, context: ExpansionContext? = nil) throws {
-        guard let engine = try channelEngine(channelID, context: context) else { return }
+        // Unrepaired retired settings: neither rebuild nor extend from a partial program list.
+        guard let engine = try channelEngine(channelID, context: context), !engine.needsRepair else { return }
         let stored = try storedFingerprint(channelID: channelID)
         let now = nowSeconds
         guard stored == engine.fingerprint, let last = try lastAiring(channelID: channelID), last.end > now else {

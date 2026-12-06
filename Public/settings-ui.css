@@ -23,9 +23,6 @@
 .health-ok { color: var(--ok); margin: 6px 0 0; }
 
 .scope-badge { vertical-align: middle; margin-left: 6px; background: var(--surface-2); color: var(--text); }
-.tv-save-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
-.tv-status { margin: 0; font-size: 13px; color: var(--muted); }
-.tv-status.dirty { color: var(--warn); font-weight: 600; }
 
 #integrations-panel h3 { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; }
 #integrations-panel h3:first-of-type { margin-top: 4px; }

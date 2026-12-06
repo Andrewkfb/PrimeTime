@@ -1,4 +1,7 @@
 import Foundation
+import Hummingbird
+import HummingbirdTesting
+import PrimeTimeCore
 import Testing
 @testable import PrimeTimeServer
 
@@ -58,4 +61,67 @@ private let aac = ProviderStream(type: "Audio", codec: "aac", isDefault: true)
     #expect(Eligibility.fixCommand(path: "/m/a.mp4", problems: [.videoTag], streams: [hev1, aac])?.contains("-c:v copy -tag:v hvc1") == true)
     #expect(Eligibility.fixCommand(path: "/m/a.mp4", problems: [.missing], streams: []) == nil)
     #expect(Eligibility.advice(for: [.missing]).hasPrefix("Restore"))
+}
+
+@Test func tunerAcceptsMatroskaDTSAndHEVCWithEitherMP4Tag() {
+    let dts = ProviderStream(type: "Audio", codec: "dts", isDefault: true)
+    let hev1 = ProviderStream(type: "Video", codec: "hevc", codecTag: "hev1", isDefault: true)
+    #expect(Eligibility.problems(path: "/media/a.mkv", container: "mkv", streams: [h264, dts], missing: false,
+                                 faststart: nil, tunerMedia: true, runtimeTicks: 600_000_000).isEmpty)
+    #expect(Eligibility.problems(path: "/media/a.mp4", container: "mp4", streams: [hev1, aac], missing: false,
+                                 faststart: false, tunerMedia: true, runtimeTicks: 600_000_000) == [.faststart])
+    #expect(Eligibility.problems(path: "/media/a.mkv", container: "mkv", streams: [dts], missing: true,
+                                 faststart: nil, tunerMedia: true) == [.video, .missing, .runtime])
+}
+
+@Test func tunerResyncMakesSupportedFilesSchedulableAndPreservesCurrentAiring() async throws {
+    let db = try testDatabase()
+    let provider = FakeProvider()
+    let currentTime = Date(timeIntervalSince1970: 1_800_000_015)
+    var mp4 = video("mp4", "/media/Movies/Original.mp4")
+    mp4.kind = .movie
+    let dts = ProviderStream(type: "Audio", codec: "dts", isDefault: true)
+    var mkv = video("mkv", "/media/Movies/Matroska.mkv", streams: [h264, dts])
+    mkv.kind = .movie
+    mkv.container = "mkv"
+    var unknown = video("unknown", "/media/Movies/Unknown.mp4")
+    unknown.kind = .movie
+    unknown.runtimeTicks = nil
+    provider.set(libraries: [moviesLibrary], items: [moviesLibrary.id: [mp4, mkv, unknown]], files: ["mp4": fastFile])
+    let legacy = LibrarySync(db: db, provider: provider)
+    await legacy.runFull(trigger: "test")
+    #expect(try LibraryQueries(db: db).counts().playable == 1)
+
+    let entries = try ["mp4", "mkv", "unknown"].map { providerID -> ChannelEntry in
+        let id = try #require(db.query("SELECT id FROM items WHERE provider_id = ?", providerID).first?.int("id"))
+        return ChannelEntry(kind: .movie, refID: id)
+    }
+    let playout = PlayoutService(db: db, now: { currentTime })
+    let channel = try ChannelStore(db: db).create(ChannelDraft(name: "Fixture", entries: entries), now: "fixture")
+    try await playout.rebuild(channelID: channel)
+    let timestamp = Int(currentTime.timeIntervalSince1970)
+    let existing = try #require(db.query("SELECT id, item_id, end FROM airings WHERE channel_id = ? AND start <= ? AND end > ?",
+                                        channel, timestamp, timestamp).first?.int("id"))
+
+    let upgraded = AppServices(provider: provider, db: db, playout: playout, usesPrivateTuner: true)
+    #expect(await upgraded.sync.requiresMediaFormatRefresh())
+    await upgraded.sync.runFull(trigger: "test")
+    #expect(await !upgraded.sync.requiresMediaFormatRefresh())
+    #expect(try LibraryQueries(db: db).counts().playable == 2)
+    #expect(try db.query("SELECT problems FROM items WHERE provider_id = 'unknown'").first?.string("problems") == "runtime")
+    #expect(try db.query("SELECT id FROM airings WHERE channel_id = ? AND start <= ? AND end > ?",
+                         channel, timestamp, timestamp).first?.int("id") == existing)
+    #expect(try db.query("SELECT id FROM airings WHERE channel_id = ? AND item_id = ? AND start > ? LIMIT 1",
+                         channel, entries[1].refID, timestamp).first != nil)
+
+    try await Application(router: makeRouter(services: upgraded)).test(.router) { client in
+        try await client.execute(uri: "/api/library/search?kind=movie", method: .get) { response in
+            let result = try JSONDecoder().decode(PickerPage.self, from: Data(buffer: response.body))
+            #expect(Set(result.results.map(\.title)) == ["Original.mp4", "Matroska.mkv"])
+        }
+        try await client.execute(uri: "/api/library/filler-clips", method: .get) { response in
+            let result = try JSONDecoder().decode(FillerClipList.self, from: Data(buffer: response.body))
+            #expect(Set(result.clips.map(\.title)) == ["Original.mp4", "Matroska.mkv"])
+        }
+    }
 }

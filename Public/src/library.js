@@ -474,10 +474,10 @@ function renderItemDrawer(drawer, d) {
       ${d.videoGroupName ? `<dt>Video group</dt><dd><a href="javascript:void 0" data-open="${d.videoGroupID}" data-kind="videoGroup">${h(d.videoGroupName)}</a></dd>` : ""}
       ${d.premiereDate ? `<dt>Released</dt><dd>${formatDate(d.premiereDate)}</dd>` : ""}
       ${e.dateAdded ? `<dt>Added</dt><dd>${formatDate(e.dateAdded)}</dd>` : ""}
-      ${e.kind !== "series" ? `<dt>Startup</dt><dd>${d.faststart === true ? "Ready for quick starts" : d.faststart === false ? "Slow to start" : "Not checked"}</dd>` : ""}
+      ${/\.(mp4|m4v)$/i.test(d.path || "") ? `<dt>MP4 startup</dt><dd>${d.faststart === true ? "Ready for quick starts" : d.faststart === false ? "Slow to start" : "Not checked"}</dd>` : ""}
       ${d.fileSize ? `<dt>File size</dt><dd>${formatBytes(d.fileSize)}</dd>` : ""}
       ${directors.length ? `<dt>Directors</dt><dd>${h(directors.join(", "))}</dd>` : ""}
-      ${e.kind !== "series" ? `<dt>Watched</dt><dd>${d.played ? "Yes" : "No"}${d.favorite ? " · ★ Favorite" : ""}</dd>` : ""}
+      ${e.kind !== "series" ? `<dt>Watched</dt><dd>${d.personalDataAvailable === false ? "Personal data unavailable" : d.played ? "Yes" : "No"}${d.favorite ? " · ★ Favorite" : ""}</dd>` : ""}
       <dt>Path</dt><dd class="path">${h(d.path || "")}</dd>
       <dt>Jellyfin ID</dt><dd class="path">${h(d.providerID)}</dd>
     </dl>

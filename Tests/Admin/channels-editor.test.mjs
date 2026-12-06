@@ -355,6 +355,27 @@ test('starting a channel from tags keeps existing draft edits and uses the norma
   assert.deepEqual(JSON.parse(JSON.stringify(body.entries)), [{ kind: 'rule', refID: 0, rule, ruleTypes: ['movie', 'show'] }]);
 });
 
+test('a saved channel rule with a retired Watched condition is flagged for repair and saved unchanged by unrelated edits', async () => {
+  const retired = { kind: 'rule', refID: 0, rule: { match: 'all', rows: [], expr: 'GENRE "Comedy" AND UNWATCHED' }, ruleTypes: ['movie'],
+    title: 'Smart Rule', subtitle: 'Comedy, unwatched', status: 'ok' };
+  const backend = { kind: 'rule', refID: 0, rule: { match: 'all', rows: [{ field: 'genre', op: 'any', value: ['Drama'] }] }, ruleTypes: ['movie'],
+    title: 'Smart Rule', status: 'ok', ruleError: 'This rule uses a retired condition.' };
+  const ui = setup({ detail: {
+    channel: { id: 5, number: 105, name: 'Holidays', favorite: false, orderMode: 'custom', groupIDs: [], logoURL: '/api/channels/5/logo' },
+    entries: [SHOW, retired, backend], followCollectionOrder: true, programming: null, customLogoURL: null, hasUploadedLogo: false,
+  } });
+  await flush();
+  const badges = ui.root.querySelectorAll('[data-rule-repair]');
+  assert.equal(badges.length, 2);
+  assert.match(badges[0].attrs.title, /retired Watched or Unwatched condition/);
+  assert.equal(badges[1].attrs.title, 'This rule uses a retired condition.');
+  ui.$('f-name').value = 'Renamed';
+  await ui.$('f-name').fire('input');
+  await ui.$('save').fire('click');
+  const body = ui.calls.find(([method]) => method === 'saveChannel')[2];
+  assert.deepEqual(JSON.parse(JSON.stringify(body.entries[1])), { kind: 'rule', refID: 0, rule: retired.rule, ruleTypes: ['movie'] });
+});
+
 test('Preview lists saved airings and marks collection blocks while following collection order', async () => {
   const previews = () => ({ timeZone: 'UTC', airings: [
     airing(1, 'A Show', { subtitle: 'S1E1' }), airing(0, 'Break', { airingKind: 'filler' }),

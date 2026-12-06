@@ -61,6 +61,8 @@ final class ExpansionContext {
     let db: Database
     private var cached: RuleIndex?
     private var cachedPlayable: [Row]?
+    /// Entries met so far that use retired settings with no saved result. Their channel keeps its airings.
+    private(set) var unrepaired = 0
 
     init(db: Database) { self.db = db }
 
@@ -77,11 +79,13 @@ final class ExpansionContext {
         cachedPlayable = rows
         return rows
     }
+
+    func markUnrepaired() { unrepaired += 1 }
 }
 
 enum ProgramList {
-    /// Present, direct-playable items with a known runtime. Slow-to-start files stay on channels.
-    static let playable = "missing = 0 AND problems IN ('', 'faststart') AND COALESCE(runtime_ticks, 0) >= 10000000"
+    /// Present, eligible media with a known runtime. Slow-to-start files stay on channels.
+    static let playable = LibrarySQL.schedulable()
 
     /// Expands entries into candidates in their natural order, dropping duplicates (first one wins). With
     /// `followCollectionOrder`, each collection plays in its own order as one block.
@@ -142,9 +146,19 @@ enum ProgramList {
             case .primeCollection:
                 let store = CollectionStore(db: db)
                 guard let draft = try store.draft(id: entry.refID) else { continue }
+                if let legacy = draft.legacy, legacy.snapshot == nil { context.markUnrepaired() }
                 let play = store.play(draft, index: try context.index())
                 add(try rows(play.itemIDs), block: followCollectionOrder ? "collection:\(entry.refID)" : nil)
             case .rule:
+                if let rule = entry.rule, RuleExpression.usesRetiredTerms(rule) {
+                    // The captured result in its captured order; a retired rule is never evaluated, even in part.
+                    if let snapshot = try RetiredRules.ruleEntry(entry, db: db).snapshot {
+                        add(try rows(snapshot.itemIDs))
+                    } else {
+                        context.markUnrepaired()
+                    }
+                    continue
+                }
                 guard let rule = entry.rule, let node = try? RuleExpression.node(for: rule) else { continue }
                 let index = try context.index()
                 let matches = index.evaluate(node, types: entry.ruleTypes ?? RuleItemType.channelDefault)

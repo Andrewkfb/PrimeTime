@@ -1,39 +1,72 @@
 # Jellyfin Live TV adapter
 
-An optional tuner that makes PrimeTime channels watchable inside Jellyfin's Live TV section, following the [Tunarr setup pattern](https://tunarr.com/configure/clients/jellyfin/). It presents an HTTP HDHomeRun-compatible tuner, an optional M3U playlist, and links to PrimeTime's existing XMLTV guide. No Jellyfin plugin is required.
+A tuner that makes PrimeTime channels watchable inside Jellyfin's Live TV section, following the [Tunarr setup pattern](https://tunarr.com/configure/clients/jellyfin/). It presents an HTTP HDHomeRun-compatible tuner, an optional M3U playlist, and links to PrimeTime's existing XMLTV guide. No Jellyfin plugin is required.
 
-The adapter consumes PrimeTime's existing APIs. It does not own schedules, access the database, edit Jellyfin metadata, or report watched progress. PrimeTime's Apple TV, Android TV and Fire TV apps still play directly from Jellyfin. Stopping the adapter has no effect on those apps.
+The adapter reads PrimeTime's lineup and guide and, in the bundled install, the scheduled source over a private socket. It does not own schedules, access the database, edit Jellyfin metadata, or report watched progress, so Live TV sessions leave the source items' watch history unchanged. PrimeTime's native TV apps are not part of this release, and the bundled install withdraws their routes.
 
-## Enable
+## Install
 
-First configure PrimeTime normally, sync the library, create channels, and confirm that its separate non-admin playback token is verified. The adapter receives only the verified playback URLs already issued by PrimeTime; **do not give it `JELLYFIN_API_KEY` or another admin credential**.
+The standard Docker install starts the tuner by default. It runs from the same `ghcr.io/andrewkfb/primetime` image as PrimeTime and the Streamlink resolver, so an install pulls one image and is identified by one tag or digest. Compose runs three containers from it, each with its own entrypoint and user:
+
+| Container | Entrypoint | User |
+|---|---|---|
+| `primetime` | image default, `/usr/local/bin/PrimeTimeServer` | `10001:10001` (unchanged) |
+| `jellyfin-live-tv` | `python -B /usr/local/lib/primetime/jellyfin-live-tv/adapter.py` | `65532:65532`, plus group `10001` for the tuner socket |
+| `streamlink` | `python -B /usr/local/lib/primetime/streamlink/resolve.py` | `65533:65533` |
+
+All three keep read-only root filesystems, no capabilities and `no-new-privileges`. The tuner and Streamlink containers mount an empty, unwritable tmpfs at `/config` and never see PrimeTime's config directory. **Do not give the tuner `JELLYFIN_API_KEY` or another admin credential**; Compose passes provider credentials only to `primetime`.
+
+### Private tuner socket
+
+PrimeTime and the tuner share a private named volume, `primetime-tuner`, at `/run/primetime-tuner`. Both containers get `PRIMETIME_TUNER_SOCKET=/run/primetime-tuner/source.sock`.
+
+- The image creates `/run/primetime-tuner` owned by `10001:10001`, mode `0750`. Docker copies that ownership into the volume when PrimeTime first mounts it.
+- PrimeTime mounts the volume read-write and creates the socket with mode `0660`.
+- The tuner mounts it read-only (`nocopy`) and reaches the socket through its supplementary group `10001`.
+- No other container mounts the volume, and the socket is never published on a host port.
 
 ### GHCR tester install or upgrade
 
-Use the release copy of `docker-compose.ghcr.yml` in your install directory. It needs only Docker Compose and the published images. Set `PRIMETIME_BIND_IP` to the host's LAN IP and `PRIMETIME_CONFIG_DIR` to the absolute path of its persistent config directory, writable by UID/GID 10001. In `.env`, set `PRIMETIME_TAG` to a released `sha-<seven-character-commit>` tag shared by PrimeTime, Streamlink and the adapter. The default is `latest`. Use a confirmed shared tag for a test whose build needs to be reproducible.
-
-Once the adapter image at `ghcr.io/andrewkfb/primetime-jellyfin-live-tv` is available to your registry account, validate, pull and start the profile:
+Use the release copy of `docker-compose.ghcr.yml` in your install directory. It needs only Docker Compose and the published image. Set `PRIMETIME_BIND_IP` to the host's LAN IP and `PRIMETIME_CONFIG_DIR` to the absolute path of the persistent config directory, writable by UID/GID 10001. In `.env`, set `PRIMETIME_TAG` to a released `sha-<seven-character-commit>` tag. The default is `latest`. Pin a tag for any test that must be reproducible, and record the image digest.
 
 ```sh
-docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv config --quiet
-docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv pull
-docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv up -d
+docker compose -f docker-compose.ghcr.yml config --quiet
+docker compose -f docker-compose.ghcr.yml pull
+docker compose -f docker-compose.ghcr.yml up -d
 ```
 
-For an upgrade, keep the same install directory, Compose project name, persistent config, private `.env` and LAN IP. Back up stopped PrimeTime config before upgrading, and record the old and new image tags. Replace the Compose file, update `PRIMETIME_TAG` and run the same commands. Keeping the LAN IP keeps the advertised tuner URL. If the adapter package is private, use an account granted read access to the package and authenticate locally with `docker login ghcr.io`.
+The older `--profile jellyfin-live-tv` flag is still accepted and changes nothing. Only images built from this change contain the tuner. `latest` and earlier `sha-` tags published before it do not, so this Compose file cannot start them; see [Return to an earlier build](#return-to-an-earlier-build).
 
-To disable the adapter, stop it with `docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv stop jellyfin-live-tv` and remove or disable its tuner in Jellyfin.
+For an upgrade, keep the same install directory, Compose project name, persistent config, private `.env` and LAN IP. Stop PrimeTime and back up its config directory first, and record the old and new tags and digests. Replace the Compose file, update `PRIMETIME_TAG` and run the same commands. The tuner keeps port **8091**, its service name and the advertised `http://PRIMETIME_BIND_IP:8091` address, so its HDHomeRun `DeviceID`, channel URLs and XMLTV IDs stay the same.
+
+To stop only the tuner, run `docker compose -f docker-compose.ghcr.yml stop jellyfin-live-tv`, then disable its tuner in Jellyfin. `up -d` starts it again.
+
+### Return to an earlier build
+
+Builds released before the single image used three packages (`primetime`, `primetime-streamlink`, `primetime-jellyfin-live-tv`) and a Compose file that starts the tuner only under `--profile jellyfin-live-tv`. Their tags are unchanged. To go back to one:
+
+1. Stop the stack: `docker compose -f docker-compose.ghcr.yml down`. This keeps the config directory and the `primetime-tuner` volume.
+2. Restore the config backup taken before the upgrade. A newer server may have changed the database, so do not run an older server on the upgraded config.
+3. Replace `docker-compose.ghcr.yml` with the copy from that build's commit, for example `git show 445e15e:docker/docker-compose.ghcr.yml`, and set `PRIMETIME_TAG=sha-445e15e`.
+4. Run `docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv pull` and then `up -d`. The old tuner image is in the `primetime-jellyfin-live-tv` package and requires read access to that package.
+
+The old Compose file does not use the `primetime-tuner` volume. Remove it with `docker volume rm <project>_primetime-tuner` if you do not return to the newer build. To return to the newer build, restore its Compose file and tag.
 
 ### Local source build
 
-From the `docker` directory, with the normal private Compose environment loaded:
+Build the static server (`Scripts/build-linux.sh`) and then the image from the repository root:
 
 ```sh
-docker compose -f docker-compose.yml -f docker-compose.live-tv.yml \
-  --profile jellyfin-live-tv up -d --build jellyfin-live-tv
+docker build --platform linux/amd64 -f docker/Dockerfile -t primetime:local .
 ```
 
-The overlay is opt-in: the normal Compose file neither builds nor starts this adapter. It publishes port **8091** on `PRIMETIME_BIND_IP`. No media/config volumes or provider secrets are mounted in the adapter. Jellyfin must reach both that LAN address and PrimeTime on port **8090**. The adapter must reach PrimeTime and the media addresses in `JELLYFIN_PLAYBACK_URL` (or `JELLYFIN_URL` if no playback override exists).
+From the `docker` directory, with the normal private Compose environment loaded and `PRIMETIME_IMAGE=primetime:local`:
+
+```sh
+docker compose -f docker-compose.yml up -d
+```
+
+`docker-compose.yml` matches the release file except that it reads `PRIMETIME_IMAGE` instead of pulling from GHCR. The older `-f docker-compose.yml -f docker-compose.live-tv.yml --profile jellyfin-live-tv` command still works; the overlay adds nothing. The tuner publishes port **8091** on `PRIMETIME_BIND_IP`. Jellyfin must reach both that LAN address and PrimeTime on port **8090**.
 
 ## Add to Jellyfin
 
@@ -59,7 +92,7 @@ Tune-in uses the current wall-clock airing, including trim in/out points, hidden
 
 Missing media, unavailable playback credentials and temporary API failures produce black video with silent audio, with retries at five-second intervals after a bounded upstream attempt. Deleting a playing channel closes its stream. Experimental live-creator airings use the existing resolver and refresh at most every 30 seconds; actual Twitch/YouTube and live-to-scheduled handoffs require external-service acceptance. Redirecting media requests fail closed, matching PrimeTime's existing credential boundary.
 
-Playback URLs stay in adapter memory. A loopback-only, per-clip capability proxy supports HTTP ranges and rewrites HLS child/key URLs. FFmpeg/ffprobe command lines contain only loopback capability URLs, and subprocess stderr and request logs are suppressed. The adapter never falls back to the admin key. It inherits PrimeTime's current trusted-LAN posture: anyone who can reach port 8091 can view channels. Bind it to the intended LAN, as the Compose overlay does.
+Playback URLs stay in adapter memory. A loopback-only, per-clip capability proxy supports HTTP ranges and rewrites HLS child/key URLs. FFmpeg/ffprobe command lines contain only loopback capability URLs, and subprocess stderr and request logs are suppressed. The adapter never falls back to the admin key. It inherits PrimeTime's current trusted-LAN posture: anyone who can reach port 8091 can view channels. Bind it to the intended LAN, as the standard Compose files do.
 
 ## Configuration and operation
 
@@ -70,19 +103,13 @@ Playback URLs stay in adapter memory. A loopback-only, per-clip capability proxy
 | `LIVETV_PUBLIC_URL` | Adapter origin reachable by Jellyfin; required |
 | `LIVETV_PORT` | Listen port, default `8091` |
 | `LIVETV_TUNERS` | Concurrent incoming streams, default `1`, range `1..4` |
+| `PRIMETIME_TUNER_SOCKET` | Private source socket shared with PrimeTime; Compose sets `/run/primetime-tuner/source.sock` |
 
-Origins must be HTTP(S), without embedded credentials, query, fragment or path prefix. The overlay sets both public origins from `PRIMETIME_BIND_IP`. Adjust its environment if Jellyfin needs different addresses. The container healthcheck assumes the default listen port.
+Origins must be HTTP(S), without embedded credentials, query, fragment or path prefix. Compose sets both public origins from `PRIMETIME_BIND_IP`. Adjust them if Jellyfin needs different addresses. Changing `LIVETV_PUBLIC_URL` changes the tuner's `DeviceID`, so Jellyfin may treat it as a new tuner. The Compose healthcheck assumes the default listen port.
 
-PrimeTime's **Watch in Jellyfin** status checks use the internal `PRIMETIME_LIVETV_ADAPTER_URL` on the **PrimeTime server**, which Compose defaults to `http://jellyfin-live-tv:8091`. Set it to the adapter's internal HTTP(S) origin for a separate deployment. The tuner address shown to users comes from the adapter's advertised public origin when available.
+PrimeTime's **Watch in Jellyfin** status checks use the internal `PRIMETIME_LIVETV_ADAPTER_URL` on the **PrimeTime server**, which Compose defaults to `http://jellyfin-live-tv:8091`. Set it to the tuner's internal HTTP(S) origin for a separate deployment. The tuner address shown to users comes from the tuner's advertised public origin when available.
 
-To disable, stop just this service (then remove/disable the tuner in Jellyfin):
-
-```sh
-docker compose -f docker-compose.yml -f docker-compose.live-tv.yml \
-  --profile jellyfin-live-tv stop jellyfin-live-tv
-```
-
-The image pins Python `3.13.13-alpine3.22` and Alpine FFmpeg `6.1.2-r2`; record the deployed image digest. Update pins deliberately and rerun the tests below plus real Jellyfin boundary/recovery acceptance. FFmpeg's build includes GPL components (libx264); retain its license/source obligations when redistributing an image. No image is published by these instructions.
+The image is based on Python `3.13.13-alpine3.22` with Alpine FFmpeg `6.1.2-r2` and Streamlink `8.6.2`, the same pins as the former separate tuner and Streamlink images. It is built for `linux/amd64` only. The PrimeTime server is a static binary and does not depend on the base image. Record the deployed image digest. Update pins deliberately and rerun the tests below plus real Jellyfin boundary/recovery acceptance. FFmpeg's build includes GPL components (libx264); retain its license/source obligations when redistributing the image. These instructions publish nothing.
 
 ## Verification
 

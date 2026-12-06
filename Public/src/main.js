@@ -1,6 +1,6 @@
 // Router and app shell.
 import { renderLibrary, closeDrawer } from "./library.js";
-import { renderSettings, hasUnsavedSettings } from "./settings.js";
+import { renderSettings } from "./settings.js";
 import { renderChannels, hasUnsavedChannels } from "./channels.js";
 import { renderGuide } from "./guide.js";
 import { renderCollections, hasUnsavedCollections } from "./collections.js";
@@ -77,6 +77,6 @@ export function formatTime(iso, timeZone) {
 
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
 document.getElementById("drawer-backdrop").addEventListener("click", closeDrawer);
-window.addEventListener("beforeunload", (event) => { if (hasUnsavedChannels() || hasUnsavedCollections() || hasUnsavedSettings()) event.preventDefault(); });
+window.addEventListener("beforeunload", (event) => { if (hasUnsavedChannels() || hasUnsavedCollections()) event.preventDefault(); });
 window.addEventListener("hashchange", route);
 route();

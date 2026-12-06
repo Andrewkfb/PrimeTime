@@ -111,6 +111,18 @@ struct GuideQueries {
         try db.query("\(Self.select) WHERE a.channel_id = ? AND a.end > ? ORDER BY a.start LIMIT ?", channelID, time, count).map(airing)
     }
 
+    func now(channel: ChannelSummary, at now: Date, live: LiveMonitor?) async throws -> NowResponse {
+        if let creator = try ChannelStore(db: db).liveCreator(channelID: channel.id),
+           let status = await live?.status(channelID: channel.id, creator: creator), status.state == "live" {
+            let airing = LiveOverlay.apply([], channelID: channel.id, status: status,
+                                          from: now, to: now.addingTimeInterval(14_400), now: now).first
+            return NowResponse(channel: channel, current: airing, next: nil)
+        }
+        let next = try upcoming(channelID: channel.id, after: Int(now.timeIntervalSince1970), count: 2)
+        let current = next.first.flatMap { $0.start <= now ? $0 : nil }
+        return NowResponse(channel: channel, current: current, next: current == nil ? next.first : next.dropFirst().first)
+    }
+
     /// Item details for preview airings that aren't stored yet.
     func previewAirings(_ drafts: [AiringDraft], channelID: Int) throws -> [Airing] {
         try drafts.enumerated().compactMap { index, draft in

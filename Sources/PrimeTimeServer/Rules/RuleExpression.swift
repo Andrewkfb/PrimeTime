@@ -26,12 +26,13 @@ enum RuleExpression {
         var position: Int
     }
 
-    static func parse(_ source: String) throws(RuleSyntaxError) -> RuleNode {
+    /// `allowRetired` reads saved WATCHED and UNWATCHED terms; only the upgrade capture evaluates them.
+    static func parse(_ source: String, allowRetired: Bool = false) throws(RuleSyntaxError) -> RuleNode {
         guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RuleSyntaxError(message: "Type an expression, for example GENRE \"Comedy\" AND YEAR \">=1980\".", position: 1)
         }
         let tokens = try tokenize(source)
-        var parser = Parser(tokens: tokens, end: source.count + 1)
+        var parser = Parser(tokens: tokens, end: source.count + 1, allowRetired: allowRetired)
         let node = try parser.parseOr()
         if let extra = parser.peek {
             let shown = extra.raw
@@ -93,10 +94,12 @@ enum RuleExpression {
         var tokens: [Token]
         var index = 0
         let end: Int
+        let allowRetired: Bool
 
-        init(tokens: [Token], end: Int) {
+        init(tokens: [Token], end: Int, allowRetired: Bool) {
             self.tokens = tokens
             self.end = end
+            self.allowRetired = allowRetired
         }
 
         var peek: Token? { index < tokens.count ? tokens[index] : nil }
@@ -167,6 +170,18 @@ enum RuleExpression {
             if let category = RuleField.bareCategories[token.value], !(token.value == "EPISODE" && next?.kind == .string) {
                 return .term(RuleRow(field: "category", op: "any", value: .list([category])))
             }
+            if RetiredRules.keywords.contains(token.value) {
+                guard allowRetired else {
+                    throw RuleSyntaxError(message: "\(token.raw) was removed: PrimeTime no longer filters by watch history. Remove it at character \(token.position)",
+                                          position: token.position)
+                }
+                if let next, next.kind == .string {
+                    throw RuleSyntaxError(message: "\(token.value) takes no value; remove the quoted text at character \(next.position)",
+                                          position: next.position)
+                }
+                let negative = ["UNWATCHED", "UNPLAYED"].contains(token.value)
+                return .term(RuleRow(field: "watched", op: negative ? "isNot" : "is", value: .bool(true)))
+            }
             if RuleField.unsupported.contains(token.value) {
                 throw RuleSyntaxError(message: "\(token.raw) isn't available in PrimeTime (Jellyfin doesn't send it in the sync) at character \(token.position)",
                                       position: token.position)
@@ -179,8 +194,7 @@ enum RuleExpression {
                     throw RuleSyntaxError(message: "\(token.value) takes no value; remove the quoted text at character \(next.position)",
                                           position: next.position)
                 }
-                let negative = ["UNWATCHED", "UNPLAYED"].contains(token.value)
-                return .term(RuleRow(field: key, op: negative ? "isNot" : "is", value: .bool(true)))
+                return .term(RuleRow(field: key, op: "is", value: .bool(true)))
             }
             guard let value = next, value.kind == .string else {
                 throw RuleSyntaxError(message: "Expected a quoted value after \(token.value) at character \(next?.position ?? end)",
@@ -250,13 +264,35 @@ enum RuleExpression {
         }
     }
 
-    /// The rule as a tree, or nil when it has no complete condition (which matches nothing).
-    static func node(for rule: SmartRule) throws(RuleSyntaxError) -> RuleNode? {
-        if rule.hasExpression { return try parse(rule.expr!) }
+    /// The rule as a tree, or nil when it has no complete condition (which matches nothing). A retired condition is an
+    /// error unless `allowRetired`, so a saved rule that uses one is never evaluated without it.
+    static func node(for rule: SmartRule, allowRetired: Bool = false) throws(RuleSyntaxError) -> RuleNode? {
+        if rule.hasExpression { return try parse(rule.expr!, allowRetired: allowRetired) }
         let rows = rule.rows.filter(isComplete)
         guard !rows.isEmpty else { return nil }
+        if !allowRetired, rows.contains(where: { RetiredRules.fieldKeys.contains($0.field) }) {
+            throw RuleSyntaxError(message: "The Watched condition was removed: PrimeTime no longer filters by watch history. Remove the condition.",
+                                  position: 1)
+        }
         let terms = rows.map { RuleNode.term($0) }
         return terms.count == 1 ? terms[0] : (rule.match == .any ? .or(terms) : .and(terms))
+    }
+
+    /// Whether a saved rule uses a retired condition anywhere, nested terms included. Text inside quotes doesn't count.
+    static func usesRetiredTerms(_ rule: SmartRule) -> Bool {
+        if rule.hasExpression {
+            guard let node = try? parse(rule.expr!, allowRetired: true) else { return false }
+            return containsRetired(node)
+        }
+        return rule.rows.contains { RetiredRules.fieldKeys.contains($0.field) && isComplete($0) }
+    }
+
+    private static func containsRetired(_ node: RuleNode) -> Bool {
+        switch node {
+        case .and(let nodes), .or(let nodes): nodes.contains(where: containsRetired)
+        case .not(let inner): containsRetired(inner)
+        case .term(let row): RetiredRules.fieldKeys.contains(row.field)
+        }
     }
 
     // MARK: Rows to expression

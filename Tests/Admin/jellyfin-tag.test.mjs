@@ -112,7 +112,7 @@ test('starting a collection from tags preserves its name and hand-picked items u
   const find = id => view.querySelector(`#${id}`);
   const saves = [];
   let picker, chooseTag, editRule;
-  const renderCollections = load(['collections.js'], {
+  const renderCollections = load(['entries.js', 'collections.js'], {
     api: {
       collections: async () => ({ collections: [], jellyfin: [] }),
       createCollection: async draft => { saves.push(plain(draft)); return { id: 61, draft, usedBy: [] }; },

@@ -1,4 +1,4 @@
-import { entryBody } from "./entries.js";
+import { entryBody, ruleNeedsRepair } from "./entries.js";
 // Channel list and editor. The editor runs Content → Playback → Schedule → Appearance with a persistent
 // save bar. Everything in the editor is a draft until Save channel, including staged logo uploads; the
 // only immediate actions are creating a group, duplicating and deleting, and each says so.
@@ -493,7 +493,7 @@ export function renderChannels(view, sub, query) {
           <div class="panel">
             <h2 id="sec-appearance-h">Appearance</h2>
             <h3>Logo</h3>
-            <p class="meta">Upload a PNG, SVG, WebP or JPEG up to 2 MB. A square 500 × 500 transparent PNG works well, including in the PrimeTime Apple TV app. PrimeTime generates a logo if you leave this blank. Uploads and removals apply when you save the channel.</p>
+            <p class="meta">Upload a PNG, SVG, WebP or JPEG up to 2 MB. A square 500 × 500 transparent PNG works well in the Jellyfin guide. PrimeTime generates a logo if you leave this blank. Uploads and removals apply when you save the channel.</p>
             <div id="logo-fields"></div>
             <h3>Groups</h3>
             <p class="meta">Groups filter the guide. Ticking a group is saved with the channel.</p>
@@ -866,6 +866,7 @@ export function renderChannels(view, sub, query) {
           : e.imageURL ? `<img src="${h(e.imageURL)}?h=120" alt="" class="thumb ${e.kind === "movie" || e.kind === "series" ? "" : "wide"}" loading="lazy" onerror="this.style.visibility='hidden'">` : `<span class="thumb placeholder"></span>`}
         <span class="t"><b>${h(e.title)}</b><span class="meta">${h(kindLabel(e.kind))}${e.subtitle ? " · " + h(e.subtitle) : ""}${e.playableCount != null ? ` · ${e.playableCount} playable` : ""}</span></span>
         ${e.kind === "rule" ? `<button type="button" class="btn small" data-edit-rule>Edit rule</button>` : ""}
+        ${e.kind === "rule" && (e.ruleError || ruleNeedsRepair(e.rule)) ? `<span class="badge flagged" data-rule-repair title="${h(e.ruleError || "Uses a retired Watched or Unwatched condition. The last resolved matches stay in use until you edit the rule and save.")}">Needs repair</span>` : ""}
         ${e.status === "missing" ? `<span class="badge missing">Missing</span>` : e.status === "empty" ? `<span class="badge flagged">Nothing playable</span>` : ""}
         ${custom ? `<button type="button" class="icon-btn" data-move="-1" aria-label="Move up" ${i === 0 ? "disabled" : ""}>↑</button>
           <button type="button" class="icon-btn" data-move="1" aria-label="Move down" ${i === d.entries.length - 1 ? "disabled" : ""}>↓</button>` : ""}

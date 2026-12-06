@@ -118,7 +118,8 @@ private func json(_ value: some Encodable) throws -> ByteBuffer {
                                       types: [.movie], limit: nil)
         try await client.execute(uri: "/api/rules/preview", method: .post, body: try json(rows)) { response in
             let preview = try decode(RulePreview.self, response)
-            #expect(preview.expression == #"GENRE "Crime" OR WATCHED"# && preview.count == 1)
+            // Watched was retired: the rule is flagged and matches nothing.
+            #expect(preview.expression == #"GENRE "Crime" OR WATCHED"# && preview.count == 0 && preview.retired)
         }
         try await client.execute(uri: "/api/rules/suggestions?field=folder", method: .get) { response in
             let folders = try decode(SuggestionList.self, response).values

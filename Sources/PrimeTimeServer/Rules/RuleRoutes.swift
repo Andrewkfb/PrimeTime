@@ -10,7 +10,12 @@ struct RuleFieldInfo: Codable, Sendable {
     var operators: [[String]]
 }
 
-struct RuleFieldList: ResponseCodable { var fields: [RuleFieldInfo]; var itemTypes: [[String]] }
+struct RuleFieldList: ResponseCodable {
+    var fields: [RuleFieldInfo]
+    var itemTypes: [[String]]
+    /// Fields saved rules may still name but new rules can't use.
+    var retired: [RuleFieldInfo]
+}
 
 struct RulePreviewRequest: Codable {
     var rule: SmartRule
@@ -31,6 +36,8 @@ struct RulePreview: ResponseCodable {
     /// A syntax error in the Advanced Mode text, with its 1-based character position.
     var error: String?
     var position: Int?
+    /// The rule uses a removed Watched or Unwatched condition. It matches nothing new until that is replaced.
+    var retired = false
     /// The rows as an expression (for switching to Advanced Mode).
     var expression: String
     /// For an expression: whether it's a flat list the visual editor can show, and those rows.
@@ -50,12 +57,13 @@ func addRuleRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppService
     let db = services.db
 
     api.get("rules/fields") { _, _ in
-        RuleFieldList(
-            fields: RuleField.all.map {
-                RuleFieldInfo(key: $0.key, label: $0.label, kind: $0.kind.rawValue, keyword: $0.keyword, unit: $0.unit,
-                              operators: (RuleField.operators[$0.kind] ?? []).map { [$0.0, $0.1] })
-            },
-            itemTypes: [["movie", "Movies"], ["show", "Shows"], ["episode", "Episodes"], ["video", "Videos"]])
+        func info(_ field: RuleField) -> RuleFieldInfo {
+            RuleFieldInfo(key: field.key, label: field.label, kind: field.kind.rawValue, keyword: field.keyword, unit: field.unit,
+                          operators: (RuleField.operators[field.kind] ?? []).map { [$0.0, $0.1] })
+        }
+        return RuleFieldList(fields: RuleField.all.map(info),
+                             itemTypes: [["movie", "Movies"], ["show", "Shows"], ["episode", "Episodes"], ["video", "Videos"]],
+                             retired: RuleField.retired.map(info))
     }
 
     api.get("rules/suggestions") { request, _ -> SuggestionList in
@@ -76,6 +84,7 @@ func addRuleRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppService
 func rulePreview(_ rule: SmartRule, types: [RuleItemType], limit: Int, index: RuleIndex) throws -> RulePreview {
     var preview = RulePreview(error: nil, position: nil, expression: RuleExpression.expression(for: rule), convertible: true,
                               match: nil, rows: nil, summary: RuleExpression.summary(for: rule), count: 0, byKind: [:], items: [])
+    preview.retired = RuleExpression.usesRetiredTerms(rule)
     let node: RuleNode?
     do {
         node = try RuleExpression.node(for: rule)

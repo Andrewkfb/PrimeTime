@@ -40,6 +40,8 @@ actor LibrarySync {
     let log: OperationLog?
     let db: Database
     let provider: (any LibraryProvider)?
+    private let tunerMedia: Bool
+    private static let formatKey = "tunerMediaEligibility"
     private(set) var status = SyncStatus()
     private var queue: Task<Void, Never>?
     private var fullSyncQueued = false
@@ -57,11 +59,12 @@ actor LibrarySync {
     private let afterSync: (@Sendable () async -> Void)?
 
     init(db: Database, provider: (any LibraryProvider)?, log: OperationLog? = nil,
-         scanRetryDelay: Duration = .seconds(60), afterUserData: (@Sendable () async -> Void)? = nil,
+         scanRetryDelay: Duration = .seconds(60), tunerMedia: Bool = false, afterUserData: (@Sendable () async -> Void)? = nil,
          afterSync: (@Sendable () async -> Void)? = nil) {
         self.log = log
         self.db = db
         self.provider = provider
+        self.tunerMedia = tunerMedia
         self.scanRetryDelay = scanRetryDelay
         self.afterUserData = afterUserData
         self.afterSync = afterSync
@@ -76,6 +79,11 @@ actor LibrarySync {
     }
 
     var isRunning: Bool { status.state == "running" }
+
+    func requiresMediaFormatRefresh() -> Bool {
+        let stored = try? db.query("SELECT value FROM settings WHERE key = ?", Self.formatKey).first?.string("value")
+        return (stored == "true") != tunerMedia
+    }
 
     /// Stops queued and running work (the server is being rebuilt with different credentials) and waits for it.
     func shutdown() async {
@@ -158,10 +166,11 @@ actor LibrarySync {
 
     private func performUserData(_ ids: [String]) async {
         guard let provider else { return }
+        if (try? PersonalDataCache(db: db).state()) != .ready { return }
         let (stamp, runID) = begin(trigger: "webhook")
         do {
             let items = try await provider.userData(ids: ids)
-            let writer = LibraryWriter(db: db, stamp: stamp)
+            let writer = LibraryWriter(db: db, stamp: stamp, tunerMedia: tunerMedia)
             try db.transaction { try writer.writeUserData(items) }
             finish(runID: runID, summary: try writer.counts(writer.summary), error: nil)
             await afterUserData?()
@@ -253,10 +262,12 @@ actor LibrarySync {
                 return
             }
             step(3)
-            let writer = LibraryWriter(db: db, stamp: stamp)
+            let writer = LibraryWriter(db: db, stamp: stamp, tunerMedia: tunerMedia)
             var summary = try db.transaction {
                 if recheck { try db.run("UPDATE items SET faststart = NULL, faststart_size = NULL WHERE faststart = 0") }
                 try writer.writeFull(fetched, collections: collections)
+                try PersonalDataCache(db: db).completeFullSync()
+                try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", Self.formatKey, tunerMedia ? "true" : "false")
                 return writer.summary
             }
             try await refreshVideoFolders(provider: provider, libraries: libraries)
@@ -296,7 +307,7 @@ actor LibrarySync {
             step(2)
             let collections = try await provider.collections()
             step(3)
-            let writer = LibraryWriter(db: db, stamp: stamp)
+            let writer = LibraryWriter(db: db, stamp: stamp, tunerMedia: tunerMedia)
             let complete = try db.transaction {
                 try writer.writeIncremental(items, removed: removed, collections: collections)
             }
@@ -317,7 +328,7 @@ actor LibrarySync {
             try await probe(provider: provider, writer: writer, summary: &summary)
             summary = try writer.counts(summary)
             finish(runID: runID, summary: summary, error: nil)
-            await afterSync?()
+            if try PersonalDataCache(db: db).state() != .pending { await afterSync?() }
         } catch {
             finish(runID: runID, summary: nil, error: error)
         }

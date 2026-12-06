@@ -80,7 +80,15 @@ actor CollectionPublisher {
             try db.run("UPDATE collection_publications SET enabled = 0, message = 'Smart Rule removed. The Jellyfin copy is retained.' WHERE collection_id = ?", id)
             return
         }
-        _ = try RuleExpression.node(for: rule)
+        if let legacy = draft.legacy {
+            // Never mirror an empty shelf for a removed Watched filter or sort that has no saved result.
+            guard legacy.snapshot != nil else {
+                try db.run("UPDATE collection_publications SET message = ? WHERE collection_id = ?", RetiredSettingsStatus(legacy).message, id)
+                return
+            }
+        } else {
+            _ = try RuleExpression.node(for: rule)
+        }
         let index = try RuleIndex.load(db)
         let entries = store.resolve(draft, index: index)
         var ids: Set<String> = [], unsupported: [String: Int] = [:]

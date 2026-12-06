@@ -59,6 +59,10 @@ struct EntryInfo: Codable, Sendable {
     var playableCount: Int
     /// ok, empty (nothing playable) or missing (gone from the library)
     var status: String
+    /// Set when the entry, or the PrimeTime collection it names, uses a removed Watched filter or Date Watched sort.
+    var retired: RetiredSettingsStatus?
+    /// The retired status's message for a rule entry, shown as the rule's problem.
+    var ruleError: String?
 }
 
 struct ChannelDetail: ResponseCodable, Sendable {
@@ -170,10 +174,12 @@ struct ChannelStore {
     /// Title, artwork and status for an entry, as the editor shows it.
     func describe(_ entry: ChannelEntry, follow: Bool = true, context: ExpansionContext? = nil) throws -> EntryInfo {
         let playable = try ProgramList.expand([entry], db: db, followCollectionOrder: follow, context: context).count
+        let retired = try RetiredRules.status(of: entry, db: db)
         func info(_ title: String, _ subtitle: String?, image: Int?, missing: Bool) -> EntryInfo {
             EntryInfo(kind: entry.kind, refID: entry.refID, rule: entry.rule, ruleTypes: entry.ruleTypes, title: title, subtitle: subtitle,
                       imageURL: image.map { "/api/images/items/\($0)" }, playableCount: playable,
-                      status: missing ? "missing" : playable == 0 ? "empty" : "ok")
+                      status: missing ? "missing" : playable == 0 ? "empty" : "ok", retired: retired,
+                      ruleError: entry.kind == .rule ? retired?.message : nil)
         }
         switch entry.kind {
         case .movie, .series, .episode, .video:
@@ -265,10 +271,13 @@ struct ChannelStore {
         }
         draft.groupIDs = Array(Set(draft.groupIDs)).sorted()
         guard draft.entries.count <= 5000 else { throw ChannelValidationError(description: "Too many entries.") }
+        // A saved rule entry that uses a removed Watched filter may stay unchanged; it plays its saved result.
+        let saved = try id.map { try entries(channelID: $0) } ?? []
         for entry in draft.entries where entry.kind == .rule {
             guard let rule = entry.rule else { throw ChannelValidationError(description: "A Smart Rule entry needs a rule.") }
+            let keep = RetiredRules.usesRetiredTerms(entry) && saved.contains(entry)
             do {
-                guard try RuleExpression.node(for: rule) != nil else {
+                guard try RuleExpression.node(for: rule, allowRetired: keep) != nil else {
                     throw ChannelValidationError(description: "A Smart Rule needs at least one complete condition.")
                 }
             } catch let error as RuleSyntaxError {

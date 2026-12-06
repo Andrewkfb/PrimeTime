@@ -4,8 +4,8 @@
 import { escapeHTML as h, formatDateTime } from "./main.js";
 
 // In-page Settings destinations a health action may jump to.
-export const SETTINGS_TARGETS = ["settings-channels", "settings-tv", "settings-integrations", "settings-library", "settings-system",
-  "groups-panel", "appletv-panel", "live-panel", "integrations-panel", "jellyfin-panel", "batches-panel", "backup-panel",
+export const SETTINGS_TARGETS = ["settings-channels", "settings-integrations", "settings-library", "settings-system",
+  "groups-panel", "live-panel", "integrations-panel", "jellyfin-panel", "batches-panel", "backup-panel",
   "system-panel", "logs-panel", "playout-panel"];
 
 const MAX_CHANNELS = 3;
@@ -19,17 +19,15 @@ export function healthItems(status, { liveEnabled = false } = {}) {
   const items = [];
   const credential = status.playbackCredential;
   const connection = (label) => settingsLink("jellyfin-panel", label);
+  // The password-based playback user is no longer part of setup. Older servers still report it; only an
+  // unconfigured connection or a saved legacy user that fails verification needs attention here.
   if (credential === "not configured") {
     items.push({ level: "problem", title: "Jellyfin is not connected",
       detail: "Connect Jellyfin to sync your library and create channels.", action: connection("Connect Jellyfin") });
-  } else if (credential === "missing") {
-    items.push({ level: "warning", title: "Playback user setup is incomplete",
-      detail: "Choose a regular Jellyfin user when you're ready to set up viewing. You can build channels first.",
-      action: connection("Choose a playback user") });
-  } else if (credential !== "verified non-admin") {
-    items.push({ level: "problem", title: "The playback user couldn't be verified",
-      detail: "Check that Jellyfin is running and the selected user is a regular user. You can select a new playback user in Settings.",
-      action: connection("Check the playback user") });
+  } else if (credential === "unverified or unavailable") {
+    items.push({ level: "warning", title: "The legacy playback user couldn't be verified",
+      detail: "Check that Jellyfin is running. Then confirm tuning in Jellyfin from Settings → Integrations.",
+      action: settingsLink("integrations-panel", "Check Watch in Jellyfin") });
   }
   if (credential !== "not configured" && !status.jellyfinVersion) {
     items.push({ level: "warning", title: "Jellyfin didn't respond",
@@ -84,7 +82,7 @@ export function healthItems(status, { liveEnabled = false } = {}) {
 }
 
 export function healthHTML(items) {
-  if (!items.length) return `<h2>Health</h2><p class="health-ok">✓ Everything looks good. The playback user is verified, the library is synced, and every channel has at least 2 days scheduled.</p>`;
+  if (!items.length) return `<h2>Health</h2><p class="health-ok">✓ Everything looks good. Jellyfin is connected, the library is synced, and every channel has at least 2 days scheduled.</p>`;
   const problems = items.filter((i) => i.level === "problem").length;
   const summary = problems ? `${problems} ${problems === 1 ? "problem needs" : "problems need"} attention` : `${items.length} ${items.length === 1 ? "thing" : "things"} to check`;
   return `<h2>Health</h2><p class="meta">${h(summary)}</p>

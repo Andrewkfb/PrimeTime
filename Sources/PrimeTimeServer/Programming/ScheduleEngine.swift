@@ -11,6 +11,8 @@ struct ScheduleEngine {
     var folders: [String: [ProgramCandidate]]
     var fallback: ProgramCandidate?
     var calendar: Calendar
+    /// Some content uses a removed Watched filter or Date Watched sort with no saved result: keep the committed airings.
+    var needsRepair = false
 
     struct State: Codable {
         var positions: [String: Int] = [:]
@@ -33,6 +35,7 @@ struct ScheduleEngine {
     static func load(channelID: Int, draft: ChannelDraft, db: Database, calendar: Calendar,
                      context: ExpansionContext? = nil) throws -> ScheduleEngine {
         let context = context ?? ExpansionContext(db: db)
+        let unrepairedBefore = context.unrepaired
         let all = try ProgramList.expand(draft.entries, db: db, followCollectionOrder: draft.followCollectionOrder, context: context)
         var sources: [String: [ProgramCandidate]] = [:]
         for template in draft.programming.allTemplates {
@@ -50,7 +53,8 @@ struct ScheduleEngine {
         }
         let fallback = rows.first { $0.int("id") == draft.programming.filler.fallbackItemID }.flatMap(ProgramList.candidate)
         return ScheduleEngine(channelID: channelID, config: draft.programming, simpleOrder: draft.orderMode,
-                              programs: all, sources: sources, folders: folders, fallback: fallback, calendar: calendar)
+                              programs: all, sources: sources, folders: folders, fallback: fallback, calendar: calendar,
+                              needsRepair: context.unrepaired > unrepairedBefore)
     }
 
     var fingerprint: String {

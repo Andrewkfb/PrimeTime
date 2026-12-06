@@ -15,16 +15,16 @@ test('mutating setup calls send X-PrimeTime-Setup; reads do not', async () => {
   const api = realAPI(async (path, options) => { calls.push({ path, ...options }); return reply(200, { ok: true }); });
   await api.connectJellyfin({ url: 'http://j:8096', apiKey: 'k' });
   await api.setViewer({ userId: 'u', password: '' });
+  await api.setPersonalAccount(null);
   await api.disconnectJellyfin();
   await api.jellyfinConnection();
   await api.jellyfinUsers();
   assert.deepEqual(calls.map(c => [c.method, c.path]), [
-    ['POST', '/api/setup/jellyfin'], ['POST', '/api/setup/jellyfin/viewer'], ['DELETE', '/api/setup/jellyfin'],
+    ['POST', '/api/setup/jellyfin'], ['POST', '/api/setup/jellyfin/viewer'], ['PUT', '/api/setup/jellyfin/personal-account'], ['DELETE', '/api/setup/jellyfin'],
     ['GET', '/api/setup/jellyfin'], ['GET', '/api/setup/jellyfin/users']]);
-  assert.deepEqual(calls.slice(0, 3).map(c => c.headers['X-PrimeTime-Setup']), ['1', '1', '1']);
-  assert.equal(calls[3].headers['X-PrimeTime-Setup'], undefined);
-  assert.equal(calls[4].headers['X-PrimeTime-Setup'], undefined);
+  assert.deepEqual(calls.map(c => c.headers['X-PrimeTime-Setup']), ['1', '1', '1', '1', undefined, undefined]);
   assert.deepEqual(JSON.parse(calls[0].body), { url: 'http://j:8096', apiKey: 'k' });
+  assert.deepEqual(JSON.parse(calls[2].body), { userId: null });
 });
 
 test('waitForServer polls /health through failures until status ok', async () => {
@@ -188,6 +188,7 @@ async function panel(info, { confirmAnswer = true, listUsers = async () => ({ us
     jellyfinConnection: async () => info,
     jellyfinUsers: listUsers,
     setViewer: async body => { calls.push(['viewer', body]); },
+    setPersonalAccount: async id => { calls.push(['personal', id]); },
     disconnectJellyfin: async () => { calls.push('disconnect'); },
     connectJellyfin: async body => { calls.push(['connect', body]); },
     waitForServer: async () => { calls.push('wait'); },
@@ -227,9 +228,21 @@ test('Change connection reveals the connect form with the current address', asyn
   assert.equal(el.querySelector('[name="url"]').value, 'http://j:8096');
 });
 
+test('the legacy playback user stays in a collapsed Settings disclosure, outside the primary connection controls', async () => {
+  const { el } = await panel({ source: 'saved', url: 'http://j', viewerUserId: 'c', viewerName: 'Kids' });
+  const legacy = el.querySelector('[data-jf-legacy]');
+  assert.equal(legacy.tag, 'details');
+  assert.equal('open' in legacy.attrs, false);
+  assert.ok(legacy.querySelector('[data-jf-viewer]'), 'the legacy control lives inside the disclosure');
+  assert.match(el.text, /Setup no longer asks for it/);
+  const primary = el.querySelector('div[class="field-row"]');
+  assert.deepEqual(primary.querySelectorAll('button').map(b => Object.keys(b.attrs).find(k => k.startsWith('data-jf-'))),
+    ['data-jf-change', 'data-jf-personal-account', 'data-jf-disconnect']);
+});
+
 test('Settings lists only regular playback users, preselects the saved user and submits the new choice', async () => {
   const { el, calls } = await panel({ source: 'saved', url: 'http://j', viewerUserId: 'c', viewerName: 'Kids' });
-  assert.match(el.text, /Watched and Favorited.*synced for Kids/);
+  assert.match(el.text, /Legacy playback user Kids/);
   await el.querySelector('[data-jf-viewer]').fire('click');
   await tick();
   const select = el.querySelector('select');
@@ -254,27 +267,49 @@ test('Settings offers recovery when regular playback users are absent or fail to
   const { el } = await panel({ source: 'saved', url: 'http://j', viewerUserId: null }, { listUsers });
   await el.querySelector('[data-jf-viewer]').fire('click');
   await tick();
-  assert.match(el.text, /Select the playback user button to retry/);
+  assert.match(el.text, /Select the legacy playback user button to retry/);
   await el.querySelector('[data-jf-viewer]').fire('click');
   await tick();
   assert.equal(el.querySelector('form'), null);
   assert.match(el.text, /Create a regular \(non-admin\) user in Jellyfin → Dashboard → Users/);
 });
 
-test('rule identity copy names the watched/favorite source and handles environment-managed and missing users', () => {
-  const describe = load(['jellyfin-connect.js'], {}, 'playbackRuleSource');
-  assert.match(describe({ source: 'saved', viewerName: 'Living Room' }), /synced for Living Room/);
-  assert.match(describe({ source: 'environment', viewerUserId: 'id' }), /JELLYFIN_USER_ID/);
-  assert.match(describe({ source: 'environment' }), /sole Jellyfin user/);
-  assert.match(describe({ source: 'saved' }), /Choose a playback user/);
+test('personal data picker includes admin and metadata-only choices without a password', async () => {
+  const { el, calls } = await panel({ source: 'saved', viewerName: 'Kids', personalUserId: 'b', personalName: 'Living Room' });
+  await el.querySelector('[data-jf-personal-account]').fire('click');
+  await tick();
+  const select = el.querySelector('select');
+  assert.deepEqual(select.querySelectorAll('option').map(o => o.attrs.value), ['', 'a', 'b', 'c']);
+  assert.equal(select.value, 'b');
+  assert.equal(el.querySelector('[name="password"]'), null);
+  select.value = 'a';
+  await el.querySelector('form').fire('submit');
+  assert.deepEqual(calls[0], ['personal', 'a']);
+  await el.querySelector('[data-jf-personal-account]').fire('click');
+  await tick();
+  el.querySelector('select').value = '';
+  await el.querySelector('form').fire('submit');
+  assert.deepEqual(calls[2], ['personal', null]);
+});
+
+test('personal data guidance distinguishes the selected account, pending sync and no account', () => {
+  const describe = load(['jellyfin-connect.js'], {}, 'personalDataSource');
+  assert.match(describe({ source: 'saved', personalName: 'Living Room' }), /synced for Living Room/);
+  assert.match(describe({ source: 'saved', personalDataState: 'pending' }), /finishes syncing/);
+  assert.match(describe({ source: 'environment' }), /JELLYFIN_PERSONAL_USER_ID/);
+  assert.match(describe({ source: 'saved' }), /Select a Jellyfin account/);
 });
 
 test('settings panel for environment configuration has no buttons or forms', async () => {
   const { el } = await panel({ source: 'environment', url: 'http://j:8096', apiKeySaved: true, viewerUserId: null, viewerName: null });
   assert.match(el.text, /Container environment variables/);
-  assert.match(el.text, /JELLYFIN_PLAYBACK_TOKEN/);
+  assert.match(el.text, /JELLYFIN_PERSONAL_USER_ID/);
+  assert.doesNotMatch(el.text, /JELLYFIN_PLAYBACK_TOKEN/, 'environment installs are not asked for a playback token');
   assert.equal(el.querySelector('button'), null);
   assert.equal(el.querySelector('form'), null);
+  const legacy = await panel({ source: 'environment', url: 'http://j:8096', viewerUserId: 'c', viewerName: 'Kids' });
+  assert.match(legacy.el.text, /Legacy playback user: Kids through JELLYFIN_USER_ID and JELLYFIN_PLAYBACK_TOKEN/);
+  assert.equal(legacy.el.querySelector('button'), null);
 });
 
 test('settings panel when not connected offers connecting but never disconnect', async () => {

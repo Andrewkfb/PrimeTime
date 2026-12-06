@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -110,22 +111,7 @@ class Fixture(adapter.QuietHandler):
             self.reply(200, {"channel": {"id": 7}, "current": current})
         elif self.path.startswith(("/red.mp4?", "/blue.mp4?")):
             state["media_reads"] += 1
-            data = (state["directory"] / self.path.split("?")[0][1:]).read_bytes()
-            start, end, code = 0, len(data) - 1, 200
-            if requested := self.headers.get("Range"):
-                bounds = requested.removeprefix("bytes=").split("-")
-                start = int(bounds[0])
-                end = min(end, int(bounds[1])) if bounds[1] else end
-                code = 206
-            self.send_response(code)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(end - start + 1))
-            self.send_header("Accept-Ranges", "bytes")
-            if code == 206:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
-            self.end_headers()
-            with contextlib.suppress(BrokenPipeError):
-                self.wfile.write(data[start:end + 1])
+            self.media((state["directory"] / self.path.split("?")[0][1:]).read_bytes())
         elif self.path == "/redirect?api_key=fixture-secret":
             self.send_response(302)
             self.send_header("Location", state["base"] + "/stolen")
@@ -139,6 +125,37 @@ class Fixture(adapter.QuietHandler):
                        "application/vnd.apple.mpegurl")
         elif self.path == "/live/segment.ts?secret=fixture":
             self.reply(200, b"fixture-media", "video/mp2t")
+        else:
+            self.reply(404, {})
+
+    def media(self, data):
+        start, end, code = 0, len(data) - 1, 200
+        if requested := self.headers.get("Range"):
+            bounds = requested.removeprefix("bytes=").split("-")
+            start = int(bounds[0])
+            end = min(end, int(bounds[1])) if bounds[1] else end
+            code = 206
+        self.send_response(code)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data[start:end + 1])
+
+
+class PrivateSourceFixture(Fixture):
+    source_path = "/v1/channels/7/airings/9/source"
+
+    def do_GET(self):
+        if self.path == "/v1/channels/7/now":
+            start = self.server.started
+            self.reply(200, {"current": {"start": iso(start), "end": iso(start + 12), "sourcePath": self.source_path}})
+        elif self.path == self.source_path:
+            self.server.ranges.append(self.headers.get("Range"))
+            self.media(self.server.video)
         else:
             self.reply(404, {})
 
@@ -248,6 +265,43 @@ class HTTPTests(unittest.TestCase):
             peer.close()
         self.assertEqual(self.app.processes, set())
         self.assertEqual(self.app.registry.entries, {})
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_private_socket_seek_into_non_faststart_mp4(self):
+        directory = Path(self.temp.name)
+        media = directory / "seek.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                        "color=blue:s=160x90:r=15:d=12", "-vf",
+                        "drawbox=c=red:t=fill:enable='lt(t,4)'", "-g", "15", "-threads", "1",
+                        "-c:v", "libx264", str(media)], check=True, capture_output=True, timeout=15)
+        socket_path = str(directory / "tuner.sock")
+        with socketserver.ThreadingUnixStreamServer(socket_path, PrivateSourceFixture) as upstream:
+            video = media.read_bytes()
+            metadata = video.index(b"moov") - 4
+            self.assertGreater(metadata, video.index(b"mdat"))
+            # A padding atom after mdat keeps media offsets intact and pushes moov beyond
+            # FFmpeg's read buffer, so the test exercises a nonzero HTTP range.
+            padding = 512 * 1024
+            upstream.video = video[:metadata] + padding.to_bytes(4, "big") + b"free" + bytes(padding - 8) + video[metadata:]
+            upstream.ranges = []
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            self.app.api.tuner_socket = socket_path
+            self.app.registry.tuner_socket = socket_path
+            upstream.started = time.time() - 5
+            try:
+                with urlopen(self.base + "/stream/7.ts", timeout=12) as response:
+                    packets = response.read(188 * 80)
+                self.assertTrue(any(value and value != "bytes=0-" for value in upstream.ranges))
+            finally:
+                upstream.shutdown()
+        decoded = subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-threads", "1",
+                                  "-i", "pipe:0", "-frames:v", "1", "-vf", "scale=1:1",
+                                  "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                                 input=packets, capture_output=True, check=True, timeout=10)
+        self.assertEqual(len(decoded.stdout), 3, decoded.stderr)
+        red, _, blue = decoded.stdout
+        self.assertGreater(blue, 150)
+        self.assertLess(red, 50)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_real_stream_boundaries_and_disconnect(self):

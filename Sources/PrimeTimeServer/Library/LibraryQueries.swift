@@ -105,6 +105,7 @@ struct ItemDetail: ResponseCodable, Sendable {
     var fixCommand: String?
     var played: Bool
     var favorite: Bool
+    var personalDataAvailable: Bool
     /// Channels that use this item (M2).
     var usedBy: [String]
     var seasons: [EpisodeGroup]?
@@ -139,7 +140,7 @@ struct LibraryQueries {
         var counts = LibraryCounts()
         for row in try db.query("""
             SELECT kind, COUNT(*) AS n,
-                   SUM(kind IN ('movie', 'episode', 'video') AND (\(ProgramList.playable))) AS playable
+                   SUM(\(LibrarySQL.schedulable())) AS playable
             FROM items WHERE missing = 0 GROUP BY kind
             """) {
             let n = row.int("n") ?? 0
@@ -266,7 +267,7 @@ struct LibraryQueries {
         var subtitle: String?
         var runtime = row.int64("runtime_ticks")
         var count: Int?
-        var status = Self.status(problems: problems, faststart: row.bool("faststart"), kind: kind)
+        var status = Self.status(problems: problems, faststart: row.bool("faststart"), kind: kind, path: row.string("path"))
         switch kind {
         case "series":
             count = row.int("episode_count")
@@ -347,7 +348,8 @@ struct LibraryQueries {
             problems: problems.map { ProblemInfo(code: $0.rawValue, summary: $0.summary) },
             advice: problems.isEmpty ? nil : Eligibility.advice(for: problems),
             fixCommand: path.flatMap { Eligibility.fixCommand(path: $0, problems: problems, streams: streams) },
-            played: row.bool("played") ?? false, favorite: row.bool("favorite") ?? false, usedBy: [], seasons: seasons,
+            played: row.bool("played") ?? false, favorite: row.bool("favorite") ?? false,
+            personalDataAvailable: try PersonalDataCache(db: db).state() == .ready, usedBy: [], seasons: seasons,
             possibleSeriesFolderMismatch: possibleSeriesFolderMismatch)
     }
 
@@ -414,11 +416,12 @@ struct LibraryQueries {
 
     // MARK: Helpers
 
-    static func status(problems: [MediaProblem], faststart: Bool?, kind: String) -> String {
+    static func status(problems: [MediaProblem], faststart: Bool?, kind: String, path: String? = nil) -> String {
         if problems.contains(.missing) { return "missing" }
         if problems.contains(where: \.blocksPlayback) { return "flagged" }
         if problems.contains(.faststart) { return "slow" }
-        if faststart == nil && LibraryWriter.playableKinds.map(\.rawValue).contains(kind) { return "unchecked" }
+        if faststart == nil && LibraryWriter.playableKinds.map(\.rawValue).contains(kind)
+            && (path == nil || Eligibility.mp4Path(path)) { return "unchecked" }
         return "ok"
     }
 

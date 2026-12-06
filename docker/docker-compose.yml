@@ -1,6 +1,10 @@
+# Standard install from a locally built image (see Scripts/build-linux.sh and
+# docker/Dockerfile). PrimeTime, Streamlink and the Jellyfin Live TV tuner all run
+# from PRIMETIME_IMAGE, each with its own entrypoint and user. Keep this file
+# aligned with docker-compose.ghcr.yml.
 services:
   primetime:
-    image: ${PRIMETIME_IMAGE:?Set PRIMETIME_IMAGE to the private GHCR image tag}
+    image: ${PRIMETIME_IMAGE:?Set PRIMETIME_IMAGE to the PrimeTime image tag}
     platform: linux/amd64
     restart: unless-stopped
     ports:
@@ -14,14 +18,18 @@ services:
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
       JELLYFIN_PLAYBACK_TOKEN: ${JELLYFIN_PLAYBACK_TOKEN:-}
       JELLYFIN_USER_ID: ${JELLYFIN_USER_ID:-}
+      JELLYFIN_PERSONAL_USER_ID: ${JELLYFIN_PERSONAL_USER_ID-${JELLYFIN_USER_ID:-}}
       PRIMETIME_WEBHOOK_SECRET: ${PRIMETIME_WEBHOOK_SECRET:-}
       TWITCH_CLIENT_ID: ${TWITCH_CLIENT_ID:-}
       TWITCH_CLIENT_SECRET: ${TWITCH_CLIENT_SECRET:-}
       YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
       STREAMLINK_URL: http://streamlink:8080
       PRIMETIME_LIVETV_ADAPTER_URL: ${PRIMETIME_LIVETV_ADAPTER_URL:-http://jellyfin-live-tv:8091}
+      PRIMETIME_TUNER_SOCKET: /run/primetime-tuner/source.sock
     volumes:
       - ${PRIMETIME_CONFIG_DIR:?Set an absolute config directory}:/config
+      # Private tuner source socket. Only PrimeTime writes here.
+      - primetime-tuner:/run/primetime-tuner
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -29,10 +37,19 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+
+  # Creator stream resolver (Streamlink), from the same image.
   streamlink:
-    build: ./streamlink
-    image: primetime-streamlink:local
+    image: ${PRIMETIME_IMAGE:?Set PRIMETIME_IMAGE to the PrimeTime image tag}
+    platform: linux/amd64
     restart: unless-stopped
+    user: "65533:65533"
+    entrypoint: ["python", "-B", "/usr/local/lib/primetime/streamlink/resolve.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -40,3 +57,55 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+      # Empty, unwritable /config, so this container gets no anonymous config volume.
+      - /config:size=64k,mode=0555
+
+  # Jellyfin Live TV tuner (HDHomeRun-compatible), from the same image, started by default.
+  jellyfin-live-tv:
+    image: ${PRIMETIME_IMAGE:?Set PRIMETIME_IMAGE to the PrimeTime image tag}
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    user: "65532:65532"
+    # Supplementary PrimeTime group: reads the 0750 socket directory and connects
+    # to the 0660 socket. Nothing else in the image grants GID 10001 extra access.
+    group_add:
+      - "10001"
+    entrypoint: ["python", "-B", "/usr/local/lib/primetime/jellyfin-live-tv/adapter.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+    ports:
+      - "${PRIMETIME_BIND_IP:?Set the NAS LAN IP}:8091:8091"
+    environment:
+      PRIMETIME_URL: http://primetime:8090
+      PRIMETIME_PUBLIC_URL: http://${PRIMETIME_BIND_IP}:8090
+      LIVETV_PUBLIC_URL: http://${PRIMETIME_BIND_IP}:8091
+      LIVETV_TUNERS: ${LIVETV_TUNERS:-1}
+      PRIMETIME_TUNER_SOCKET: /run/primetime-tuner/source.sock
+    volumes:
+      - type: volume
+        source: primetime-tuner
+        target: /run/primetime-tuner
+        read_only: true
+        volume:
+          nocopy: true
+    depends_on:
+      - primetime
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /config:size=64k,mode=0555
+    pids_limit: 128
+
+volumes:
+  # Filled from the image's /run/primetime-tuner (10001:10001, 0750) when PrimeTime
+  # first mounts it. Shared only by primetime (read-write) and jellyfin-live-tv
+  # (read-only); never mount it in another container.
+  primetime-tuner:

@@ -1,5 +1,13 @@
 /// Shared query fragments. Table aliases are fixed by the callers, never request input.
 enum LibrarySQL {
+    static func schedulable(_ tableAlias: String = "") -> String {
+        let field = tableAlias.isEmpty ? "" : tableAlias + "."
+        return """
+            \(field)kind IN ('movie', 'episode', 'video') AND \(field)missing = 0
+            AND \(field)problems IN ('', 'faststart') AND COALESCE(\(field)runtime_ticks, 0) >= 10000000
+            """
+    }
+
     static let firstVideo = """
         (SELECT f.id FROM items f WHERE f.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND f.missing = 0 ORDER BY f.group_order LIMIT 1) AS first_video
         """

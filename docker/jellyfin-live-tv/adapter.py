@@ -1,10 +1,7 @@
-"""Optional Jellyfin tuner. No database, provider credentials or schedule of its own.
-
-The existing PrimeTime API is authoritative. FFmpeg normalizes only tuner playback;
-native TV clients continue playing Jellyfin directly. Python standard library only.
-"""
+"""Jellyfin tuner. PrimeTime resolves the schedule and serves source bytes over a private socket."""
 from dataclasses import dataclass
 from datetime import datetime
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, urljoin
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
@@ -17,6 +14,7 @@ import re
 import selectors
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -45,6 +43,7 @@ class Config:
     port: int = 8091
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
+    tuner_socket: str | None = None
 
     @classmethod
     def environment(cls):
@@ -55,7 +54,10 @@ class Config:
         port = int(os.environ.get("LIVETV_PORT", "8091"))
         if not 1 <= tuners <= 4 or not 1 <= port <= 65535:
             raise ValueError("Invalid tuner count or port")
-        return cls(upstream, public, guide, tuners, port)
+        tuner_socket = os.environ.get("PRIMETIME_TUNER_SOCKET") or None
+        if tuner_socket and (not os.path.isabs(tuner_socket) or "\0" in tuner_socket or len(os.fsencode(tuner_socket)) >= 104):
+            raise ValueError("Invalid tuner socket path")
+        return cls(upstream, public, guide, tuners, port, tuner_socket=tuner_socket)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -63,18 +65,41 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def open_url(url, headers=None):
+def open_url(url, headers=None, method="GET"):
     # Never forward a playback token to a redirected origin or an environment proxy.
     http_url(url)
-    return build_opener(ProxyHandler({}), NoRedirect()).open(Request(url, headers=headers or {}), timeout=8)
+    return build_opener(ProxyHandler({}), NoRedirect()).open(Request(url, headers=headers or {}, method=method), timeout=8)
+
+
+class UnixHTTPConnection(HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+@contextlib.contextmanager
+def open_socket(path, resource, headers=None, method="GET", timeout=8):
+    with contextlib.closing(UnixHTTPConnection(path, timeout)) as connection:
+        connection.request(method, resource, headers=headers or {})
+        with connection.getresponse() as response:
+            yield response
 
 
 class API:
-    def __init__(self, base):
+    def __init__(self, base, tuner_socket=None):
         self.base = base
+        self.tuner_socket = tuner_socket
 
-    def get(self, path):
-        with open_url(self.base + path) as response:
+    def get(self, path, private=False, timeout=8):
+        request = open_socket(self.tuner_socket, path, timeout=timeout) if private else open_url(self.base + path)
+        with request as response:
+            if response.status != 200:
+                raise HTTPError("", response.status, "PrimeTime request failed", None, None)
             data = response.read(4 * 1024 * 1024 + 1)
         if len(data) > 4 * 1024 * 1024:
             raise Unavailable()
@@ -84,7 +109,14 @@ class API:
         return self.get("/api/channels")["channels"]
 
     def now(self, channel):
+        if self.tuner_socket:
+            return self.get(f"/v1/channels/{channel}/now", private=True)
         return self.get(f"/api/now?id={channel}")
+
+    def live(self, channel):
+        if self.tuner_socket:
+            return self.get(f"/v1/channels/{channel}/live", private=True)["url"]
+        return self.get(f"/api/channels/{channel}/live/stream")["url"]
 
 
 def epoch(value):
@@ -97,6 +129,7 @@ class Clip:
     offset: float
     duration: float
     live: bool = False
+    private: bool = False
 
 
 def select_clip(now, at, live_url=None):
@@ -109,7 +142,9 @@ def select_clip(now, at, live_url=None):
     duration = min(30, epoch(current["end"]) - at)
     if current.get("airingKind") == "live":
         return Clip(live_url, 0, duration if live_url else min(5, duration), live=True)
-    if current.get("airingKind") == "offAir" or not current.get("streamURL"):
+    source_path = current.get("sourcePath")
+    source = source_path or current.get("streamURL")
+    if current.get("airingKind") == "offAir" or not source:
         return Clip(None, 0, min(5, duration))
     start = float(current.get("inPoint") or 0)
     end = current.get("outPoint")
@@ -121,7 +156,7 @@ def select_clip(now, at, live_url=None):
         duration = min(duration, end - offset)
     if duration <= 0:
         return Clip(None, 0, min(5, epoch(current["end"]) - at))
-    return Clip(current["streamURL"], offset, duration)
+    return Clip(source, offset, duration, private=bool(source_path))
 
 
 class SourceRegistry:
@@ -130,29 +165,34 @@ class SourceRegistry:
     Each clip owns its registry entries, including rewritten HLS children. Cleanup
     removes them together. No endpoint accepts a caller-supplied upstream URL.
     """
-    def __init__(self):
+    def __init__(self, tuner_socket=None):
         self.lock = threading.Lock()
         self.entries = {}
         self.owners = set()
         self.base = ""
+        self.tuner_socket = tuner_socket
 
     def begin(self, owner):
         with self.lock:
             self.owners.add(owner)
 
-    def add(self, url, owner):
-        http_url(url)
+    def add(self, url, owner, private=False):
+        if private:
+            if not self.tuner_socket or not re.fullmatch(r"/v1/channels/[1-9][0-9]*/airings/[1-9][0-9]*/source", url):
+                raise Unavailable()
+        else:
+            http_url(url)
         with self.lock:
             if owner not in self.owners:
                 raise Unavailable()
             for key, entry in self.entries.items():
-                if entry == (url, owner):
+                if entry == (url, owner, private):
                     return self.base + key
             if sum(entry[1] == owner for entry in self.entries.values()) >= 2048:
                 raise Unavailable()
             suffix = os.path.splitext(urlsplit(url).path)[1].lower()
             key = "/" + uuid.uuid4().hex + (suffix if suffix in (".ts", ".m3u8", ".mp4", ".aac", ".key", ".m4s") else "")
-            self.entries[key] = (url, owner)
+            self.entries[key] = (url, owner, private)
             return self.base + key
 
     def get(self, path):
@@ -198,39 +238,68 @@ class QuietHandler(BaseHTTPRequestHandler):
 
 class SourceHandler(QuietHandler):
     def do_GET(self):
+        self.serve_source()
+
+    def do_HEAD(self):
+        self.serve_source(head=True)
+
+    def serve_source(self, head=False):
         registry = self.server.registry
         entry = registry.get(self.path)
         if entry is None:
-            self.reply(404, {})
+            self.source_headers(404, {"Content-Length": "0"})
             return
-        url, owner = entry
+        url, owner, private = entry
         headers = {}
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
+        started = False
         try:
-            with open_url(url, headers) as response:
-                content_type = response.headers.get("Content-Type", "application/octet-stream")
-                if "mpegurl" in content_type.lower() or urlsplit(url).path.endswith(".m3u8"):
+            method = "HEAD" if head else "GET"
+            request = (open_socket(registry.tuner_socket, url, headers, method) if private
+                       else contextlib.closing(open_url(url, headers, method)))
+            with request as response:
+                if response.status not in (200, 206):
+                    self.source_error(response.status, response.headers)
+                    return
+                content_type = response.headers.get("Content-Type", "")
+                if not private and not head and ("mpegurl" in content_type.lower() or urlsplit(url).path.endswith(".m3u8")):
                     data = response.read(1024 * 1024 + 1)
                     if len(data) > 1024 * 1024:
                         raise Unavailable()
-                    self.reply(200, registry.playlist(data, url, owner), "application/vnd.apple.mpegurl")
+                    playlist = registry.playlist(data, url, owner)
+                    started = True
+                    self.reply(200, playlist, "application/vnd.apple.mpegurl")
                     return
-                self.send_response(response.status)
-                for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                    if response.headers.get(key):
-                        self.send_header(key, response.headers[key])
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.close_connection = True
-                while data := response.read(64 * 1024):
+                started = True
+                self.source_headers(response.status, response.headers)
+                while not head and (data := response.read(64 * 1024)):
                     self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except HTTPError as error:
+            with error:
+                self.source_error(error.code, error.headers)
+        except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:
             self.close_connection = True
-            with contextlib.suppress(OSError):
-                self.reply(502, {"error": "Media unavailable"})
+            if not started:
+                with contextlib.suppress(OSError):
+                    self.source_error(502, {})
+
+    def source_headers(self, status, headers):
+        self.close_connection = True
+        self.send_response(status)
+        for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+            if headers.get(key):
+                self.send_header(key, headers[key])
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def source_error(self, status, headers):
+        safe_headers = {"Content-Length": "0"}
+        if status == 416 and headers.get("Content-Range"):
+            safe_headers["Content-Range"] = headers["Content-Range"]
+        self.source_headers(status if status in (404, 416) else 502, safe_headers)
 
 
 class TransportStream:
@@ -316,12 +385,14 @@ def stop_process(process):
 class Adapter:
     def __init__(self, config):
         self.config = config
-        self.api = API(config.upstream)
+        self.api = API(config.upstream, config.tuner_socket)
         self.slots = threading.BoundedSemaphore(config.tuners)
         self.stop = threading.Event()
         self.process_lock = threading.Lock()
         self.processes = set()
-        self.registry = SourceRegistry()
+        self.registry = SourceRegistry(config.tuner_socket)
+        self.source_probe_lock = threading.Lock()
+        self.source_probe = ("unchecked", float("-inf"))
         self.sources = Server(("127.0.0.1", 0), SourceHandler)
         self.sources.registry = self.registry
         self.registry.base = f"http://127.0.0.1:{self.sources.server_port}"
@@ -377,12 +448,31 @@ class Adapter:
         live_url = None
         if (now.get("current") or {}).get("airingKind") == "live":
             try:
-                live_url = self.api.get(f"/api/channels/{channel}/live/stream")["url"]
+                live_url = self.api.live(channel)
             except Exception:
                 # A creator removed between these reads is not a deleted channel.
                 # Retry the authoritative now endpoint after a short slate.
                 pass
         return select_clip(now, time.time(), live_url)
+
+    def source_status(self):
+        if not self.config.tuner_socket:
+            return {"sourceMode": "legacy", "sourceAccess": "unchecked"}
+        # Multiple open settings pages share the same bounded probe.
+        if self.source_probe_lock.acquire(blocking=False):
+            try:
+                access, checked_at = self.source_probe
+                if time.monotonic() - checked_at >= 15:
+                    try:
+                        access = self.api.get("/v1/source-status", private=True, timeout=2)["sourceAccess"]
+                        if access not in ("unchecked", "available", "missing", "unavailable"):
+                            access = "unavailable"
+                    except Exception:
+                        access = "unavailable"
+                    self.source_probe = (access, time.monotonic())
+            finally:
+                self.source_probe_lock.release()
+        return {"sourceMode": "private", "sourceAccess": self.source_probe[0]}
 
     def has_audio(self, source):
         with self.process([self.config.ffprobe, "-v", "error", "-rw_timeout", "8000000",
@@ -398,7 +488,7 @@ class Adapter:
         self.registry.begin(owner)
         try:
             started = time.monotonic()
-            source = self.registry.add(clip.url, owner) if clip.url else None
+            source = self.registry.add(clip.url, owner, clip.private) if clip.url else None
             audio = self.has_audio(source) if source else False
             # A slow source probe must not play the old tune-in coordinate or overrun
             # the selected trim/loop/program boundary. The next iteration reselects.
@@ -466,7 +556,10 @@ class Handler(QuietHandler):
         path = urlsplit(self.path).path
         try:
             if path == "/health":
-                self.reply(200, {"status": "ok", "adapter": "jellyfin-live-tv"})
+                self.reply(200, {"status": "ok", "adapter": "jellyfin-live-tv",
+                                 "sourceMode": "private" if adapter.config.tuner_socket else "legacy"})
+            elif path == "/source-status":
+                self.reply(200, adapter.source_status())
             elif path == "/discover.json":
                 self.reply(200, adapter.discovery())
             elif path == "/lineup_status.json":

@@ -20,6 +20,8 @@ import Testing
             return HTTPResult(status: 200, data: Data(#"{"ModelNumber":"HDHR-PrimeTime","BaseURL":"http://nas:8091/","TunerCount":2}"#.utf8))
         case "/lineup.json":
             return HTTPResult(status: 200, data: Data(#"[{"GuideNumber":"101","GuideName":"Channel","URL":"http://source/stream?api_key=ignored"}]"#.utf8))
+        case "/source-status":
+            return HTTPResult(status: 200, data: Data(#"{"sourceMode":"private","sourceAccess":"missing"}"#.utf8))
         default:
             Issue.record("Unexpected adapter probe path")
             return HTTPResult(status: 404, data: Data())
@@ -35,6 +37,7 @@ import Testing
             #expect(status.tunerURL == "http://nas:8091")
             #expect(status.tunerCount == 2)
             #expect(status.channelCount == 1)
+            #expect(status.sourceMode == .private && status.sourceAccess == .missing)
             #expect(!body.contains("ignored"))
         }
     }

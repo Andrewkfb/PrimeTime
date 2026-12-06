@@ -97,13 +97,16 @@ struct SystemStatus: ResponseCodable {
 }
 
 func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
-    api.get("setup") { _, _ -> SetupStatus in
-        SetupStatus(tvConnected: try services.db.query("SELECT value FROM settings WHERE key = 'tvConnected'").first?.string("value") == "true")
+    if !services.usesPrivateTuner {
+        api.get("setup") { _, _ -> SetupStatus in
+            SetupStatus(tvConnected: try services.db.query("SELECT value FROM settings WHERE key = 'tvConnected'").first?.string("value") == "true")
+        }
+        api.post("setup/tv-connected") { _, _ -> SetupStatus in
+            try services.db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('tvConnected', 'true')")
+            return SetupStatus(tvConnected: true)
+        }
     }
-    api.post("setup/tv-connected") { _, _ -> SetupStatus in
-        try services.db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('tvConnected', 'true')")
-        return SetupStatus(tvConnected: true)
-    }
+
     api.get("system/status") { _, _ -> SystemStatus in
         let db = services.db
         func run(_ condition: String) throws -> SystemStatus.Run? {
@@ -120,7 +123,8 @@ func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServi
         return SystemStatus(fullSync: try run("trigger != 'webhook'"), webhookSync: try run("trigger = 'webhook'"),
             nightly: try db.query("SELECT value FROM settings WHERE key = 'lastNightly'").first?.string("value"),
             channels: horizons, live: await services.live?.diagnostics(), jellyfinVersion: try? await jellyfin?.serverVersion(),
-            playbackCredential: jellyfin?.playbackCredentialState() ?? "not configured",
+            playbackCredential: services.usesPrivateTuner && jellyfin != nil ? "not required"
+                : jellyfin?.playbackCredentialState() ?? "not configured",
             logging: services.log?.isWritable == true ? "ok" : "unavailable")
     }
     // Entries hold only fixed event/outcome names and numeric IDs; names are looked up here for display.

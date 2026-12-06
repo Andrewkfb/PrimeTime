@@ -5,3 +5,7 @@
 !docker/Dockerfile
 !Public/
 !Public/**
+!docker/jellyfin-live-tv/
+!docker/jellyfin-live-tv/adapter.py
+!docker/streamlink/
+!docker/streamlink/resolve.py

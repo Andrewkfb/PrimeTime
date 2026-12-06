@@ -10,6 +10,12 @@ import Darwin
 /// Jellyfin credentials entered in the web admin. Lives in `credentials.json` in the config directory,
 /// never in SQLite and never in backups.
 struct SavedCredentials: Codable, Sendable, Equatable {
+    struct PersonalAccount: Codable, Sendable, Equatable {
+        /// Nil explicitly disables personal data. An absent PersonalAccount inherits the legacy viewer.
+        var userID: String?
+        var name: String?
+    }
+
     var url: String
     var apiKey: String
     /// The non-admin viewer PrimeTime reads watch state for, and that user's playback session token.
@@ -17,6 +23,7 @@ struct SavedCredentials: Codable, Sendable, Equatable {
     var playbackToken: String?
     /// Display name of the viewer, so the admin page doesn't need to ask Jellyfin.
     var viewerName: String?
+    var personalAccount: PersonalAccount? = nil
 }
 
 /// Reads and writes `credentials.json` (mode 0600, replaced atomically). All access is serialized, so a

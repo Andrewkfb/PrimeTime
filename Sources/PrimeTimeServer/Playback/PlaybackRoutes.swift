@@ -21,7 +21,9 @@ func addPlaybackRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppSer
         let providerID = try providerID(item: id)
         let provider = try requireProvider(services.provider)
         try await upstream { try await provider.markPlayed(itemID: providerID) }
-        try db.run("UPDATE items SET played = 1, last_played = ? WHERE id = ?", isoNow(), id)
+        if try PersonalDataCache(db: db).containsViewerData(for: provider) {
+            try db.run("UPDATE items SET played = 1, last_played = ? WHERE id = ?", isoNow(), id)
+        }
         return Response(status: .noContent)
     }
 

@@ -29,9 +29,12 @@ func addOnDemandRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppSer
               let providerID = row.string("provider_id") else { throw HTTPError(.notFound) }
         let provider = try requireProvider(services.provider)
         try await upstream { try await provider.setFavorite(itemID: providerID, favorite: body.favorite) }
-        try db.run("UPDATE items SET favorite = ?, favorited_at = ? WHERE id = ?", body.favorite ? 1 : 0,
-                   body.favorite ? isoNow() : nil as String?, id)
-        guard let item = try library.item(id: id) else { throw HTTPError(.notFound) }
+        if try PersonalDataCache(db: db).containsViewerData(for: provider) {
+            try db.run("UPDATE items SET favorite = ?, favorited_at = ? WHERE id = ?", body.favorite ? 1 : 0,
+                       body.favorite ? isoNow() : nil as String?, id)
+        }
+        guard var item = try library.item(id: id) else { throw HTTPError(.notFound) }
+        item.favorite = body.favorite
         return item
     }
 
@@ -47,6 +50,11 @@ func addOnDemandRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppSer
             if let providerID = try db.query("SELECT provider_id FROM video_groups WHERE id = ?", id).first?.string("provider_id") {
                 let provider = try requireProvider(services.provider)
                 try await upstream { try await provider.setFavorite(itemID: providerID, favorite: body.favorite) }
+                if try !PersonalDataCache(db: db).containsViewerData(for: provider) {
+                    guard var detail = try library.detail(kind: kind, id: id) else { throw HTTPError(.notFound) }
+                    detail.item.favorite = body.favorite
+                    return detail.item
+                }
             }
         default: throw HTTPError(.badRequest, message: "This favorite belongs to Jellyfin.")
         }
@@ -66,9 +74,11 @@ func addOnDemandRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppSer
             positionTicks: duration > 0 ? min(max(0, event.positionTicks), duration) : max(0, event.positionTicks), paused: event.paused,
             ended: event.ended, sessionID: event.sessionID)
         try await upstream { try await provider.reportPlayback(itemID: providerID, event: bounded) }
-        let played = bounded.ended || (duration > 0 && bounded.positionTicks >= duration - 10_000_000)
-        try db.run("UPDATE items SET position_ticks = ?, played = CASE WHEN ? THEN 1 ELSE played END, last_played = ? WHERE id = ?",
-                   played ? 0 : bounded.positionTicks, played ? 1 : 0, isoNow(), id)
+        if try PersonalDataCache(db: db).containsViewerData(for: provider) {
+            let played = bounded.ended || (duration > 0 && bounded.positionTicks >= duration - 10_000_000)
+            try db.run("UPDATE items SET position_ticks = ?, played = CASE WHEN ? THEN 1 ELSE played END, last_played = ? WHERE id = ?",
+                       played ? 0 : bounded.positionTicks, played ? 1 : 0, isoNow(), id)
+        }
         return Response(status: .noContent)
     }
 
