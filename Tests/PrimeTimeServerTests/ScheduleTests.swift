@@ -230,6 +230,35 @@ private func programs(_ airings: [AiringDraft]) -> [AiringDraft] { airings.filte
     #expect(try db.query("PRAGMA foreign_key_check").isEmpty)
 }
 
+@Test func mergedGuideExpandsFullGroupsWithinEachChannel() throws {
+    let db = try testDatabase()
+    let store = ChannelStore(db: db)
+    let first = try store.create(ChannelDraft(name: "First"), now: isoNow())
+    let second = try store.create(ChannelDraft(name: "Second"), now: isoNow())
+
+    func insert(channel: Int, start: Int, end: Int, group: String, hidden: Bool) throws {
+        try db.run("""
+            INSERT INTO airings (channel_id, start, end, seq_index, airing_kind, guide_group, guide_title, guide_hidden)
+            VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+            """, channel, start, end, hidden ? "filler" : "program", group, "Block", hidden)
+    }
+
+    try insert(channel: first, start: 0, end: 20, group: "daily:slot", hidden: false)
+    try insert(channel: first, start: 20, end: 40, group: "daily:slot", hidden: true)
+    try insert(channel: first, start: 40, end: 50, group: "daily:slot", hidden: false)
+    try insert(channel: first, start: 50, end: 60, group: "daily:slot", hidden: true)
+    try insert(channel: first, start: 60, end: 70, group: "next", hidden: false)
+    try insert(channel: second, start: 0, end: 100, group: "daily:slot", hidden: false)
+
+    let guide = try GuideQueries(db: db).airings(channelIDs: [first], from: 25, to: 30, merged: true)
+    let block = try #require(guide[first]?.first)
+    #expect(guide.count == 1)
+    #expect(guide[first]?.count == 1)
+    #expect(block.title == "Block")
+    #expect(block.start.timeIntervalSince1970 == 0)
+    #expect(block.end.timeIntervalSince1970 == 60)
+}
+
 @Test func daylightSavingTemplatesUseLocalCalendarDays() {
     var calendar = utc; calendar.timeZone = TimeZone(identifier: "America/New_York")!
     let start = Int(calendar.date(from: DateComponents(year: 2026, month: 11, day: 1))!.timeIntervalSince1970)

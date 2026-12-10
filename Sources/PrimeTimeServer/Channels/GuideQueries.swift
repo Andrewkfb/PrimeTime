@@ -54,19 +54,25 @@ struct GuideQueries {
         let rows: [Row]
         if merged {
             // Include the preceding visible program and following hidden rows, even when the
-            // requested window lies entirely inside filler. Expand custom blocks in full.
+            // requested window lies entirely inside filler. Expand each overlapping group once
+            // through the channel/group index instead of testing every airing against the window.
             rows = try db.query("""
                 WITH windows AS (
                   SELECT c.id,
                     COALESCE((SELECT start FROM airings WHERE channel_id = c.id AND guide_hidden = 0 AND start <= ? ORDER BY start DESC LIMIT 1), ?) AS lo,
                     COALESCE((SELECT start FROM airings WHERE channel_id = c.id AND guide_hidden = 0 AND start >= ? ORDER BY start LIMIT 1), ?) AS hi
                   FROM channels c WHERE c.id IN (\(placeholders))
-                ), context AS (
+                ), context AS MATERIALIZED (
                   SELECT a.id, a.channel_id, a.guide_group FROM airings a JOIN windows w ON w.id = a.channel_id
                   WHERE a.end > w.lo AND a.start < w.hi
+                ), guide_groups AS (
+                  SELECT DISTINCT channel_id, guide_group FROM context WHERE guide_group IS NOT NULL
+                ), selected AS (
+                  SELECT id FROM context
+                  UNION
+                  SELECT a.id FROM guide_groups g JOIN airings a ON a.channel_id = g.channel_id AND a.guide_group = g.guide_group
                 )
-                \(Self.select) WHERE a.id IN (SELECT id FROM context)
-                  OR (a.guide_group IS NOT NULL AND EXISTS (SELECT 1 FROM context w WHERE w.channel_id = a.channel_id AND w.guide_group = a.guide_group))
+                \(Self.select) WHERE a.id IN (SELECT id FROM selected)
                 ORDER BY a.channel_id, a.start
                 """, [from, from, to, to] + channelIDs.map { $0 as SQLBindable })
         } else {
