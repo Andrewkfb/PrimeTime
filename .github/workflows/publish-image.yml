@@ -235,7 +235,7 @@ jobs:
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
-          name: Jellyfin-acceptance
+          name: Jellyfin-acceptance-${{ github.run_attempt }}
           path: ${{ runner.temp }}/primetime-acceptance/*.json
           retention-days: 14
       - uses: docker/login-action@v3
@@ -246,7 +246,16 @@ jobs:
       - name: Push versioned image
         run: |
           [[ "$(docker image inspect --format '{{.Id}}' "$IMAGE:$SHA_TAG")" == "$IMAGE_ID" ]]
-          docker push "$IMAGE:$SHA_TAG"
+          # Retry registry upload failures without rebuilding or retagging the tested image.
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE:$SHA_TAG"; then
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          exit 1
       - name: Verify source-free install from GHCR (authenticated)
         # Pulls with this workflow's GITHUB_TOKEN. It proves the pushed image starts the
         # whole stack, not that an anonymous tester can pull it; see the next step.
