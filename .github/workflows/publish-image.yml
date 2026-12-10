@@ -198,8 +198,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg
           docker pull jellyfin/jellyfin:12.4
           docker pull ghcr.io/andrewkfb/primetime:sha-445e15e
-          results="$(mktemp -d)"
-          trap 'rm -rf "$results"' EXIT
+          results="$RUNNER_TEMP/primetime-acceptance"
+          install -d -m 0700 "$results"
           outcome=0
           for mode in clean saved environment; do
             args=()
@@ -231,6 +231,13 @@ jobs:
             ' "$results/$mode.json" >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$outcome"
+      - name: Retain sanitized acceptance results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jellyfin-acceptance
+          path: ${{ runner.temp }}/primetime-acceptance/*.json
+          retention-days: 14
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

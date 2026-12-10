@@ -126,7 +126,7 @@ networks:
     external: true
     name: {network.name}
 """)
-        self.command = ("compose", "-p", network.name, "-f", compose, "-f", override)
+        self.command = ("compose", "--env-file", "/dev/null", "-p", network.name, "-f", compose, "-f", override)
 
     def start(self):
         docker(*self.command, "up", "-d", "--no-build", "--pull", "never", env=self.env)

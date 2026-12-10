@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Disposable local acceptance harness for the Jellyfin Live TV tuner (2026-12-04 overhaul).
+"""Disposable acceptance harness for the Jellyfin Live TV tuner.
 
-Everything runs on loopback with new temporary directories and generated media:
+The harness uses generated media and temporary state. Host HTTP ports are bound to loopback:
 
 1. ``jellyfin`` phase: start an isolated Jellyfin (fresh data/config/cache/log dirs, loopback-only
    network.xml), complete the wizard with a generated admin, create a generated non-admin viewer
@@ -14,10 +14,14 @@ Everything runs on loopback with new temporary directories and generated media:
    mid-program tune, one-tuner refusal and slot release, then add the HDHomeRun tuner and XMLTV
    guide to Jellyfin, play the channel as the viewer across a program boundary, close it, check
    slot cleanup, missing-source status and that source-item watch history did not change.
+3. Linux ``--image`` mode: run disposable Jellyfin and the supplied local image on an isolated
+   Docker bridge. Check both Compose container image IDs, renumber and tune the additional
+   formats and a scheduled filler. With ``--upgrade``, seed the published standalone release,
+   then validate Compose migration and rollback using the saved config directory.
 
-No existing Jellyfin, NAS or credential is read. Generated secrets never reach stdout or the
-results file; every reported string is scrubbed. Temporary directories (which contain the
-throwaway key) are deleted unless ``--keep`` is given.
+The harness uses only generated credentials. It registers GitHub Actions masks and scrubs
+console messages and JSON reports. Temporary directories with raw fixtures are deleted
+unless ``--keep`` is given.
 """
 import argparse
 from array import array
@@ -41,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -131,6 +136,9 @@ def http(method, url, headers=None, body=None, timeout=30, limit=READ_LIMIT):
     except urllib.error.HTTPError as error:
         with error:
             return error.code, error.headers, error.read(limit)
+    except (TimeoutError, OSError) as error:
+        path = urllib.parse.urlsplit(url).path
+        raise HarnessError(f"{method} {path} failed ({type(error).__name__})") from None
 
 
 def js(method, url, headers=None, body=None, expect=(200,), timeout=30):
@@ -353,11 +361,9 @@ class Jellyfin:
                 raise HarnessError("Jellyfin exited during startup")
             status, _, data = http("GET", self.base + "/System/Info/Public", timeout=3)
             return status == 200 and json.loads(data)
-        info = wait_for("Jellyfin startup", ready, 180, 1)
-        self.report.fact("jellyfinVersion", info.get("Version"))
+        wait_for("Jellyfin startup", ready, 180, 1)
         # The wizard may still be initialising its first user right after the port opens.
         wait_for("Jellyfin wizard", lambda: http("GET", self.base + "/Startup/User", self.headers(), timeout=5)[0] == 200, 60, 1)
-        return info
 
     def wizard(self, admin_name, admin_password, remote=False):
         self.post("/Startup/Configuration", None, {"UICulture": "en-US", "MetadataCountryCode": "US",
@@ -545,7 +551,7 @@ def adapter_decode_checks(report, args, jf, key, files, items_by_file, seconds, 
                                     "http,tcp,crypto", "-select_streams", "a:0", "-show_entries", "stream=index",
                                     "-of", "json", source], capture_output=True, timeout=30)
             audio = probe.returncode == 0 and bool(json.loads(probe.stdout or b"{}").get("streams"))
-            clip = adapter.Clip(source, offset, 4.0, private=False)
+            clip = adapter.Clip(source, offset, 4.0)
             out = args.work / f"adapter-{media_key}.ts"
             with open(out, "wb") as handle:
                 result = subprocess.run(adapter.ffmpeg_args(config, clip, source, audio, 10.0), stdout=handle,
@@ -717,8 +723,31 @@ def stack_phase(report, args, jf, key, admin_id, viewer_id, viewer_token, files,
     if args.image:
         config = args.work / "primetime-config"
         containers.make_config(config)
-        connection = dict(JELLYFIN_URL=jf.stack_base, JELLYFIN_API_KEY=key, JELLYFIN_PERSONAL_USER_ID=personal or "")
-        stack = compose_stack(report, args, network, config, connection)
+        stack = compose_stack(report, args, network, config, {})
+        setup_headers = {"X-PrimeTime-Setup": "1"}
+        setup_path = stack.pt + "/api/setup/jellyfin"
+        js("POST", setup_path, setup_headers, {"url": jf.stack_base, "apiKey": key})
+        wait_for("clean install browser connection",
+                 lambda: js("GET", setup_path).get("source") == "saved", 60)
+        sync_library(stack.pt)
+        movies = js("GET", stack.pt + "/api/library/items?tab=movies&limit=500")["entries"]
+        no_account = js("GET", setup_path)
+        unknown_favorites = js("POST", stack.pt + "/api/rules/preview",
+                               body={"types": ["movie"], "rule": {"expr": "NOT FAVORITE"}})
+        report.check("clean install imports movies without a personal account",
+                     len(movies) == len(MEDIA) and no_account.get("personalUserId") is None
+                     and no_account.get("personalDataState") == "none" and unknown_favorites["count"] == 0
+                     and db_rows(config, "SELECT id FROM items WHERE favorite = 1") == [])
+        if personal:
+            js("PUT", setup_path + "/personal-account", setup_headers, {"userId": personal})
+            wait_for("clean install personal account selection",
+                     lambda: same_account(js("GET", setup_path).get("personalUserId"), personal), 60)
+            sync_library(stack.pt)
+            favorites = js("POST", stack.pt + "/api/rules/preview",
+                           body={"types": ["movie"], "rule": {"expr": "FAVORITE"}})
+            report.check("clean install reads favorites from the selected account",
+                         js("GET", setup_path).get("personalDataState") == "ready"
+                         and len(favorites["items"]) == 1 and favorites["items"][0]["title"].startswith("Harness Bravo"))
         pt, tuner, jf_pt, jf_tuner = stack.pt, stack.tuner, stack.jellyfin_pt, stack.jellyfin_tuner
         private, encoders, logs = stack.request, stack.encoders, stack.logs
     else:
@@ -854,14 +883,16 @@ def stack_phase(report, args, jf, key, admin_id, viewer_id, viewer_token, files,
                 return None
             elapsed = time.time() - epoch(cur["start"])
             left = epoch(cur["end"]) - time.time()
-            key_now = current_key(cur)
-            if elapsed >= 6 and left >= minimum_left and (wanted is None or key_now == wanted):
-                return cur, key_now
+            if elapsed >= 6 and left >= minimum_left:
+                key_now = current_key(cur)
+                if key_now and (wanted is None or key_now in wanted):
+                    return cur, key_now
             return None
         return wait_for("a mid-program moment", ready, seconds * (len(eligible) + 1) + 30, 1)
 
     # Direct tune into the tuner at a mid-program offset of the non-faststart MP4 when scheduled.
-    wanted = "alpha" if "alpha" in sources else None
+    # Alpha, Delta and Echo are non-faststart MP4s. Any of them exercises a seek into moov-at-end media.
+    wanted = set(sources) & {"alpha", "delta", "echo"} or None
     cur, key_now = wait_mid_program(14, wanted)
     expected = time.time() - epoch(cur["start"]) + float(cur.get("inPoint") or 0)
     direct = args.work / "direct.ts"
@@ -898,8 +929,7 @@ def stack_phase(report, args, jf, key, admin_id, viewer_id, viewer_token, files,
                      encoders, wait_mid_program)
 
     # Missing source: the private status route distinguishes it from a reachable, empty tuner.
-    cur = now().get("current") or {}
-    key_now = current_key(cur) if cur.get("sourcePath") else None
+    cur, key_now = wait_mid_program(8)
     report.check("source available before missing-source test", key_now is not None)
     if key_now:
         source = files[key_now]
@@ -916,8 +946,9 @@ def stack_phase(report, args, jf, key, admin_id, viewer_id, viewer_token, files,
         report.check("missing source reported, then recovers", access in ("missing", "unavailable") and after == "available",
                      f"while hidden {access} (source route HTTP {stream_status}); restored {after}")
 
-    if args.image:
-        codec_tunes(report, args, jf, pt, viewer_id, viewer_token, eligible, seconds, encoders)
+    filler_folder = Path("/media", files["bravo"].parent.name) if args.image else files["bravo"].parent
+    additional_tunes(report, args, jf, pt, tuner, viewer_id, viewer_token, eligible, seconds,
+                     encoders, private, str(filler_folder))
 
     after = {"viewer": jf.user_data(viewer_id), "admin": jf.user_data(admin_id)}
     changed = [f"{user}:{name}" for user in after for name in after[user] if after[user][name] != baseline[user].get(name)]
@@ -1050,15 +1081,32 @@ def jellyfin_stream(report, jf, viewer_id, viewer_token, mine):
                 jf.post("/LiveStreams/Close", viewer_token, query={"liveStreamId": live_id})
 
 
-def codec_tunes(report, args, jf, pt, viewer_id, viewer_token, eligible, seconds, encoders):
+def additional_tunes(report, args, jf, pt, tuner, viewer_id, viewer_token, eligible, seconds,
+                     encoders, private, filler_folder):
     refs = dict(eligible)
+    original_xml_ids = xmltv_channel_ids(pt)
+    original_lineup = js("GET", tuner + "/lineup.json")[0]
+    renumber = js("POST", pt + "/api/channels/renumber", body={"start": 111, "step": 1, "apply": True})
+    renamed = js("GET", tuner + "/lineup.json")[0]
+    report.check("renumbering preserves XMLTV IDs and tuner stream URLs",
+                 renumber["applied"] and renamed["GuideNumber"] == "111"
+                 and renamed["URL"] == original_lineup["URL"] and xmltv_channel_ids(pt) == original_xml_ids)
+
     probes = [(102, "delta", "AC-3"), (103, "echo", "HEVC hev1"), (104, "foxtrot", "Opus")]
     for number, key, codec in probes:
         js("POST", pt + "/api/channels", body={"name": f"Harness {codec}", "number": number, "orderMode": "custom",
                                              "entries": [{"kind": "movie", "refID": refs[key]}]}, expect=(200, 201))
+    lineup = js("GET", pt + "/api/now?channel=111")["channel"]
+    original = js("GET", pt + f"/api/channels/{lineup['id']}")
+    filler = dict(original["programming"]["filler"], folder=filler_folder, order="ordered")
+    filler_channel = js("POST", pt + "/api/channels", body={
+        "name": "Harness Filler", "number": 105, "entries": [{"kind": "movie", "refID": refs["alpha"]}],
+        "programming": {"mode": "programmed", "filler": filler}
+    })["channel"]["id"]
     result = jf.run_task("RefreshGuide", 240)
     report.check("Jellyfin refreshed codec test channels", result.get("Status") == "Completed", result.get("Status"))
     channels = imported_channels(jf, viewer_id, viewer_token)
+    report.check("Jellyfin sees the updated tuner channel number", "111" in channels and "101" not in channels)
     for number, key, codec in probes:
         dest = args.work / f"jellyfin-{key}.ts"
         with jellyfin_stream(report, jf, viewer_id, viewer_token, channels[str(number)]) as (url, headers):
@@ -1074,6 +1122,19 @@ def codec_tunes(report, args, jf, pt, viewer_id, viewer_token, eligible, seconds
                      status == 200 and key in titles and has_audio and streams == {"video": "h264", "audio": "aac"},
                      f"HTTP {status}, {total} bytes, title confirmed: {key in titles}, audio confirmed: {has_audio}")
         wait_for("Jellyfin to release codec test tuner", lambda: encoders() == 0, 60, 1)
+
+    def filler():
+        status, _, body = private("GET", f"/v1/channels/{filler_channel}/now")
+        current = (json.loads(body).get("current") or {}) if status == 200 else {}
+        return current.get("airingKind") == "filler" and epoch(current["end"]) - time.time() >= 16
+
+    wait_for("a scheduled filler tune-in", filler, 3 * seconds + 15, 1)
+    dest = args.work / "jellyfin-filler.ts"
+    with jellyfin_stream(report, jf, viewer_id, viewer_token, channels["105"]) as (url, headers):
+        status, _, _, total = capture(url, headers, 7, dest)
+    titles = {identify(sample, seconds)[0] for sample in signature(args.ffmpeg, dest, fps=2)}
+    report.check("Jellyfin plays the scheduled filler source", status == 200 and total > 100_000 and "bravo" in titles)
+    wait_for("Jellyfin to release filler tuner", lambda: encoders() == 0, 60, 1)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1101,6 +1162,9 @@ def run_compatibility_script(report, jf, key, user_id, label):
 def sync_library(pt):
     endpoint = pt + "/api/library/sync"
     previous = js("GET", endpoint).get("lastSuccessAt")
+    if previous is not None:
+        # The HTTP timestamps have one-second precision.
+        time.sleep(max(0, epoch(previous) + 1.1 - time.time()))
     js("POST", endpoint, expect=(200, 202, 204, 409))
 
     def complete():
@@ -1112,6 +1176,13 @@ def sync_library(pt):
     status = wait_for("fresh PrimeTime library sync", complete, 180, 1)
     if isinstance(status, dict):
         raise HarnessError(f"PrimeTime library sync failed: {status.get('error', 'unknown error')}")
+
+
+def xmltv_channel_ids(pt):
+    status, _, guide = http("GET", pt + "/api/guide.xml?days=1")
+    if status != 200:
+        raise HarnessError(f"XMLTV guide returned HTTP {status}")
+    return sorted(node.attrib["id"] for node in ElementTree.fromstring(guide).findall("channel"))
 
 
 def airing_identity(airing):
@@ -1201,8 +1272,7 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
     collection_url = f"/api/collections/{collection_id}"
     from_collection = js("POST", pt + collection_url + "/channel", body={"kind": "primeCollection"})
     lineup_id = from_collection["channel"]["id"]
-    schedule = {"mode": "programmed", "templates": [{"id": "daily", "name": "Harness Daily", "slots": [
-        {"id": "movies", "startMinute": 0, "order": "custom", "amount": "untilNext"}]}]}
+    schedule = {"mode": "programmed", "keepPartsTogether": False}
     js("PUT", pt + f"/api/channels/{lineup_id}",
        body={"name": "Harness Collection", "number": 101, "programming": schedule,
              "entries": [{"kind": "primeCollection", "refID": collection_id}]})
@@ -1246,13 +1316,9 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
         details = {c["id"]: js("GET", pt + f"/api/channels/{c['id']}") for c in channels}
         return channels, details
 
-    def xml_ids():
-        guide = http("GET", pt + "/api/guide.xml?days=1")[2]
-        return sorted(node.attrib["id"] for node in ElementTree.fromstring(guide).findall("channel"))
-
     old_version = js("GET", pt + "/api/playout")["schemaVersion"]
     old_lineup, old_details = channel_state()
-    old_xml = xml_ids()
+    old_xml = xmltv_channel_ids(pt)
     samples = {c["id"]: js("GET", pt + f"/api/channels/{c['id']}/upnext?count=8")["airings"] for c in old_lineup}
     now_snapshot = {c["id"]: js("GET", pt + f"/api/now?id={c['id']}") for c in old_lineup}
     report.check("standalone has XMLTV IDs, now-airing and upcoming fixtures",
@@ -1285,7 +1351,7 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
                  setup["source"] == expected_source and same_account(setup.get("personalUserId"), viewer_id)
                  and setup["personalDataState"] == "ready")
     lineup, details = channel_state()
-    report.check("channels and XMLTV IDs carry over", lineup == old_lineup and xml_ids() == old_xml)
+    report.check("channels and XMLTV IDs carry over", lineup == old_lineup and xmltv_channel_ids(pt) == old_xml)
     report.check("schedule settings, collection channel and Smart Rule carry over",
                  all(details[cid]["programming"] == old_details[cid]["programming"] for cid in details)
                  and js("GET", pt + collection_url)["plays"] == collection["plays"]
@@ -1331,7 +1397,8 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
     for method, path in (("GET", "/api/ondemand"), ("GET", "/api/settings/appletv"),
                          ("POST", f"/api/items/{legacy_refs[0]}/played"), ("POST", "/api/playback/problems"),
                          ("POST", f"/api/ondemand/items/{legacy_refs[0]}/playback"), ("POST", "/api/setup/tv-connected"),
-                         ("GET", "/api/settings/live"), ("GET", f"/api/channels/{creator_id}/live"),
+                         ("POST", "/api/setup/jellyfin/viewer"), ("GET", "/api/settings/live"),
+                         ("GET", f"/api/channels/{creator_id}/live"),
                          ("GET", f"/api/channels/{creator_id}/live/stream")):
         status, _, _ = http(method, pt + path, body={} if method == "POST" else None)
         report.check(f"retired route {method} {path} returns 404", status == 404, f"HTTP {status}")
@@ -1371,7 +1438,7 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
     report.check("rollback reopens the previous schema, connection, channels and airings",
                  js("GET", pt + "/api/playout")["schemaVersion"] == old_version
                  and restored["source"] == expected_source and same_account(restored.get("viewerUserId"), viewer_id)
-                 and channel_state()[0] == old_lineup and xml_ids() == old_xml
+                 and channel_state()[0] == old_lineup and xmltv_channel_ids(pt) == old_xml
                  and db_rows(config, airing_sql, sample_ids) == old_airings and archive_path.read_bytes() == old_backup
                  and all(http("GET", pt + path)[2] == image for path in artwork))
 
@@ -1435,6 +1502,11 @@ def main():
         admin_name = "harness-admin-" + secrets.token_hex(3)
         admin_password = report.secret(secrets.token_urlsafe(18))
         admin_id = jf.wizard(admin_name, admin_password, remote=bool(network))
+        info = jf.get("/System/Info", jf.admin_token)
+        version = info.get("Version") or info.get("version")
+        report.fact("jellyfinVersion", version)
+        if network:
+            report.check("disposable Jellyfin matches the target release", version in ("12.4", "12.4.0"), version)
         viewer_password = report.secret(secrets.token_urlsafe(18))
         viewer_id, viewer_token = jf.create_viewer("harness-viewer-" + secrets.token_hex(3),
                                                    viewer_password)
@@ -1451,6 +1523,10 @@ def main():
         report.check("Jellyfin scanned generated media with the API key", True, f"{len(items_by_file)} items")
         report.fact("jellyfinStreams", {k: stream_summary(items_by_file[p.name]) for k, p in files.items()})
         report.add("Jellyfin stream details", "info", json.dumps(report.facts["jellyfinStreams"]))
+        if args.image and not args.upgrade and args.account != "none":
+            favorite_id = items_by_file[files["bravo"].name]["Id"]
+            account_id, token = (viewer_id, viewer_token) if args.account == "viewer" else (admin_id, jf.admin_token)
+            jf.post(f"/UserFavoriteItems/{favorite_id}", token, query={"userId": account_id})
         baseline = {"viewer": jf.user_data(viewer_id), "admin": jf.user_data(admin_id)}
 
         if args.upgrade:
@@ -1470,7 +1546,8 @@ def main():
             if args.phase == "stack":
                 stack_phase(report, args, jf, key, admin_id, viewer_id, viewer_token, files, args.seconds, baseline, network)
     except Exception as error:  # noqa: BLE001
-        report.add("harness", "fail", f"{type(error).__name__}: {error}")
+        location = traceback.extract_tb(error.__traceback__)[-1]
+        report.add("harness", "fail", f"{type(error).__name__}: {error} ({Path(location.filename).name}:{location.lineno})")
     finally:
         for process in reversed(args.processes):
             process.stop()
