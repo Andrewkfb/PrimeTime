@@ -17,6 +17,8 @@ services:
       TZ: ${TZ:-America/New_York}
       JELLYFIN_URL: ${JELLYFIN_URL:-}
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      # Keep the original account ID so PrimeTime can inherit its legacy cache.
+      JELLYFIN_USER_ID: ${JELLYFIN_USER_ID:-}
       JELLYFIN_PERSONAL_USER_ID: ${JELLYFIN_PERSONAL_USER_ID-${JELLYFIN_USER_ID:-}}
       PRIMETIME_WEBHOOK_SECRET: ${PRIMETIME_WEBHOOK_SECRET:-}
       PRIMETIME_LIVETV_ADAPTER_URL: ${PRIMETIME_LIVETV_ADAPTER_URL:-http://jellyfin-live-tv:8091}

@@ -42,11 +42,18 @@ PrimeTime loads saved Jellyfin connections from the existing config directory. A
 
 To stop only the tuner, run `docker compose -f docker-compose.ghcr.yml stop jellyfin-live-tv`, then disable its tuner in Jellyfin. `up -d` starts it again.
 
-### Return to an earlier build
+### Upgrading from a standalone container
 
-1. Stop the stack with `docker compose -f docker-compose.ghcr.yml down`. This keeps the config directory and named volume.
-2. Restore the config backup taken before the upgrade. Older builds require the earlier database schema.
-3. Restore the previous Compose file, pin the previous image tag and start it with the same options you recorded before upgrading.
+1. Record the existing image tag, port binding, config mount and private environment settings. The Linux upgrade check uses `ghcr.io/andrewkfb/primetime:sha-445e15e`.
+2. Stop the standalone container. Make a private copy of the **entire** host directory mounted at `/config`, preserving file ownership and permissions. This includes `credentials.json` on installs set up in the browser. A downloaded PrimeTime backup excludes that file.
+3. Set `PRIMETIME_CONFIG_DIR` to the original directory and `PRIMETIME_BIND_IP` to the host's LAN IP. Pin the new `PRIMETIME_TAG`. Keep the saved Jellyfin connection or supply the same `JELLYFIN_URL`, `JELLYFIN_API_KEY` and previous `JELLYFIN_USER_ID` in the private Compose environment. Compose uses that user ID as the default personal-data account. Remove the obsolete playback-token setting.
+4. Run the GHCR install commands above. PrimeTime migrates the database in place. Confirm the existing lineup, then add the HDHomeRun tuner and XMLTV guide to Jellyfin if this is the first tuner install.
+
+### Rollback
+
+1. Run `docker compose -f docker-compose.ghcr.yml down` to stop both services.
+2. Move the upgraded config directory aside. Restore the entire pre-upgrade copy at the original path with its ownership and permissions. The previous image refuses the newer database schema.
+3. Start the previous standalone container with its original tag, config mount, port binding and private environment settings. For an earlier Compose install, restore its Compose file and use its pinned tag. Confirm the Jellyfin connection and lineup, then disable the new tuner and guide in Jellyfin if you added them during the upgrade.
 
 ### Local source build
 
