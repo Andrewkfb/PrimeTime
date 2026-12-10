@@ -777,14 +777,15 @@ def stack_phase(report, args, jf, key, admin_id, viewer_id, viewer_token, files,
         if any(s in text for s in report.secrets) or "api_key=" in text.lower():
             leaks.append(urllib.parse.urlsplit(url).path)
     report.check("public payloads contain no Jellyfin key or user token", not leaks, ", ".join(leaks))
-    now_public = json.loads(payloads[f"/api/now"][1]) if payloads["/api/now"][0] == 200 else {}
-    report.fact("publicNowStreamURL", "present" if (now_public.get("current") or {}).get("streamURL") else "absent")
+    now_public = json.loads(payloads["/api/now"][1]) if payloads["/api/now"][0] == 200 else {}
+    report.check("public now omits media URLs", payloads["/api/now"][0] == 200
+                 and all("streamURL" not in (now_public.get(airing) or {}) for airing in ("current", "next")))
     viewing = json.loads(payloads["/api/setup/jellyfin-live-tv"][1] or b"{}")
     report.check("viewing status: tuner reachable with private source", viewing.get("adapter") == "reachable"
-                 and viewing.get("sourceMode") == "private", json.dumps({k: viewing.get(k) for k in (
-                     "adapter", "tunerCount", "channelCount", "sourceMode", "sourceAccess", "playbackCredential")}))
+                 and viewing.get("sourceAccess") == "available", json.dumps({k: viewing.get(k) for k in (
+                     "adapter", "tunerCount", "channelCount", "sourceAccess")}))
     adapter_status = json.loads(payloads["/source-status"][1] or b"{}")
-    report.check("adapter /source-status", adapter_status == {"sourceMode": "private", "sourceAccess": "available"},
+    report.check("adapter /source-status", adapter_status == {"sourceAccess": "available"},
                  json.dumps(adapter_status))
     lineup = json.loads(payloads["/lineup.json"][1] or b"[]")
     report.check("adapter lineup", [c.get("GuideNumber") for c in lineup] == ["101"], json.dumps(lineup))
@@ -979,7 +980,7 @@ def jellyfin_live_tv(report, args, jf, viewer_id, viewer_token, tuner, pt, chann
 def run_compatibility_script(report, jf, key, user_id, label):
     env = clean_env(JELLYFIN_URL=jf.base, JELLYFIN_API_KEY=key)
     if user_id:
-        env["JELLYFIN_USER_ID"] = user_id
+        env["JELLYFIN_PERSONAL_USER_ID"] = user_id
     result = subprocess.run([sys.executable, "-I", str(ROOT / "Scripts/check-jellyfin.py")], env=env,
                             capture_output=True, text=True, timeout=120)
     output = result.stdout + result.stderr

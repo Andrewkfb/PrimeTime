@@ -21,15 +21,9 @@ import Testing
         INSERT INTO airings (id, channel_id, start, end, item_id, seq_index, in_point, out_point, loop, airing_kind)
         VALUES (1, ?, ?, ?, 100, 0, 12, 34, 1, 'fallback')
         """, channel, now - 10, now + 30)
-    let configuration = try JellyfinConfiguration(url: "http://internal:8096/jellyfin", apiKey: "fixture-key",
-                                                   userID: "fixture-user", playbackToken: "legacy-token",
-                                                   playbackURL: "http://public:8096")
-    let provider = JellyfinClient(configuration: configuration) { _ in
-        HTTPResult(status: 200, data: Data(#"{"Id":"fixture-user","Policy":{"IsAdministrator":false,"EnableMediaPlayback":true}}"#.utf8))
-    }
-    await provider.validatePlaybackCredential()
-    #expect(provider.streamURL(itemID: "tuner-item") != nil)
-    let services = AppServices(provider: provider, db: db, usesPrivateTuner: true)
+    let configuration = try JellyfinConfiguration(url: "http://internal:8096/jellyfin", apiKey: "fixture-key")
+    let provider = JellyfinClient(configuration: configuration)
+    let services = AppServices(provider: provider, db: db)
     let route = "/v1/channels/\(channel)/airings/1/source"
     let privateRouter = makeTunerRouter(services: services, clock: { Date(timeIntervalSince1970: Double(now)) }) { request in
         #expect(request.url?.absoluteString == "http://internal:8096/jellyfin/Videos/tuner-item/stream?static=true")
@@ -78,7 +72,8 @@ import Testing
     }
 
     try await Application(router: makeRouter(services: services)).test(.router) { client in
-        for endpoint in [route, "/api/ondemand", "/api/settings/appletv", "/api/setup", "/api/channels/\(channel)/live/stream"] {
+        for endpoint in [route, "/api/ondemand", "/api/settings/appletv", "/api/setup", "/api/settings/transition-clips", "/api/settings/live",
+                         "/api/channels/\(channel)/live", "/v1/channels/\(channel)/now", "/v1/source-status"] {
             try await client.execute(uri: endpoint, method: .get) { #expect($0.status == .notFound) }
         }
         for endpoint in ["/api/setup/jellyfin/viewer", "/api/setup/tv-connected", "/api/items/100/played", "/api/playback/problems"] {
@@ -88,7 +83,7 @@ import Testing
             try await client.execute(uri: endpoint, method: .get) { response in
                 #expect(response.status == .ok)
                 let body = String(buffer: response.body)
-                #expect(!body.contains("legacy-token") && !body.contains("fixture-key") && !body.contains("sourcePath"))
+                #expect(!body.contains("streamURL") && !body.contains("fixture-key") && !body.contains("sourcePath"))
             }
         }
     }

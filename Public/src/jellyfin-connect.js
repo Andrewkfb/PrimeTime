@@ -1,5 +1,4 @@
-// Shared Jellyfin connection UI: the connect form, the optional personal-data account, the legacy playback user
-// form and the Settings panel.
+// Shared Jellyfin connection UI for setup and the optional personal-data account.
 // Secrets are only ever read from the form, sent once and cleared; they are never stored in the page,
 // the URL, web storage or the console.
 import { api } from "./api.js";
@@ -70,44 +69,12 @@ export function renderConnectForm(container, { url = "", onInput, onDone } = {})
   });
 }
 
-export const viewerUsers = (users) => (users || []).filter((user) => !user.isAdministrator);
-
 export function personalDataSource(info) {
   if (info?.personalDataState === "pending") return "Favorites and watch history will be available after the selected Jellyfin account finishes syncing.";
   if (info?.personalName) return `Favorites and watch history are synced for ${info.personalName}.`;
   if (info?.personalUserId) return "Favorites and watch history are synced for the selected Jellyfin account.";
   if (info?.source === "environment") return "Set JELLYFIN_PERSONAL_USER_ID to sync favorites and watch history.";
   return "Select a Jellyfin account in Settings → Library and Jellyfin to sync favorites and watch history.";
-}
-
-export function renderViewerForm(container, { users, viewerUserId = null, onInput, onDone } = {}) {
-  const choices = viewerUsers(users);
-  const explanation = `<p class="meta">Choose a regular (non-administrator) Jellyfin user for playback.</p>`;
-  if (!choices.length) {
-    container.innerHTML = `${explanation}<p class="meta">Create a regular (non-admin) user in Jellyfin → Dashboard → Users, then reload this page.</p>`;
-    return;
-  }
-  container.innerHTML = `${explanation}<form class="jf-form" novalidate>
-    <label class="field"><span>Playback user</span>
-      <select name="userId">${choices.map((user) => `<option value="${h(user.id)}"${user.id === viewerUserId ? " selected" : ""}>${h(user.name)}</option>`).join("")}</select></label>
-    <label class="field"><span>Password</span>
-      <input name="password" type="password" autocomplete="new-password">
-      <small class="meta">Enter this user's Jellyfin password, or leave it empty if they have none.</small></label>
-    <div><button type="submit" class="btn primary">Save playback user</button></div>
-    <p class="jf-message" role="status" aria-live="polite" data-jf-status></p></form>`;
-  const form = container.querySelector("form"), status = container.querySelector("[data-jf-status]");
-  const field = (name) => form.querySelector(`[name="${name}"]`);
-  form.addEventListener("input", () => onInput?.());
-  form.addEventListener("change", () => onInput?.());
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const body = { userId: field("userId").value, password: field("password").value };
-    field("password").value = "";
-    await run(form, status, {
-      progress: "Saving playback user… PrimeTime is restarting its connection", success: "Playback user saved.", onDone,
-      request: () => api.setViewer(body),
-    });
-  });
 }
 
 function renderPersonalAccountForm(container, users, info, onDone) {
@@ -150,16 +117,11 @@ export async function renderConnectionPanel(el, isDisposed = () => false) {
     <dt>Library access</dt><dd>${{ saved: "Saved API key (no administrator password is stored)", environment: "API key from JELLYFIN_API_KEY" }[info.source] || "Not set"}</dd>
     <dt>Account for favorites and watch history</dt><dd>${info.personalName ? h(info.personalName) : info.personalUserId ? "Configured" : "None"}</dd></dl>
     <p class="meta">${h(personalDataSource(info))}</p>
-    ${environment ? `<p class="meta">This connection is set by the container's environment variables. Restart PrimeTime after changing them.</p>
-    ${info.legacyPlaybackAvailable !== false && info.viewerUserId ? `<p class="meta">Legacy playback user: ${info.viewerName ? h(info.viewerName) : "configured"} through <code>JELLYFIN_USER_ID</code> and <code>JELLYFIN_PLAYBACK_TOKEN</code>. Older tuner builds read media with it.</p>` : ""}` : `
+    ${environment ? `<p class="meta">This connection is set by the container's environment variables. Restart PrimeTime after changing them.</p>` : `
     <div class="field-row">
       <button type="button" class="btn" data-jf-change>${saved ? "Change connection" : "Connect Jellyfin"}</button>
       ${saved ? `<button type="button" class="btn" data-jf-personal-account>Edit personal data account</button><button type="button" class="btn" data-jf-disconnect>Disconnect</button>` : ""}
     </div>
-    ${saved && info.legacyPlaybackAvailable !== false ? `<details class="jf-legacy" data-jf-legacy><summary>Legacy playback user</summary>
-      <p class="meta">Older tuner builds read media with a regular Jellyfin user's sign-in. Setup no longer asks for it.</p>
-      <dl class="facts"><dt>Legacy playback user</dt><dd>${info.viewerName ? h(info.viewerName) : info.viewerUserId ? "Configured" : "Not set"}</dd></dl>
-      <button type="button" class="btn small" data-jf-viewer>${info.viewerUserId ? "Change legacy playback user" : "Choose a legacy playback user"}</button></details>` : ""}
     ${saved ? `<p class="meta">Disconnecting clears the saved Jellyfin credentials. Connect again to resume sync and playback.</p>` : ""}
     <p class="jf-message" role="status" aria-live="polite" data-jf-panel-status></p>
     <div data-jf-slot></div>`}`;
@@ -188,8 +150,6 @@ export async function renderConnectionPanel(el, isDisposed = () => false) {
       say(status, `Couldn't load Jellyfin users. ${error.message} Select ${retryLabel} to retry.`, "error");
     }
   });
-  el.querySelector("[data-jf-viewer]")?.addEventListener("click", () => editAccount("viewer", "the legacy playback user button",
-    (users) => renderViewerForm(slot, { users, viewerUserId: info.viewerUserId, onDone: reload })));
   el.querySelector("[data-jf-personal-account]")?.addEventListener("click", () => editAccount("personal", "Edit personal data account",
     (users) => renderPersonalAccountForm(slot, users, info, reload)));
   const disconnect = el.querySelector("[data-jf-disconnect]");

@@ -14,7 +14,7 @@ async function render(overrides = {}) {
     api: {
       library: async () => ({ configured: defaults.configured, sync: { lastSuccessAt: defaults.synced ? '2026-11-10' : null } }),
       channels: async () => ({ channels: defaults.channel ? [{}] : [] }),
-      jellyfinConnection: async () => ({ source: defaults.source, url: null, apiKeySaved: false, viewerUserId: null, viewerName: null }),
+      jellyfinConnection: async () => ({ source: defaults.source, url: null, apiKeySaved: false }),
       testConnection: async () => ({ ok: defaults.connected }),
     },
   });

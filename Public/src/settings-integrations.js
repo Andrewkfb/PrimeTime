@@ -108,26 +108,13 @@ export function adapterMessage({ adapter, tunerCount, channelCount } = {}) {
   return `Tuner reachable from PrimeTime. ${capacity} ${lineup}`;
 }
 
-// Whether the tuner can read source media from Jellyfin, kept separate from tuner reachability so a source
-// failure is distinguishable from a reachable tuner with an empty lineup. Older servers omit sourceAccess and
-// sourceMode; their legacy playback-user state is summarized without asking for a password.
+// Whether the tuner can read source media from Jellyfin.
 const SOURCE_ACCESS = {
   available: "The tuner can read media from Jellyfin.",
-  missing: "The tuner has no access to Jellyfin media yet. Check the Jellyfin connection in Settings → Library and Jellyfin.",
+  missing: "The scheduled source is missing in Jellyfin. Check the item in Jellyfin, then sync the library again.",
   unavailable: "The tuner couldn't read media from Jellyfin just now. Check that Jellyfin is running, then check again.",
   unchecked: "Media access hasn't been checked yet. Tune a channel in Jellyfin to confirm playback.",
 };
-const SOURCE_MODE = {
-  private: "PrimeTime reads media from Jellyfin on the server with its API key.",
-  legacy: "This server still reads media with the legacy playback user.",
-};
-const LEGACY_CREDENTIAL = {
-  "verified non-admin": "available", missing: "missing", "unverified or unavailable": "unavailable", "not configured": "missing",
-};
-
-export function sourceMessage({ sourceAccess, sourceMode, playbackCredential } = {}) {
-  const access = SOURCE_ACCESS[sourceAccess] ? sourceAccess : LEGACY_CREDENTIAL[playbackCredential];
-  const mode = SOURCE_MODE[sourceMode] || "";
-  if (!access) return mode ? `Media access status is unavailable. ${mode}` : "Media access status is unavailable.";
-  return mode ? `${SOURCE_ACCESS[access]} ${mode}` : SOURCE_ACCESS[access];
+export function sourceMessage({ sourceAccess } = {}) {
+  return Object.hasOwn(SOURCE_ACCESS, sourceAccess) ? SOURCE_ACCESS[sourceAccess] : "Media access status is unavailable.";
 }

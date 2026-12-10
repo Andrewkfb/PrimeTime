@@ -40,7 +40,7 @@ function savedDetail(id, overrides = {}, detailOverrides = {}) {
     id, hasUploadedImage: false, usedBy: [],
     draft: { title: `Saved ${id}`, sortName: null, entries: [{ kind: 'movie', refID: 3 }],
       rule: { match: 'all', rows: [{ field: 'genre', op: 'any', value: ['Comedy'] }, { field: 'watched', op: 'isNot', value: true }] },
-      ruleTypes: ['movie'], sortBy: 'watched', direction: 'reverse', playback: 'order', autoplay: 'next', inMovies: true, imageURL: null, ...overrides },
+      ruleTypes: ['movie'], sortBy: 'watched', direction: 'reverse', playback: 'order', imageURL: null, ...overrides },
     summary: { type: 'movie', countText: '1 movie', imageURL: null },
     items: [], ruleMatches: 0, plays: [], playCount: 0, playSeconds: 0, live: [], fromRule: 0, skipped: 0,
     ...detailOverrides,
@@ -68,7 +68,7 @@ function collectionsUI(details) {
   return { view, find, saves, render: id => renderCollections(view, [String(id)]) };
 }
 
-test('collections no longer show TV-app controls, and an unrelated save keeps saved native values and the retired sort', async () => {
+test('collections no longer show TV-app controls, and an unrelated save keeps the channel order and retired sort', async () => {
   const ui = collectionsUI({ 7: savedDetail(7) });
   ui.render(7);
   await flush();
@@ -95,8 +95,6 @@ test('collections no longer show TV-app controls, and an unrelated save keeps sa
   assert.equal(body.title, 'Renamed');
   assert.equal(body.sortBy, 'watched');
   assert.equal(body.direction, 'reverse');
-  assert.equal(body.autoplay, 'next');
-  assert.equal(body.inMovies, true);
   assert.equal(body.playback, 'order');
   assert.deepEqual(body.rule, savedDetail(7).draft.rule, 'a partial rule is never rewritten by an unrelated save');
 });

@@ -37,8 +37,7 @@ export function renderSettings(view, query = new URLSearchParams()) {
       <a class="btn" href="#/channels?setup=resume">Resume setup</a></section>
     <section class="panel" id="groups-panel"><h2>Channel groups</h2><p class="meta">Loading…</p></section>
     <section class="panel" id="renumber-panel"><h2>Renumber channels</h2>
-      <a class="btn" href="#/channels?action=renumber">Renumber in Channels</a></section>
-    <section class="panel" id="live-panel"><h2>Live creator streaming</h2><p class="meta">Loading…</p></section>`)}
+      <a class="btn" href="#/channels?action=renumber">Renumber in Channels</a></section>`)}
     ${section("settings-integrations", "Integrations", `
     <section class="panel" id="integrations-panel"></section>`)}
     ${section("settings-library", "Library and Jellyfin", `
@@ -69,7 +68,6 @@ export function renderSettings(view, query = new URLSearchParams()) {
   loadBatches();
   renderConnectionPanel(view.querySelector("#jellyfin-panel"), () => state.disposed);
   loadGroups();
-  loadLive();
   loadPlayout();
   renderAppearance();
   if (SETTINGS_TARGETS.includes(query.get("section"))) jumpTo(query.get("section"), false);
@@ -91,54 +89,26 @@ export function renderSettings(view, query = new URLSearchParams()) {
     target.focus({ preventScroll: true });
   }
 
-  async function loadLive() {
-    const el = view.querySelector("#live-panel");
-    try {
-      const settings = await api.liveSettings();
-      if (state.disposed) return;
-      el.innerHTML = `<h2>Live creator streaming</h2>
-        <label><input type="checkbox" role="switch" id="live-enabled" aria-describedby="live-note" ${settings.enabled ? "checked" : ""}> Enable Twitch and YouTube live channels</label>
-        <p class="meta" id="live-note">Experimental and off by default. With live streaming off, channels play their fallback schedules. PrimeTime keeps your saved creator settings. This switch saves immediately.</p>`;
-      const toggle = el.querySelector("#live-enabled");
-      toggle.addEventListener("change", async () => {
-        toggle.disabled = true;
-        try { await api.saveLiveSettings({ enabled: toggle.checked }); toast("Live streaming settings saved"); loadSystem(); }
-        catch (error) { toggle.checked = !toggle.checked; toast(error.message); }
-        finally { toggle.disabled = false; }
-      });
-    } catch (error) { if (!state.disposed) el.innerHTML = `<h2>Live creator streaming</h2><p>${h(error.message)}</p>`; }
-  }
-
   async function loadSystem() {
     const el = view.querySelector("#system-panel"), health = view.querySelector("#health-panel");
     try {
-      const [p, live] = await Promise.all([api.systemStatus(), api.liveSettings().catch(() => null)]);
+      const p = await api.systemStatus();
       if (state.disposed) return;
-      const liveEnabled = !!live?.enabled;
       // Leave the existing health summary in place when the result hasn't changed.
-      const summary = healthHTML(healthItems(p, { liveEnabled }));
+      const summary = healthHTML(healthItems(p));
       if (state.health !== summary) { state.health = summary; health.innerHTML = summary; }
       const run = (r) => r ? `${h(({ ok: "Succeeded", running: "Running", failed: "Failed" })[r.status] || r.status)} · ${formatDateTime(r.finishedAt || r.startedAt)}` : "Not run";
-      // Legacy servers report the password-based playback user; it is no longer part of setup.
-      const credential = p.playbackCredential == null || p.playbackCredential === "missing" ? null
-        : { "verified non-admin": "Verified", "not configured": "Jellyfin not connected" }[p.playbackCredential] || "Couldn't be verified";
-      const liveFacts = `<dt>Streamlink</dt><dd>${h(p.live?.sidecar || "Not configured")}${p.live?.streamlinkVersion ? ` · ${h(p.live.streamlinkVersion)}` : ""}</dd>
-        <dt>Twitch token</dt><dd>${h(p.live?.twitchToken || "Not configured")}</dd>
-        <dt>YouTube quota</dt><dd>${p.live ? `${p.live.youtubeUsed} / ${p.live.youtubeBudget} units · ${h(p.live.youtubeDay)} (Pacific)` : "Not configured"}</dd>`;
       const raw = (r) => r ? h([r.status, r.startedAt, r.finishedAt].filter(Boolean).join(" · ")) : "none";
       el.innerHTML = `<h2>System Status</h2><dl class="facts">
         <dt>Full sync</dt><dd>${run(p.fullSync)}</dd><dt>Webhook sync</dt><dd>${run(p.webhookSync)}</dd>
         <dt>Nightly extension</dt><dd>${p.nightly ? formatDateTime(p.nightly) : "Not run"}</dd>
         <dt>Jellyfin</dt><dd>${h(p.jellyfinVersion || "Unavailable")}</dd>
-        ${credential ? `<dt>Legacy playback user</dt><dd>${h(credential)}</dd>` : ""}
-        ${liveEnabled ? liveFacts : ""}
         <dt>Operation logs</dt><dd>${p.logging === "ok" ? "Recording" : "Unavailable"}</dd></dl>
         <h3>Schedule remaining</h3><ul class="settings-list">${p.channels.map((c) => `<li>${h(c.name)}<span class="spacer"></span><span class="${c.warning ? "badge flagged" : "meta"}">${(c.seconds / 86400).toFixed(1)} days${c.warning ? " · below 2 days" : ""}</span>${c.warning ? `<a class="btn small" href="#/channels/${encodeURIComponent(c.id)}">Open channel</a>` : ""}</li>`).join("") || '<li class="meta">No channels yet.</li>'}</ul>
         <details><summary>Technical details</summary><dl class="facts">
-          ${p.playbackCredential != null ? `<dt>Playback credential</dt><dd>${h(p.playbackCredential)}</dd>` : ""}
           <dt>Full sync (raw)</dt><dd>${raw(p.fullSync)}</dd><dt>Webhook sync (raw)</dt><dd>${raw(p.webhookSync)}</dd>
           <dt>Nightly (raw)</dt><dd>${h(p.nightly || "none")}</dd><dt>Logging</dt><dd>${h(p.logging)}</dd>
-          ${liveEnabled ? "" : `<dt>Live streaming</dt><dd>Off. These experimental services aren't used while it is off.</dd>${liveFacts}`}</dl></details>`;
+        </dl></details>`;
     } catch (error) {
       if (state.disposed) return;
       el.innerHTML = `<h2>System Status</h2><p>${h(error.message)}</p>`;

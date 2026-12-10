@@ -275,6 +275,13 @@ let migrations: [String] = [
     INSERT INTO settings (key, value) VALUES ('retiredRuleCapture', 'pending')
       ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     """,
+    // 12: Retire live creator sources without touching channel identities, entries or airings.
+    """
+    UPDATE channels SET live_url = NULL, live_platform = NULL, live_quality = 'best'
+      WHERE live_url IS NOT NULL OR live_platform IS NOT NULL OR live_quality <> 'best';
+    DELETE FROM settings WHERE key = 'liveEnabled';
+    DROP TABLE IF EXISTS youtube_quota;
+    """,
 ]
 
 extension Database {

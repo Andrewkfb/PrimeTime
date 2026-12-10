@@ -5,7 +5,6 @@ import Foundation
 final class LibraryWriter: @unchecked Sendable {
     let db: Database
     let stamp: String
-    let tunerMedia: Bool
     private(set) var summary = SyncSummary()
     private var localIDs: [String: Int64] = [:]
     private var groupIDs: [String: Int64] = [:]
@@ -16,10 +15,9 @@ final class LibraryWriter: @unchecked Sendable {
         [nil, "mixed", "movies", "tvshows", "homevideos", "musicvideos"].contains(library.kind)
     }
 
-    init(db: Database, stamp: String, tunerMedia: Bool = false) {
+    init(db: Database, stamp: String) {
         self.db = db
         self.stamp = stamp
-        self.tunerMedia = tunerMedia
     }
 
     // MARK: Full and incremental writes
@@ -210,7 +208,7 @@ final class LibraryWriter: @unchecked Sendable {
         let playable = Self.playableKinds.contains(item.kind)
         let problems = playable
             ? Eligibility.problems(path: item.path, container: item.container, streams: item.streams,
-                                   missing: false, faststart: faststart, tunerMedia: tunerMedia, runtimeTicks: item.runtimeTicks)
+                                   missing: false, faststart: faststart, runtimeTicks: item.runtimeTicks)
             : []
         let video = Eligibility.defaultStream("Video", in: item.streams)
         let audio = Eligibility.defaultStream("Audio", in: item.streams)
@@ -342,7 +340,7 @@ final class LibraryWriter: @unchecked Sendable {
         let streams = (try? JSONDecoder().decode([ProviderStream].self, from: Data((row.string("streams") ?? "[]").utf8))) ?? []
         let problems = Eligibility.problems(path: row.string("path"), container: row.string("container"), streams: streams,
                                             missing: row.bool("missing") ?? false, faststart: result.faststart,
-                                            tunerMedia: tunerMedia, runtimeTicks: row.int64("runtime_ticks"))
+                                            runtimeTicks: row.int64("runtime_ticks"))
         let size = row.int64("file_size") ?? result.fileSize
         try db.run("UPDATE items SET faststart = ?, faststart_size = ?, file_size = ?, problems = ? WHERE id = ?",
                    result.faststart, size, size, problems.map(\.rawValue).joined(separator: ","), itemID)

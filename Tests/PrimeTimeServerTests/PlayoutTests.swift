@@ -146,7 +146,7 @@ func itemID(_ db: Database, _ providerID: String) throws -> Int {
     #expect(try db.query("SELECT COUNT(*) AS n FROM airings").first?.int("n") == count)
     var movie = video("m1", "/media/Movies/Heat (1995).mp4", size: Int64(slowFile.count))
     movie.kind = .movie
-    movie.container = "mkv" // now can't direct-play
+    movie.container = "avi" // now fails the tuner format check
     provider.set(libraries: [moviesLibrary, videosLibrary],
                  items: ["lib-movies": [movie], "lib-videos": try await provider.items(in: videosLibrary)])
     await services.sync.runFull(trigger: "test")
@@ -192,7 +192,7 @@ func itemID(_ db: Database, _ providerID: String) throws -> Int {
             #expect(guide.channels.map(\.channel.id) == [channelID, copyID]) // a duplicate keeps the favorite star
             let airings = guide.channels[0].airings
             #expect(airings.first?.title == "Heat")
-            #expect(airings.first?.streamURL == "http://fake/Videos/m1")
+            #expect(!String(buffer: response.body).contains("streamURL"))
             #expect(airings.dropFirst().first?.title == "Lost")
             #expect(airings.dropFirst().first?.subtitle == "S1 E1 · Pilot")
         }
@@ -205,7 +205,7 @@ func itemID(_ db: Database, _ providerID: String) throws -> Int {
             #expect(xml.contains("<title>Heat</title>") && xml.contains("<title>Lost</title>"))
             #expect(xml.contains("<sub-title>S1 E1 · Pilot</sub-title>"))
             #expect(xml.contains("Heat &amp; Lost"))
-            #expect(!xml.contains("http://fake/")) // direct-play URLs never leave through the export
+            #expect(!xml.contains("http://fake/"))
         }
         try await client.execute(uri: "/api/guide.xml?days=8", method: .get) { response in #expect(response.status == .badRequest) }
         try await client.execute(uri: "/api/guide?group=\(groupID)&offset=1&limit=1", method: .get) { response in
@@ -255,19 +255,6 @@ func itemID(_ db: Database, _ providerID: String) throws -> Int {
             #expect(response.status == .ok)
         }
 
-        // Settings: partial updates keep defaults; invalid choices are refused.
-        try await client.execute(uri: "/api/settings/appletv", method: .put, body: ByteBuffer(string: #"{"bannerSeconds":8}"#)) { response in
-            let settings = try decoder.decode(AppleTVSettings.self, from: Data(response.body.readableBytesView))
-            #expect(settings.bannerSeconds == 8 && settings.guideWindowMinutes == 150)
-        }
-        try await client.execute(uri: "/api/settings/appletv", method: .put, body: ByteBuffer(string: #"{"bannerSeconds":4}"#)) { response in
-            #expect(response.status == .badRequest)
-        }
-        try await client.execute(uri: "/api/settings/appletv", method: .get) { response in
-            let settings = try decoder.decode(AppleTVSettings.self, from: Data(response.body.readableBytesView))
-            #expect(settings.bannerSeconds == 8)
-        }
-
         // Preview of an unsaved draft, and the library's "used by".
         try await client.execute(uri: "/api/channels/preview", method: .post,
                                  body: ByteBuffer(string: #"{"orderMode":"custom","entries":[{"kind":"series","refID":\#(series)}]}"#)) { response in
@@ -290,41 +277,5 @@ func itemID(_ db: Database, _ providerID: String) throws -> Int {
             #expect(response.status == .noContent)
         }
         #expect(try db.query("SELECT COUNT(*) AS n FROM airings WHERE channel_id = ?", channelID).first?.int("n") == 0)
-    }
-}
-
-@Test func playbackReports() async throws {
-    let (db, provider, services, _) = try await playoutFixture()
-    let decoder = JSONDecoder()
-    let heat = try itemID(db, "m1")
-
-    try await Application(router: makeRouter(services: services)).test(.router) { client in
-        try await client.execute(uri: "/api/items/\(heat)/played", method: .post) { response in
-            #expect(response.status == .noContent)
-        }
-        #expect(provider.played == ["m1"])
-        let played = try db.query("SELECT played FROM items WHERE id = ?", heat).first?.int("played")
-        #expect(played == 1)
-        try await client.execute(uri: "/api/items/999999/played", method: .post) { response in
-            #expect(response.status == .notFound)
-        }
-
-        let report = #"{"itemID":\#(heat),"channelID":1,"message":"HTTP 404"}"#
-        try await client.execute(uri: "/api/playback/problems", method: .post, body: ByteBuffer(string: report)) { response in
-            let result = try decoder.decode(PlaybackProblemResult.self, from: Data(response.body.readableBytesView))
-            #expect(result.action == "rechecked")
-        }
-        await services.sync.flushChanges()
-        let kept = try db.query("SELECT missing FROM items WHERE id = ?", heat).first?.int("missing")
-        #expect(kept == 0)
-
-        provider.remove("m1")
-        try await client.execute(uri: "/api/playback/problems", method: .post, body: ByteBuffer(string: report)) { response in
-            let result = try decoder.decode(PlaybackProblemResult.self, from: Data(response.body.readableBytesView))
-            #expect(result.action == "removed")
-        }
-        await services.sync.flushChanges()
-        let missing = try db.query("SELECT missing FROM items WHERE id = ?", heat).first?.int("missing")
-        #expect(missing == 1)
     }
 }

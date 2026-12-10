@@ -27,8 +27,13 @@ def iso(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def airing(start=100, end=200, **kwargs):
-    return dict(start=iso(start), end=iso(end), streamURL="http://media/item?api_key=fixture", **kwargs)
+RED_SOURCE = "/v1/channels/7/airings/1/source"
+BLUE_SOURCE = "/v1/channels/7/airings/2/source"
+MISSING_SOURCE = "/v1/channels/7/airings/3/source"
+
+
+def airing(start=100, end=200, source=RED_SOURCE, **kwargs):
+    return dict(start=iso(start), end=iso(end), sourcePath=source, **kwargs)
 
 
 class SelectionTests(unittest.TestCase):
@@ -43,19 +48,13 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(adapter.select_clip({"current": airing(end=113)}, 110).duration, 3)
         self.assertIsNone(adapter.select_clip({"current": airing(end=113)}, 113).url)
 
-    def test_live_and_missing_token(self):
-        self.assertEqual(adapter.select_clip({"current": airing(airingKind="live")}, 110, "http://live/video").url,
-                         "http://live/video")
-        a = airing()
-        del a["streamURL"]
-        self.assertIsNone(adapter.select_clip({"current": a}, 110).url)
+    def test_missing_source_uses_a_short_slate(self):
+        clip = adapter.select_clip({"current": airing(source=None)}, 110)
+        self.assertEqual((clip.url, clip.duration), (None, 5))
 
-    def test_existing_server_now_contract(self):
+    def test_public_now_contract_exposes_no_media_path(self):
         now = json.loads((ROOT / "Tests/Contracts/now.json").read_text())
         self.assertIsNone(adapter.select_clip(now, adapter.epoch(now["current"]["start"]) + 5).url)
-        now["current"]["streamURL"] = "http://fixture/media"
-        clip = adapter.select_clip(now, adapter.epoch(now["current"]["start"]) + 5)
-        self.assertEqual(clip.offset, (now["current"].get("inPoint") or 0) + 5)
 
     def test_invalid_origins(self):
         for value in ("file:///tmp/media", "http://a:secret@server", "http://server\n/x", "http://server/#x"):
@@ -64,20 +63,13 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapter.http_url("http://server/prefix", True)
 
-    def test_hls_credentials_stay_behind_loopback_capabilities(self):
-        registry = adapter.SourceRegistry()
-        registry.base = "http://127.0.0.1:4444"
+    def test_registry_rejects_non_source_paths(self):
+        registry = adapter.SourceRegistry("/unused/source.sock")
         registry.begin("owner")
-        body = b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key?token=private"\nsegment.ts?token=private\n'
-        result = registry.playlist(body, "https://media.example/live/index.m3u8", "owner")
-        self.assertNotIn(b"private", result)
-        self.assertNotIn(b"media.example", result)
-        self.assertEqual(len(registry.entries), 2)
-        self.assertTrue(all(entry[0].startswith("https://media.example/live/") for entry in registry.entries.values()))
-        registry.remove("owner")
+        for path in ("https://media.example/video.mp4", "/api/channels", RED_SOURCE + "?token=test"):
+            with self.assertRaises(adapter.Unavailable):
+                registry.add(path, "owner")
         self.assertEqual(registry.entries, {})
-        with self.assertRaises(adapter.Unavailable):
-            registry.add("http://media.example/late-child.ts", "owner")
 
     def test_packet_framing_and_continuity(self):
         packet = b"\x47\x01\x00\x10" + bytes(184)
@@ -93,38 +85,38 @@ class Fixture(adapter.QuietHandler):
         state = self.server.state
         if self.path == "/api/channels":
             self.reply(200, {"channels": [{"id": 7, "number": 12, "name": 'Test "TV"'}]})
-        elif self.path.startswith("/api/now?id="):
-            if self.path != "/api/now?id=7":
-                self.reply(404, {})
-                return
+        elif self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", state["base"] + "/redirect-target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/redirect-target":
+            state["followed_redirect"] = True
+            self.reply(200, {})
+        else:
+            self.reply(404, {})
+
+
+class ScheduledSourceFixture(adapter.QuietHandler):
+    def do_GET(self):
+        state = self.server.state
+        files = {RED_SOURCE: "red.mp4", BLUE_SOURCE: "blue.mp4"}
+        if self.path == "/v1/channels/7/now":
             state["reads"] += 1
             elapsed = time.time() - state["start"]
             # Short boundaries exercise red media -> off-air -> blue silent media.
             if elapsed < 3:
                 current = airing(state["start"], state["start"] + 3)
-                current["streamURL"] = state["base"] + "/red.mp4?api_key=fixture-secret"
             elif elapsed < 4:
-                current = airing(state["start"] + 3, state["start"] + 4, airingKind="offAir")
+                current = airing(state["start"] + 3, state["start"] + 4, source=None, airingKind="offAir")
             else:
-                current = airing(state["start"] + 4, state["start"] + 60, inPoint=1, outPoint=5, loop=True)
-                current["streamURL"] = state["base"] + "/blue.mp4?api_key=fixture-secret"
-            self.reply(200, {"channel": {"id": 7}, "current": current})
-        elif self.path.startswith(("/red.mp4?", "/blue.mp4?")):
+                current = airing(state["start"] + 4, state["start"] + 60, source=BLUE_SOURCE, inPoint=1, outPoint=5, loop=True)
+            self.reply(200, {"current": current})
+        elif self.path == "/v1/source-status":
+            self.reply(200, {"sourceAccess": "available"})
+        elif self.path in files:
             state["media_reads"] += 1
-            self.media((state["directory"] / self.path.split("?")[0][1:]).read_bytes())
-        elif self.path == "/redirect?api_key=fixture-secret":
-            self.send_response(302)
-            self.send_header("Location", state["base"] + "/stolen")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-        elif self.path == "/stolen":
-            state["stolen"] = True
-            self.reply(200, {})
-        elif self.path == "/live/index.m3u8":
-            self.reply(200, b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key?secret=fixture"\nsegment.ts?secret=fixture\n',
-                       "application/vnd.apple.mpegurl")
-        elif self.path == "/live/segment.ts?secret=fixture":
-            self.reply(200, b"fixture-media", "video/mp2t")
+            self.media((state["directory"] / files[self.path]).read_bytes())
         else:
             self.reply(404, {})
 
@@ -146,7 +138,7 @@ class Fixture(adapter.QuietHandler):
             self.wfile.write(data[start:end + 1])
 
 
-class PrivateSourceFixture(Fixture):
+class PrivateSourceFixture(ScheduledSourceFixture):
     source_path = "/v1/channels/7/airings/9/source"
 
     def do_GET(self):
@@ -167,16 +159,20 @@ class HTTPTests(unittest.TestCase):
         self.fixture.state = {"base": f"http://127.0.0.1:{self.fixture.server_port}", "reads": 0,
                               "media_reads": 0, "start": time.time(), "directory": Path(self.temp.name)}
         threading.Thread(target=self.fixture.serve_forever, daemon=True).start()
+        socket_path = str(Path(self.temp.name) / "source.sock")
+        self.source = socketserver.ThreadingUnixStreamServer(socket_path, ScheduledSourceFixture)
+        self.source.state = self.fixture.state
+        threading.Thread(target=self.source.serve_forever, daemon=True).start()
         self.server = adapter.Server(("127.0.0.1", 0), adapter.Handler)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.app = adapter.Adapter(adapter.Config(self.fixture.state["base"], self.base,
-                                                  self.fixture.state["base"] + "/api/guide.xml"))
+                                                  self.fixture.state["base"] + "/api/guide.xml", tuner_socket=socket_path))
         self.server.adapter = self.app
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self):
         self.app.close()
-        for server in (self.server, self.fixture):
+        for server in (self.server, self.source, self.fixture):
             server.shutdown()
             server.server_close()
         self.temp.cleanup()
@@ -199,7 +195,7 @@ class HTTPTests(unittest.TestCase):
             self.get("/stream/99.ts")
         self.assertEqual(error.exception.code, 404)
 
-    def test_tuner_limit_and_redirect_refusal(self):
+    def test_tuner_limit_and_configured_origin_redirect_refusal(self):
         self.app.slots.acquire()
         try:
             with self.assertRaises(HTTPError) as error:
@@ -208,36 +204,24 @@ class HTTPTests(unittest.TestCase):
         finally:
             self.app.slots.release()
         with self.assertRaises(HTTPError):
-            adapter.open_url(self.fixture.state["base"] + "/redirect?api_key=fixture-secret")
-        self.assertFalse(self.fixture.state.get("stolen", False))
+            adapter.open_url(self.fixture.state["base"] + "/redirect")
+        self.assertFalse(self.fixture.state.get("followed_redirect", False))
 
-    def test_hls_proxy_and_closed_capabilities(self):
-        self.app.registry.begin("hls-test")
-        source = self.app.registry.add(self.fixture.state["base"] + "/live/index.m3u8", "hls-test")
-        with urlopen(source) as response:
-            playlist = response.read().decode()
-        self.assertNotIn("secret", playlist)
-        segment = playlist.splitlines()[-1]
-        with urlopen(segment) as response:
-            self.assertEqual(response.read(), b"fixture-media")
-        self.app.registry.remove("hls-test")
+    def test_source_status_and_closed_capability(self):
+        self.assertEqual(json.loads(self.get("/source-status")), {"sourceAccess": "available"})
+        self.app.registry.begin("clip")
+        source = self.app.registry.add(RED_SOURCE, "clip")
+        self.app.registry.remove("clip")
         with self.assertRaises(HTTPError) as error:
-            urlopen(segment)
+            urlopen(source)
         self.assertEqual(error.exception.code, 404)
+        self.assertEqual(self.fixture.state["media_reads"], 0)
 
     def test_shutdown_terminates_children(self):
         with self.app.process([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
             self.app.close()
             self.assertIsNotNone(process.poll())
         self.assertEqual(self.app.processes, set())
-
-    def test_live_resolver_failure_does_not_end_channel(self):
-        current = airing(time.time() - 1, time.time() + 60, airingKind="live")
-        self.app.api.now = lambda _: {"current": current}
-        self.app.api.get = lambda _: (_ for _ in ()).throw(HTTPError("http://fixture", 404, "gone", {}, None))
-        clip = self.app.clip(7)
-        self.assertIsNone(clip.url)
-        self.assertEqual(clip.duration, 5)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_failed_media_recovers_to_slate_and_retries(self):
@@ -247,7 +231,7 @@ class HTTPTests(unittest.TestCase):
         def clip(_):
             calls.append(True)
             if len(calls) == 1:
-                return adapter.Clip(self.fixture.state["base"] + "/missing.mp4", 0, 5)
+                return adapter.Clip(MISSING_SOURCE, 0, 5)
             return adapter.Clip(None, 0, 1)
         self.app.clip = clip
         client, peer = socket.socketpair()

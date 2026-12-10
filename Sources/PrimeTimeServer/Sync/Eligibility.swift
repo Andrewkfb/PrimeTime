@@ -1,14 +1,14 @@
 import Foundation
 
-/// Why an item can't direct-play on Apple TV (or, for `faststart`, why it is slow to start).
+/// Media problems that affect tuning and scheduling.
 enum MediaProblem: String, Codable, Sendable, CaseIterable, Comparable {
-    /// Not an MP4/M4V file.
+    /// Unsupported container, such as a file outside MP4, M4V and MKV.
     case container
     /// Video isn't H.264 or HEVC, or there's no video stream.
     case video
-    /// HEVC tagged hev1; Apple players need hvc1.
+    /// Retained for cached assessments until the next library sync.
     case videoTag
-    /// The default audio track isn't AAC, AC3 or EAC3.
+    /// The first audio track uses an unsupported codec.
     case audio
     /// The provider no longer has the file.
     case missing
@@ -40,8 +40,7 @@ enum MediaProblem: String, Codable, Sendable, CaseIterable, Comparable {
 enum Eligibility {
     static let extensions: Set<String> = ["mp4", "m4v"]
     static let videoCodecs: Set<String> = ["h264", "hevc"]
-    static let audioCodecs: Set<String> = ["aac", "ac3", "eac3"]
-    private static let tunerAudioCodecs: Set<String> = audioCodecs.union(["dts", "opus", "flac", "mp3", "vorbis"])
+    static let audioCodecs: Set<String> = ["aac", "ac3", "eac3", "dts", "opus", "flac", "mp3", "vorbis"]
 
     static func mp4Path(_ path: String?) -> Bool {
         extensions.contains(((path ?? "") as NSString).pathExtension.lowercased())
@@ -54,27 +53,21 @@ enum Eligibility {
 
     /// Problems found from the file name and stream info. `faststart` is the probe's result, if known.
     static func problems(path: String?, container: String?, streams: [ProviderStream], missing: Bool,
-                         faststart: Bool?, tunerMedia: Bool = false, runtimeTicks: Int64? = nil) -> [MediaProblem] {
+                         faststart: Bool?, runtimeTicks: Int64? = nil) -> [MediaProblem] {
         var problems: [MediaProblem] = []
         let ext = ((path ?? "") as NSString).pathExtension.lowercased()
         let containerOK = container.map { c in ["mp4", "m4v", "mov"].contains { c.lowercased().contains($0) } } ?? true
-        let matroska = tunerMedia && ext == "mkv" && (container.map { ["mkv", "matroska"].contains($0.lowercased()) } ?? true)
+        let matroska = ext == "mkv" && (container.map { ["mkv", "matroska"].contains($0.lowercased()) } ?? true)
         if !matroska && (!extensions.contains(ext) || !containerOK) { problems.append(.container) }
-        let video = tunerMedia ? streams.first { $0.type == "Video" } : defaultStream("Video", in: streams)
-        if let video, let codec = video.codec?.lowercased(),
-           videoCodecs.contains(codec) {
-            if !tunerMedia && codec == "hevc" && video.codecTag?.lowercased() == "hev1" { problems.append(.videoTag) }
-        } else {
-            problems.append(.video)
-        }
-        let audio = tunerMedia ? streams.first { $0.type == "Audio" } : defaultStream("Audio", in: streams)
-        let supportedAudio = tunerMedia ? tunerAudioCodecs : audioCodecs
-        if let audio, !supportedAudio.contains(audio.codec?.lowercased() ?? "") {
+        let video = streams.first { $0.type == "Video" }
+        if !videoCodecs.contains(video?.codec?.lowercased() ?? "") { problems.append(.video) }
+        let audio = streams.first { $0.type == "Audio" }
+        if let audio, !audioCodecs.contains(audio.codec?.lowercased() ?? "") {
             problems.append(.audio)
         }
         if missing { problems.append(.missing) }
-        if faststart == false && (!tunerMedia || extensions.contains(ext)) { problems.append(.faststart) }
-        if tunerMedia && (runtimeTicks ?? 0) < 10_000_000 { problems.append(.runtime) }
+        if faststart == false && extensions.contains(ext) { problems.append(.faststart) }
+        if (runtimeTicks ?? 0) < 10_000_000 { problems.append(.runtime) }
         return problems
     }
 

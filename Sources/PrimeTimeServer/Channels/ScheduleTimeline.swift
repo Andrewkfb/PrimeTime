@@ -66,7 +66,7 @@ extension PlayoutService {
                                   date: start == today && request.id == nil ? nil : start, count: limit + 1)
             .filter { Double($0.start) < end.timeIntervalSince1970 && Double($0.end) > start.timeIntervalSince1970 }
         let drafts = Array(preview.prefix(limit))
-        let airings = try GuideQueries(db: db, provider: nil).previewAirings(drafts, channelID: request.id ?? 0)
+        let airings = try GuideQueries(db: db).previewAirings(drafts, channelID: request.id ?? 0)
         let blocks = zip(drafts, airings).map { draft, airing in
             ScheduleTimeline.Block(start: airing.start, end: airing.end, title: airing.title,
                 subtitle: airing.subtitle, kind: draft.airingKind, itemID: airing.itemID,

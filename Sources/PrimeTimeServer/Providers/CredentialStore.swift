@@ -11,19 +11,41 @@ import Darwin
 /// never in SQLite and never in backups.
 struct SavedCredentials: Codable, Sendable, Equatable {
     struct PersonalAccount: Codable, Sendable, Equatable {
-        /// Nil explicitly disables personal data. An absent PersonalAccount inherits the legacy viewer.
+        /// Nil explicitly disables personal data. An absent selection in files from earlier versions inherits the old user ID.
         var userID: String?
         var name: String?
     }
 
     var url: String
     var apiKey: String
-    /// The non-admin viewer PrimeTime reads watch state for, and that user's playback session token.
-    var userID: String?
-    var playbackToken: String?
-    /// Display name of the viewer, so the admin page doesn't need to ask Jellyfin.
-    var viewerName: String?
-    var personalAccount: PersonalAccount? = nil
+    var personalAccount: PersonalAccount?
+    private var previousUserID: String? = nil
+
+    private enum CodingKeys: String, CodingKey { case url, apiKey, personalAccount }
+    private enum PreviousKeys: String, CodingKey { case userID, viewerName }
+
+    init(url: String, apiKey: String, personalAccount: PersonalAccount? = nil) {
+        self.url = url
+        self.apiKey = apiKey
+        self.personalAccount = personalAccount
+    }
+
+    init(from decoder: any Decoder) throws {
+        let current = try decoder.container(keyedBy: CodingKeys.self)
+        url = try current.decode(String.self, forKey: .url)
+        apiKey = try current.decode(String.self, forKey: .apiKey)
+        personalAccount = try current.decodeIfPresent(PersonalAccount.self, forKey: .personalAccount)
+
+        let previous = try decoder.container(keyedBy: PreviousKeys.self)
+        previousUserID = try previous.decodeIfPresent(String.self, forKey: .userID)
+        if personalAccount == nil, let previousUserID {
+            personalAccount = .init(userID: previousUserID, name: try previous.decodeIfPresent(String.self, forKey: .viewerName))
+        }
+    }
+
+    func configuration() throws -> JellyfinConfiguration {
+        try JellyfinConfiguration(url: url, apiKey: apiKey, personalAccount: personalAccount, previousUserID: previousUserID)
+    }
 }
 
 /// Reads and writes `credentials.json` (mode 0600, replaced atomically). All access is serialized, so a

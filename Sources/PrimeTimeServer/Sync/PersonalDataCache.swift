@@ -23,8 +23,8 @@ struct PersonalDataCache {
             if let scope, saved == "ready\n" + scope || saved == "pending\n" + scope { return }
             if scope == nil, saved == "none" { return }
 
-            // The inherited viewer on the first restart still owns the old cache.
-            if saved == nil, let scope, let id, let viewer = configuration?.userID, sameJellyfinID(id, viewer) {
+            // An inherited account on the first restart still owns the old cache.
+            if saved == nil, let scope, configuration?.inheritsPersonalData == true {
                 try set("ready\n" + scope)
                 return
             }
@@ -44,13 +44,6 @@ struct PersonalDataCache {
         if let saved = try value(), saved.hasPrefix("pending\n") {
             try set("ready\n" + saved.dropFirst("pending\n".count))
         }
-    }
-
-    func containsViewerData(for provider: any LibraryProvider) throws -> Bool {
-        guard let jellyfin = provider as? JellyfinClient else { return true }
-        guard let viewer = jellyfin.configuration.userID, let account = jellyfin.configuration.personalUserID,
-              sameJellyfinID(viewer, account) else { return false }
-        return try state() == .ready
     }
 
     private func value() throws -> String? {

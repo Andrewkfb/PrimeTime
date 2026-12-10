@@ -119,18 +119,11 @@ protocol LibraryProvider: Sendable {
     func mirrorCollection(marker: String, remoteID: String?, title: String, itemIDs: [String]) async throws -> String
     /// The backing Jellyfin folders for PrimeTime's path-derived video groups.
     func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder]
-    /// The direct-play URL for an item, with the credential in the query for clients that
-    /// can't send headers (AVPlayer, Media3).
-    func streamURL(itemID: String) -> URL?
     /// Reads `range` bytes of the item's file through the direct-play endpoint.
     func readBytes(itemID: String, range: ClosedRange<Int64>) async throws -> RangeRead
     func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)?
     /// A link that opens the item in the provider's own UI, for metadata editing.
     func webURL(itemID: String) -> URL
-    /// Marks the item played for the provider's user (watched reporting from the TV clients).
-    func markPlayed(itemID: String) async throws
-    func setFavorite(itemID: String, favorite: Bool) async throws
-    func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws
     /// Changes an item's genres, tags, studios or content rating in the provider (Batch Edit).
     func editItemRecorded(itemID: String, edits: [MetadataEdit], expected: MetadataValues?,
                           record: @Sendable (MetadataValues, MetadataValues) throws -> Void) async throws

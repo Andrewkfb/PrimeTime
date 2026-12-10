@@ -1,10 +1,9 @@
-// Regenerates every platform icon from the masters in Branding/source.
-// Usage (from the repo root): swift Scripts/generate-icons.swift
+// Regenerates the web admin icons (Public/favicon.png, Public/apple-touch-icon.png) from the master in
+// Branding/source. Usage (from the repo root): swift Scripts/generate-icons.swift
 //
-// The masters carry their own rounded corners and a transparent margin. tvOS image-stack back layers,
-// the Android TV banner, Google Play listing art and the apple-touch-icon must be opaque, so those are
-// cropped to the artwork and composited over the artwork's own corner colours. Platforms apply their own
-// corner masks on top.
+// The master carries its own rounded corners and a transparent margin. The apple-touch-icon must be opaque,
+// so it is cropped to the artwork and composited over the artwork's own corner colours. iOS applies its own
+// corner mask on top.
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -114,36 +113,8 @@ func padded(_ bitmap: Bitmap, _ size: Int, fill: CGFloat, _ path: String) {
     write(ctx, path)
 }
 
-func clear(_ w: Int, _ h: Int, _ path: String) { write(context(w, h, opaque: false), path) }
-
 let square = Bitmap("app-icon-1024.png")
-let tvIcon = Bitmap("tv-icon-1280x768.png")
-let tvBanner = Bitmap("tv-banner-1280x720.png")
-
-print("tvOS")
-let brand = "Apps/PrimeTimeTV/PrimeTimeTV/Assets.xcassets/App Icon & Top Shelf Image.brandassets"
-for (stack, sizes) in [("App Icon.imagestack", [(1, 400, 240), (2, 800, 480)]),
-                       ("App Icon - App Store.imagestack", [(1, 1280, 768)])] {
-    for (scale, w, h) in sizes {
-        flattened(tvIcon, w, h, "\(brand)/\(stack)/Back.imagestacklayer/Content.imageset/back@\(scale)x.png")
-        // Flat artwork for now: the front layer is empty until layered art exists.
-        clear(w, h, "\(brand)/\(stack)/Front.imagestacklayer/Content.imageset/front@\(scale)x.png")
-    }
-}
-
-print("Android TV")
-let res = "Apps/PrimeTimeAndroid/app/src/main/res"
-for (density, size) in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)] {
-    padded(square, size, fill: 0.92, "\(res)/mipmap-\(density)/ic_launcher.png")
-}
-for (density, scale) in [("mdpi", 1.0), ("hdpi", 1.5), ("xhdpi", 2.0), ("xxhdpi", 3.0)] {
-    flattened(tvBanner, Int(320 * scale), Int(180 * scale), "\(res)/drawable-\(density)/banner.png")
-}
 
 print("Web")
 padded(square, 64, fill: 1, "Public/favicon.png")
 flattened(square, 180, 180, "Public/apple-touch-icon.png")
-
-print("Store listings")
-flattened(square, 512, 512, "Branding/store/google-play-icon-512.png")
-flattened(tvBanner, 1280, 720, "Branding/store/google-play-tv-banner-1280x720.png")

@@ -28,15 +28,12 @@ struct CollectionDraft: Codable, Sendable, Equatable {
     var direction: String = "forward"
     /// order (Play in order) or browse
     var playback: String = "browse"
-    /// default, next, prompt or off
-    var autoplay: String = "default"
-    var inMovies: Bool = false
     var imageURL: String?
     /// Attached when the saved collection uses a retired filter or sort; never encoded.
     var legacy: LegacyResult?
 
     enum CodingKeys: String, CodingKey {
-        case title, sortName, entries, rule, ruleTypes, sortBy, direction, playback, autoplay, inMovies, imageURL
+        case title, sortName, entries, rule, ruleTypes, sortBy, direction, playback, imageURL
     }
 
     init(title: String) { self.title = title }
@@ -59,8 +56,6 @@ struct CollectionDraft: Codable, Sendable, Equatable {
         sortBy = try c.decodeIfPresent(CollectionSort.self, forKey: .sortBy) ?? .custom
         direction = try c.decodeIfPresent(String.self, forKey: .direction) ?? "forward"
         playback = try c.decodeIfPresent(String.self, forKey: .playback) ?? "browse"
-        autoplay = try c.decodeIfPresent(String.self, forKey: .autoplay) ?? "default"
-        inMovies = try c.decodeIfPresent(Bool.self, forKey: .inMovies) ?? false
         imageURL = try c.decodeIfPresent(String.self, forKey: .imageURL)
     }
 }
@@ -166,8 +161,6 @@ struct CollectionStore {
         draft.sortBy = CollectionSort(rawValue: row.string("sort_by") ?? "") ?? .custom
         draft.direction = row.string("direction") ?? "forward"
         draft.playback = row.string("playback") ?? "browse"
-        draft.autoplay = row.string("autoplay") ?? "default"
-        draft.inMovies = row.bool("in_movies") ?? false
         draft.imageURL = row.string("image_url")
         draft.entries = try db.query("SELECT kind, ref_id FROM collection_entries WHERE collection_id = ? ORDER BY position", id).compactMap {
             guard let kind = EntryKind(rawValue: $0.string("kind") ?? "") else { return nil }
@@ -539,9 +532,8 @@ struct CollectionStore {
         }
         draft.sortName = draft.sortName?.trimmingCharacters(in: .whitespacesAndNewlines)
         if draft.sortName?.isEmpty == true { draft.sortName = nil }
-        guard ["forward", "reverse"].contains(draft.direction), ["order", "browse"].contains(draft.playback),
-              ["default", "next", "prompt", "off"].contains(draft.autoplay) else {
-            throw ChannelValidationError(description: "Unknown order, playback or Auto Play choice.")
+        guard ["forward", "reverse"].contains(draft.direction), ["order", "browse"].contains(draft.playback) else {
+            throw ChannelValidationError(description: "Unknown collection order or playback choice.")
         }
         guard draft.entries.allSatisfy({ [.movie, .series, .episode, .video, .videoGroup].contains($0.kind) }) else {
             throw ChannelValidationError(description: "Collections hold movies, shows, episodes, videos and video groups.")
@@ -595,9 +587,9 @@ struct CollectionStore {
         let types = String(decoding: try encoder.encode(draft.ruleTypes), as: UTF8.self)
         try db.run("""
             UPDATE collections SET title = ?, sort_name = ?, rule = ?, rule_types = ?, sort_by = ?, direction = ?, playback = ?,
-              autoplay = ?, in_movies = ?, image_url = ?, updated_at = ? WHERE id = ?
-            """, draft.title, draft.sortName, rule, types, draft.sortBy.rawValue, draft.direction, draft.playback, draft.autoplay,
-            draft.inMovies, draft.imageURL, now, id)
+              image_url = ?, updated_at = ? WHERE id = ?
+            """, draft.title, draft.sortName, rule, types, draft.sortBy.rawValue, draft.direction, draft.playback,
+            draft.imageURL, now, id)
         try db.run("DELETE FROM collection_entries WHERE collection_id = ?", id)
         for (position, entry) in draft.entries.enumerated() {
             try db.run("INSERT INTO collection_entries (collection_id, position, kind, ref_id) VALUES (?, ?, ?, ?)",

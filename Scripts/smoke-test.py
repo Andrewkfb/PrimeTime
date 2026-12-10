@@ -34,8 +34,7 @@ def server(binary, jellyfin=None, tuner_socket=None):
     env.update(PRIMETIME_HOST="127.0.0.1", PRIMETIME_PORT=str(port), PRIMETIME_CONFIG_DIR=config_dir)
     if jellyfin:
         env.update(JELLYFIN_URL=jellyfin, JELLYFIN_API_KEY="fixture-key")
-    if tuner_socket:
-        env["PRIMETIME_TUNER_SOCKET"] = tuner_socket
+    env["PRIMETIME_TUNER_SOCKET"] = tuner_socket or str(Path(config_dir) / "source.sock")
     with subprocess.Popen([binary], env=env, cwd=config_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
         try:
             base = f"http://127.0.0.1:{port}"
@@ -168,6 +167,12 @@ def tuner_smoke(binary, upstream):
                 time.sleep(0.05)
             else:
                 raise AssertionError("Tuner socket never became ready")
+            for private_path in ("/v1/channels/1/now", "/v1/source-status"):
+                assert get(base + private_path)[0] == 404
+            for public_path in ("/api/now?id=1", "/api/guide", "/api/guide.xml"):
+                status, body = get(base + public_path)
+                assert status == 200
+                assert all(field not in body for field in (b"streamURL", b"sourcePath", b"fixture-key"))
             status, _, body = request("/v1/channels/1/now")
             source_path = json.loads(body)["current"]["sourcePath"]
             assert status == 200 and get(base + source_path)[0] == 404

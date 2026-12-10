@@ -7,39 +7,27 @@ import { Element, load, plain } from './fixture.mjs';
 
 const healthy = {
   fullSync: { status: 'ok', startedAt: '2026-11-17T09:00:00Z', finishedAt: '2026-11-17T09:01:00Z' },
-  webhookSync: null, nightly: '2026-11-17T03:00:00Z', jellyfinVersion: '10.11.0', playbackCredential: 'verified non-admin',
-  logging: 'ok', live: { sidecar: 'unavailable', twitchToken: 'not configured', youtubeUsed: 0, youtubeBudget: 9000, youtubeDay: '2026-11-17' },
+  webhookSync: null, nightly: '2026-11-17T03:00:00Z', jellyfinVersion: '10.11.0', jellyfinConfigured: true,
+  logging: 'ok',
   channels: [{ id: 1, name: 'Sitcoms', seconds: 5 * 86400, warning: false }],
 };
 const health = load(['settings-health.js'], { formatDateTime: iso => `at ${iso}` }, '({ healthItems, healthHTML, SETTINGS_TARGETS })');
-const items = (overrides, options) => plain(health.healthItems({ ...healthy, ...overrides }, options));
+const items = (overrides) => plain(health.healthItems({ ...healthy, ...overrides }));
 
-test('a healthy server reports nothing to fix, and disabled live streaming hides its service problems', () => {
+test('a healthy server reports nothing to fix', () => {
   assert.deepEqual(items({}), []);
   assert.match(health.healthHTML([]), /Everything looks good/);
-  const live = items({}, { liveEnabled: true });
-  assert.equal(live.length, 1);
-  assert.equal(live[0].action.jump, 'live-panel');
 });
 
-test('health never asks for a playback user; an unconfigured connection and a failing legacy user still link to a fix', () => {
-  assert.deepEqual(items({ playbackCredential: 'missing' }), [], 'no playback user is needed to finish setup');
-  assert.deepEqual(items({ playbackCredential: undefined }), [], 'servers without the legacy field stay healthy');
-  const [unconfigured] = items({ playbackCredential: 'not configured' });
+test('health distinguishes an unconfigured connection from an unreachable Jellyfin server', () => {
+  const [unconfigured] = items({ jellyfinConfigured: false, jellyfinVersion: null });
   assert.equal(unconfigured.level, 'problem');
-  assert.equal(unconfigured.action.jump, 'jellyfin-panel');
   assert.equal(unconfigured.action.href, '#/settings?section=jellyfin-panel');
-  const [legacy] = items({ playbackCredential: 'unverified or unavailable' });
-  assert.equal(legacy.level, 'warning');
-  assert.match(legacy.title, /legacy playback user/);
-  assert.equal(legacy.action.jump, 'integrations-panel');
-  for (const item of [unconfigured, legacy]) assert.ok(health.SETTINGS_TARGETS.includes(item.action.jump));
-  for (const credential of ['missing', 'unverified or unavailable', 'not configured']) {
-    assert.doesNotMatch(JSON.stringify(items({ playbackCredential: credential })), /Choose a playback user|password/i);
-  }
-  assert.equal(items({ jellyfinVersion: null }).at(0).action.jump, 'jellyfin-panel');
-  assert.match(health.healthHTML([]), /Jellyfin is connected/);
-  assert.doesNotMatch(health.healthHTML([]), /playback user/i);
+  assert.ok(health.SETTINGS_TARGETS.includes(unconfigured.action.jump));
+  const [unreachable] = items({ jellyfinVersion: null });
+  assert.equal(unreachable.level, 'warning');
+  assert.match(unreachable.title, /Jellyfin didn't respond/);
+  assert.equal(unreachable.action.jump, 'jellyfin-panel');
 });
 
 test('sync failures link to Library sync and low horizons link to each channel', () => {
@@ -66,7 +54,7 @@ test('sync failures link to Library sync and low horizons link to each channel',
 });
 
 test('problems are listed before warnings', () => {
-  const list = items({ logging: 'unavailable', playbackCredential: 'not configured' });
+  const list = items({ logging: 'unavailable', jellyfinConfigured: false });
   assert.deepEqual(list.map(i => i.level), ['problem', 'warning']);
 });
 
@@ -92,7 +80,7 @@ test('Integrations shows XMLTV alongside separate Jellyfin setup and playback ch
 
 test('Watch in Jellyfin reports observed service state and keeps playback a separate step', async () => {
   let status = { adapter: 'reachable', tunerCount: 2, channelCount: 1, tunerURL: 'http://tuner:8091',
-    sourceAccess: 'available', sourceMode: 'private' };
+    sourceAccess: 'available' };
   const { renderIntegrations } = load(['settings-integrations.js'], {
     api: { jellyfinViewing: async () => status },
   }, '({ renderIntegrations })');
@@ -100,7 +88,7 @@ test('Watch in Jellyfin reports observed service state and keeps playback a sepa
   renderIntegrations(el, { origin: 'http://nas:8090', hostname: 'nas' }, { showViewing: true });
   await new Promise(resolve => setImmediate(resolve));
   assert.match(el.querySelector('[data-tuner-status]').textContent, /Tuner reachable from PrimeTime.*2 concurrent streams.*lists 1 channel/);
-  assert.match(el.querySelector('[data-source-status]').textContent, /can read media from Jellyfin.*on the server with its API key/);
+  assert.match(el.querySelector('[data-source-status]').textContent, /can read media from Jellyfin/);
   assert.equal(el.querySelector('[data-copy-source="tuner"]').value, 'http://tuner:8091');
   assert.equal(el.querySelector('[data-copy-source="m3u"]').value, 'http://tuner:8091/channels.m3u');
   assert.match(el.all, /Check playback.*Watch until the next program begins/);
@@ -109,10 +97,10 @@ test('Watch in Jellyfin reports observed service state and keeps playback a sepa
   assert.equal(el.querySelector('[data-playback-confirmed]').textContent, 'You confirmed playback in Jellyfin.');
   assert.match(el.all, /Do this later/);
 
-  status = { adapter: 'unreachable', sourceAccess: 'unavailable', sourceMode: 'legacy' };
+  status = { adapter: 'unreachable', sourceAccess: 'unavailable' };
   await el.querySelector('[data-check-viewing]').fire('click');
   assert.match(el.querySelector('[data-tuner-status]').textContent, /couldn't reach the tuner/);
-  assert.match(el.querySelector('[data-source-status]').textContent, /couldn't read media from Jellyfin.*legacy playback user/);
+  assert.match(el.querySelector('[data-source-status]').textContent, /couldn't read media from Jellyfin/);
   assert.equal(el.querySelector('[data-copy-source="tuner"]').value, 'http://nas:8091');
 
   // A reachable tuner with an empty lineup is distinct from a source failure.
@@ -129,26 +117,14 @@ test('Watch in Jellyfin reports observed service state and keeps playback a sepa
   assert.equal(down.querySelector('[data-source-status]').textContent, 'Media access status is unavailable.');
 });
 
-test('source access covers every state and older servers without the new health fields', () => {
+test('source access covers every source state and a missing status', () => {
   const { sourceMessage, adapterMessage } = integrations;
-  assert.match(sourceMessage({ sourceAccess: 'available', sourceMode: 'private' }), /^The tuner can read media/);
-  assert.match(sourceMessage({ sourceAccess: 'missing' }), /no access to Jellyfin media yet/);
+  assert.match(sourceMessage({ sourceAccess: 'available' }), /^The tuner can read media/);
+  assert.match(sourceMessage({ sourceAccess: 'missing' }), /scheduled source is missing in Jellyfin/);
   assert.match(sourceMessage({ sourceAccess: 'unavailable' }), /couldn't read media/);
   assert.match(sourceMessage({ sourceAccess: 'unchecked' }), /hasn't been checked yet/);
-  assert.match(sourceMessage({ sourceAccess: 'unchecked', sourceMode: 'legacy' }), /legacy playback user/);
-  // Unknown modes are not described; unknown access values fall back to the legacy field, then to "unavailable".
-  assert.equal(sourceMessage({ sourceAccess: 'available', sourceMode: 'future' }), 'The tuner can read media from Jellyfin.');
   assert.equal(sourceMessage({ sourceAccess: 'other' }), 'Media access status is unavailable.');
-  // Legacy servers: only playbackCredential; never asks for a password.
-  assert.match(sourceMessage({ playbackCredential: 'verified non-admin' }), /can read media/);
-  assert.match(sourceMessage({ playbackCredential: 'unverified or unavailable' }), /couldn't read media/);
-  assert.match(sourceMessage({ playbackCredential: 'missing' }), /no access/);
-  assert.equal(sourceMessage({}), 'Media access status is unavailable.');
   assert.equal(sourceMessage(), 'Media access status is unavailable.');
-  for (const credential of ['verified non-admin', 'missing', 'unverified or unavailable', 'not configured']) {
-    assert.doesNotMatch(sourceMessage({ playbackCredential: credential }), /Choose a playback user|password/i);
-  }
-  // Legacy servers without capacity or lineup still report reachability.
   assert.equal(adapterMessage({ adapter: 'reachable' }), 'Tuner reachable from PrimeTime. Configured capacity unavailable. Tuner lineup unavailable.');
   assert.match(adapterMessage({ adapter: 'notConfigured' }), /no tuner address configured/);
   assert.match(adapterMessage({}), /couldn't reach the tuner/);
@@ -166,7 +142,7 @@ test('Settings wiring: sections and integrations destination, with no TV app set
   const index = readFileSync(new URL('../../Public/index.html', import.meta.url), 'utf8');
   assert.deepEqual(Array.from(index.matchAll(/data-nav="([^"]+)"/g), match => match[1]), ['channels', 'guide', 'collections', 'library', 'settings']);
   for (const id of ['settings-channels', 'settings-integrations', 'settings-library', 'settings-system',
-    'groups-panel', 'renumber-panel', 'live-panel', 'integrations-panel', 'jellyfin-panel', 'batches-panel',
+    'groups-panel', 'renumber-panel', 'integrations-panel', 'jellyfin-panel', 'batches-panel',
     'backup-panel', 'system-panel', 'logs-panel', 'playout-panel', 'appearance-panel', 'health-panel']) {
     assert.match(settings, new RegExp(`id="${id}"|\\["${id}"`), id);
   }

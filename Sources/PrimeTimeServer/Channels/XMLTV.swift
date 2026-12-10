@@ -44,7 +44,6 @@ enum XMLTV {
 
     private static func category(_ airing: Airing) -> String? {
         switch airing.airingKind ?? "program" {
-        case "live": return "Live"
         case "filler", "fallback", "offAir": return nil
         default: break
         }

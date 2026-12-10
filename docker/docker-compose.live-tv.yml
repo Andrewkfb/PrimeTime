@@ -1,9 +1,0 @@
-# Compatibility overlay. docker-compose.yml now starts the Jellyfin Live TV tuner
-# by default from the PrimeTime image, so this file changes nothing. It is kept
-# so the older command still works:
-#   docker compose -f docker-compose.yml -f docker-compose.live-tv.yml \
-#     --profile jellyfin-live-tv up -d
-# New installs can use docker-compose.yml alone.
-services:
-  jellyfin-live-tv:
-    init: true

@@ -49,19 +49,13 @@ function draftBody(d) {
   return {
     name: d.name, number: d.number === "" ? null : Number(d.number), logoURL: d.logoURL || null, favorite: d.favorite,
     orderMode: d.orderMode, groupIDs: d.groupIDs, entries: d.entries.map(entryBody), followCollectionOrder: d.followCollectionOrder,
-    programming: d.programming, liveCreator: d.source === "live" ? {
-      url: d.liveURL.trim(), platform: livePlatform(d.liveURL), quality: d.liveQuality,
-    } : null,
+    programming: d.programming,
   };
 }
 
 /// A draft is unsaved when its body differs from the saved one, or a logo upload/removal is staged.
 function isDirty(d) {
   return d.id == null || JSON.stringify(draftBody(d)) !== d.saved || !!d.pendingLogo || !!d.removeUpload;
-}
-
-function livePlatform(url) {
-  return /^@|^UC|youtube\.com/i.test(url.trim()) || /youtube\.com/i.test(url) ? "youtube" : "twitch";
 }
 
 function fromDetail(detail) {
@@ -71,8 +65,6 @@ function fromDetail(detail) {
     orderMode: c.orderMode, groupIDs: [...c.groupIDs], entries: detail.entries.map((e) => ({ ...e })),
     followCollectionOrder: detail.followCollectionOrder !== false,
     programming: detail.programming || defaultProgramming(),
-    source: detail.liveCreator ? "live" : "library", liveURL: detail.liveCreator?.url || "",
-    liveQuality: detail.liveCreator?.quality || "best", liveStatus: detail.liveStatus || null,
     hasUploadedLogo: detail.hasUploadedLogo, logo: c.logoURL, randomSeed: detail.randomSeed, dirty: false,
     saved: null, pendingLogo: null, pendingLogoURL: null, removeUpload: false,
   };
@@ -81,8 +73,8 @@ function fromDetail(detail) {
 function newChannelDraft(groupIDs = [], name = "") {
   return {
     id: null, name, number: "", logoURL: "", favorite: false, orderMode: "custom", groupIDs, entries: [],
-    followCollectionOrder: true, programming: defaultProgramming(), source: "library", liveURL: "", liveQuality: "best",
-    liveStatus: null, hasUploadedLogo: false, logo: null, dirty: true, saved: null,
+    followCollectionOrder: true, programming: defaultProgramming(),
+    hasUploadedLogo: false, logo: null, dirty: true, saved: null,
     pendingLogo: null, pendingLogoURL: null, removeUpload: false,
   };
 }
@@ -134,9 +126,9 @@ export function renderChannels(view, sub, query) {
     playout: editorReference(api.playout),
   };
   const state = {
-    channels: [], groups: [], liveEnabled: false, filter: query.get("group") || "all", search: "",
+    channels: [], groups: [], filter: query.get("group") || "all", search: "",
     selected: sub[0] === "new" ? "new" : sub[0] ? Number(sub[0]) : null,
-    liveTimer: null, disposed: false, confirmDelete: false, confirmDuplicate: false, dragIndex: null,
+    disposed: false, confirmDelete: false, confirmDuplicate: false, dragIndex: null,
     previewDate: "", compareRun: 0, compareKey: null,
     // Each collection's own list, for marking collection blocks in Preview (per editor visit).
     collectionInfo: new Map(),
@@ -207,7 +199,7 @@ export function renderChannels(view, sub, query) {
     const data = await api.channelLineup().catch(() => null);
     if (state.disposed || run !== scheduleCheck) return;
     const row = data?.channels.find(({ channel }) => channel.id === state.selected);
-    const needsMedia = row && !row.hasScheduledMedia && !row.isLive;
+    const needsMedia = row && !row.hasScheduledMedia;
     notice.querySelector("#first-channel-status").textContent = needsMedia
       ? "Nothing playable is scheduled yet. Add content or adjust the schedule, then save again."
       : "You can set up playback in Jellyfin now or come back later.";
@@ -264,11 +256,10 @@ export function renderChannels(view, sub, query) {
       return;
     }
     try {
-      const [data, live, next] = await Promise.all([
-        api.channels(), api.liveSettings(),
+      const [data, next] = await Promise.all([
+        api.channels(),
         state.selected === "new" ? api.nextChannelNumber().catch(() => null) : null,
       ]);
-      state.liveEnabled = live.enabled;
       if (state.disposed) return;
       state.nextNumber = next?.number;
       state.numberingFull = !!next && next.number == null;
@@ -369,7 +360,6 @@ export function renderChannels(view, sub, query) {
     state.confirmDuplicate = false;
     renderStatus();
     renderDuplicate();
-    renderLiveStatus();
     renderList();
     preview?.update({ immediate: false });
     invalidateCompare(d);
@@ -383,7 +373,6 @@ export function renderChannels(view, sub, query) {
       const clash = state.channels.find((c) => c.number === number && c.id !== d.id);
       if (clash) return `Channel ${number} is already ${clash.name}.`;
     }
-    if (d.source === "live" && !d.liveURL.trim()) return "Enter the creator's Twitch or YouTube URL or @handle.";
     return null;
   }
 
@@ -409,7 +398,6 @@ export function renderChannels(view, sub, query) {
     const d = current();
     const editor = document.getElementById("editor");
     const logo = shownLogo(d);
-    const live = d.source === "live";
     editor.innerHTML = `
       ${guidedDraft ? `<div class="panel channel-setup">
         <div class="setup-heading"><h2>Create your first channel</h2>
@@ -447,23 +435,8 @@ export function renderChannels(view, sub, query) {
         </div>
 
         <section class="ch-section" id="sec-content" aria-labelledby="sec-content-h">
-          <div class="panel" ${state.liveEnabled || live ? "" : "hidden"}>
-            <h2>Source</h2>
-            <div class="field-row">
-              <label class="field"><span>Channel source</span><select id="f-source"><option value="library" ${!live ? "selected" : ""}>Library</option><option value="live" ${live ? "selected" : ""}>Live creator</option></select></label>
-            </div>
-            <div id="live-fields" ${live ? "" : "hidden"}>
-              <div class="field-row">
-                <label class="field grow"><span>Creator URL or @handle</span><input id="f-live-url" value="${h(d.liveURL)}" placeholder="https://www.twitch.tv/name or @youtubehandle"></label>
-                <label class="field"><span>Stream quality</span><select id="f-live-quality"><option value="best" ${d.liveQuality === "best" ? "selected" : ""}>Best</option><option value="1080p" ${d.liveQuality === "1080p" ? "selected" : ""}>1080p</option><option value="720p" ${d.liveQuality === "720p" ? "selected" : ""}>720p</option></select></label>
-              </div>
-              <p class="meta" id="live-platform">${d.liveURL.trim() ? `Platform: ${livePlatform(d.liveURL) === "youtube" ? "YouTube" : "Twitch"}` : "Paste a creator URL to detect its platform."}</p>
-              <p class="meta" id="live-status"></p>
-              <p class="meta">The content and schedule below play whenever this creator is offline.</p>
-            </div>
-          </div>
           <div class="panel">
-            <div class="ch-section-head"><h2 id="sec-content-h">${live ? "Fallback content" : "Content"}</h2><span class="spacer"></span>
+            <div class="ch-section-head"><h2 id="sec-content-h">Content</h2><span class="spacer"></span>
               <button type="button" class="btn" id="add-rule">Add Smart Rule</button>
               <button type="button" class="btn" id="add-content">Add content</button></div>
             <div id="start-paths"></div>
@@ -530,14 +503,6 @@ export function renderChannels(view, sub, query) {
       markDirty();
     });
     bind("#f-order", "change", (e) => setOrder(e.target.value));
-    bind("#f-source", "change", (e) => { d.source = e.target.value; d.liveStatus = null; renderEditor(); markDirty(); });
-    bind("#f-live-url", "input", (e) => {
-      d.liveURL = e.target.value; d.liveStatus = null;
-      editor.querySelector("#live-platform").textContent = d.liveURL.trim()
-        ? `Platform: ${livePlatform(d.liveURL) === "youtube" ? "YouTube" : "Twitch"}` : "Paste a creator URL to detect its platform.";
-      markDirty();
-    });
-    bind("#f-live-quality", "change", (e) => { d.liveQuality = e.target.value; markDirty(); });
     bind("#save", "click", save);
     bind("#revert", "click", revert);
     bind("#discard", "click", () => { releaseStagedLogo(drafts.get("new")); drafts.delete("new"); navigate(["channels"]); });
@@ -555,9 +520,6 @@ export function renderChannels(view, sub, query) {
     renderGroups();
     renderEntries();
     renderStatus();
-    renderLiveStatus();
-    clearInterval(state.liveTimer);
-    if (d.id && d.source === "live") state.liveTimer = setInterval(refreshLiveStatus, 30_000);
     mountProgramming();
     preview = createSchedulePreview(document.getElementById("schedule-preview"), {
       trigger: document.getElementById("open-preview"),
@@ -587,24 +549,6 @@ export function renderChannels(view, sub, query) {
     document.getElementById("order-help").textContent = orderHelp(d);
     renderEntries();
     markDirty();
-  }
-
-  function renderLiveStatus() {
-    const d = current();
-    const el = document.getElementById("live-status");
-    if (!el) return;
-    const s = d.liveStatus;
-    if (!d.id || d.dirty) { el.textContent = "Save to check live status."; return; }
-    el.textContent = s ? `${s.state === "live" ? "🔴 Live now" : s.state === "offline" ? "Offline" : s.state === "checking" ? "Checking…" : "Status unavailable"}${s.title ? ` · ${s.title}` : ""}${s.checkedAt ? ` · checked ${formatTime(s.checkedAt)}` : ""}${s.message ? ` · ${s.message}` : ""}` : "Checking…";
-  }
-
-  async function refreshLiveStatus() {
-    const d = current();
-    if (!d?.id || d.source !== "live" || d.dirty) return;
-    try {
-      const result = await api.liveStatus(d.id);
-      if (current() === d && !d.dirty) { d.liveStatus = result.status; renderLiveStatus(); }
-    } catch { /* the next poll will retry */ }
   }
 
   function mountProgramming() {
@@ -730,7 +674,7 @@ export function renderChannels(view, sub, query) {
     const el = document.getElementById("groups");
     el.innerHTML = state.groups.length ? state.groups.map((g) =>
       `<label class="chip toggle"><input type="checkbox" value="${g.id}" ${d.groupIDs.includes(g.id) ? "checked" : ""}> ${h(g.name)}</label>`).join("")
-      : `<span class="meta">No groups yet. Groups like Movies, Sitcoms or YouTube filter the guide.</span>`;
+      : `<span class="meta">No groups yet. Groups like Movies, Sitcoms or Documentaries filter the guide.</span>`;
     el.querySelectorAll("input").forEach((box) => box.addEventListener("change", () => {
       const id = Number(box.value);
       d.groupIDs = box.checked ? [...d.groupIDs, id] : d.groupIDs.filter((g) => g !== id);
@@ -926,12 +870,11 @@ export function renderChannels(view, sub, query) {
     const saved = d.saved ? JSON.parse(d.saved) : null;
     const schedule = schedulingKey(body);
     const source = saved && schedule === schedulingKey(saved) ? "saved" : "draft";
-    const fallback = d.source === "live" || !!saved?.liveCreator;
     const scope = date || mode === "timeline" ? "day" : `${source}-upcoming`;
     const key = JSON.stringify([scope, source, d.id, body.date, schedule]);
     const load = scope === "day" ? () => api.timeline(body)
       : scope === "saved-upcoming" ? () => api.upNext(d.id) : () => api.preview(body);
-    return { scope, source, fallback, key, load };
+    return { scope, source, key, load };
   }
 
   /// Each collection entry's own play list, from the existing collection APIs. Used only to mark blocks.
@@ -955,7 +898,7 @@ export function renderChannels(view, sub, query) {
       || (airing.kind === "episode" && airing.seriesTitle && info.series.has(airing.seriesTitle)))) || null;
   }
 
-  async function renderPreviewList(result, { day, forecast, fallback }) {
+  async function renderPreviewList(result, { day, forecast }) {
     const d = current();
     const limit = day ? 30 : 10;
     const airings = day ? result.blocks.map((b) => ({ ...b, airingKind: b.kind, kind: b.mediaKind })) : result.airings;
@@ -968,7 +911,6 @@ export function renderChannels(view, sub, query) {
     const time = (date) => formatTime(date, result.timeZone);
     const notes = [
       day && result.historical ? "Past date reconstructed using today's library and settings." : "",
-      forecast && fallback ? "This forecast shows the library fallback. A live creator stream can take precedence." : "",
       day && (result.truncated || airings.length > limit) ? "The list shows the first 30 blocks. Open Timeline for more of the day." : "",
       collections.some((c) => c.info?.partial) ? "Collection outlines match the first 40 items of each long collection." : "",
       follow ? "Collection outlines illustrate membership. An airing may belong to more than one source."
@@ -986,8 +928,8 @@ export function renderChannels(view, sub, query) {
     }
     const item = (a) => {
       const ends = new Date(a.end).getTime(), starts = new Date(a.start).getTime();
-      const onNow = (!forecast || (a.preserved && !fallback)) && starts <= now && ends > now;
-      const kind = { live: "Live stream", filler: "Break", fallback: "Fallback clip", offAir: "Off air" }[a.airingKind];
+      const onNow = (!forecast || a.preserved) && starts <= now && ends > now;
+      const kind = { filler: "Break", fallback: "Fallback clip", offAir: "Off air" }[a.airingKind];
       const slotButton = a.slotID && !a.preserved
         ? `<button type="button" class="btn small" data-preview-slot="${h(a.slotID)}" data-preview-template="${h(a.templateID)}">Edit slot</button>` : "";
       return `<li class="${onNow ? "live" : ""}"><span class="time">${h(time(a.start))}–${h(time(a.end))}</span>
@@ -1092,7 +1034,6 @@ export function renderChannels(view, sub, query) {
     renderList();
     renderEditor();
     checkFirstChannelSchedule();
-    setTimeout(refreshLiveStatus, 2000);
   }
 
   function revert() {
@@ -1170,7 +1111,6 @@ export function renderChannels(view, sub, query) {
     state.disposed = true;
     stopSetup?.();
     preview?.dispose();
-    clearInterval(state.liveTimer);
     closeModal();
   };
 }

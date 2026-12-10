@@ -1,9 +1,6 @@
 .DS_Store
 .build/
 .swiftpm/
-DerivedData/
-*.xcuserstate
-xcuserdata/
 dev-config/
 .env
 .env.*
@@ -14,9 +11,3 @@ __pycache__/
 
 data/
 .claude/worktrees/
-
-# Android local state and build outputs
-**/.gradle/
-**/build/
-**/local.properties
-**/.kotlin/

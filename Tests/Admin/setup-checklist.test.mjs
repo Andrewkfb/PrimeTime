@@ -21,7 +21,7 @@ function harness(overrides = {}, apiOverrides = {}, options = {}) {
     library: async () => { calls.push('library'); return { sync: sync(), counts: state.counts }; },
     channels: async () => ({ channels: Array.from({ length: state.channels }, () => ({})) }),
     testConnection: async () => { calls.push('testConnection'); return state.connected ? { ok: true, libraries: state.libraries } : { ok: false, libraries: [], message: state.message || 'Jellyfin connection failed.', failure: state.failure }; },
-    jellyfinConnection: async () => ({ source: state.source, url: state.url, apiKeySaved: state.source === 'saved', viewerUserId: state.viewerUserId, viewerName: state.viewerName }),
+    jellyfinConnection: async () => ({ source: state.source, url: state.url, apiKeySaved: state.source === 'saved' }),
     syncStatus: async () => { calls.push('syncStatus'); return sync(); },
     startSync: async () => { calls.push('startSync'); state.syncState = 'running'; },
     connectJellyfin: async () => { calls.push('connectJellyfin'); },
@@ -109,7 +109,7 @@ test('a failed sync shows the error and a Try again button; an already-running s
 });
 
 test('sync is not offered before Jellyfin is connected', async () => {
-  const { root } = harness({ source: 'none', url: null, connected: false, credential: 'not configured', synced: false, channels: 0, tv: false, viewerName: null });
+  const { root } = harness({ source: 'none', url: null, connected: false, synced: false, channels: 0 });
   await settle();
   assert.equal(phases(root).sync, 'current');
   assert.equal(root.querySelector('[data-setup-sync]'), null);
@@ -254,11 +254,10 @@ test('setup dismissal survives reloading the browser module and can be cleared',
   assert.equal(open().setupDismissed(), false);
 });
 
-test('authoring completes and opens a separate viewing setup regardless of the playback user or TV connection', async () => {
+test('authoring completes and opens a separate viewing setup after the first channel save', async () => {
   const { root, timers, events } = harness({}, {
     systemStatus: async () => assert.fail('authoring never reads playback readiness'),
-    setup: async () => assert.fail('authoring never checks TV connection'),
-    jellyfinUsers: async () => assert.fail('authoring never looks up playback users'),
+    jellyfinUsers: async () => assert.fail('authoring never looks up personal data accounts'),
   });
   await settle();
   assert.equal(root.hidden, false);

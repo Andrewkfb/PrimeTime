@@ -51,25 +51,16 @@ func makeTunerRouter(
 ) -> Router<BasicRequestContext> {
     let router = Router()
     let channels = ChannelStore(db: services.db)
-    let guide = GuideQueries(db: services.db, provider: nil)
+    let guide = GuideQueries(db: services.db)
     let provider = services.provider as? JellyfinClient
     let db = services.db
 
     router.get("/v1/channels/:id/now") { _, context -> TunerNow in
         let id = try context.parameters.require("id", as: Int.self)
         guard let channel = try channels.summary(id: id) else { throw HTTPError(.notFound) }
-        let now = try await guide.now(channel: channel, at: clock(), live: services.live)
+        let now = try guide.now(channel: channel, at: clock())
         return TunerNow(current: now.current.map { TunerAiring($0, includeSource: true) },
                         next: now.next.map { TunerAiring($0, includeSource: false) })
-    }
-
-    router.get("/v1/channels/:id/live") { _, context -> LiveStreamResponse in
-        let id = try context.parameters.require("id", as: Int.self)
-        guard let creator = try channels.liveCreator(channelID: id), let live = services.live,
-              let url = try? await live.resolve(channelID: id, creator: creator) else {
-            throw HTTPError(.serviceUnavailable)
-        }
-        return LiveStreamResponse(url: url.absoluteString)
     }
 
     router.get("/v1/source-status") { _, _ -> TunerStatus in

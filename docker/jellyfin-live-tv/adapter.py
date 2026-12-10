@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit, urljoin
+from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 from urllib.error import HTTPError
 import contextlib
@@ -19,6 +19,9 @@ import subprocess
 import threading
 import time
 import uuid
+
+
+DEFAULT_TUNER_SOCKET = "/run/primetime-tuner/source.sock"
 
 
 class Unavailable(Exception):
@@ -43,7 +46,7 @@ class Config:
     port: int = 8091
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
-    tuner_socket: str | None = None
+    tuner_socket: str = DEFAULT_TUNER_SOCKET
 
     @classmethod
     def environment(cls):
@@ -54,8 +57,9 @@ class Config:
         port = int(os.environ.get("LIVETV_PORT", "8091"))
         if not 1 <= tuners <= 4 or not 1 <= port <= 65535:
             raise ValueError("Invalid tuner count or port")
-        tuner_socket = os.environ.get("PRIMETIME_TUNER_SOCKET") or None
-        if tuner_socket and (not os.path.isabs(tuner_socket) or "\0" in tuner_socket or len(os.fsencode(tuner_socket)) >= 104):
+        tuner_socket = os.environ.get("PRIMETIME_TUNER_SOCKET", DEFAULT_TUNER_SOCKET)
+        if (not os.path.isabs(tuner_socket) or len(os.fsencode(tuner_socket)) >= 104
+                or any(ord(c) < 32 or ord(c) == 127 for c in tuner_socket)):
             raise ValueError("Invalid tuner socket path")
         return cls(upstream, public, guide, tuners, port, tuner_socket=tuner_socket)
 
@@ -65,10 +69,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def open_url(url, headers=None, method="GET"):
-    # Never forward a playback token to a redirected origin or an environment proxy.
+def open_url(url):
+    # Only connect to the configured PrimeTime HTTP origin.
     http_url(url)
-    return build_opener(ProxyHandler({}), NoRedirect()).open(Request(url, headers=headers or {}, method=method), timeout=8)
+    return build_opener(ProxyHandler({}), NoRedirect()).open(Request(url), timeout=8)
 
 
 class UnixHTTPConnection(HTTPConnection):
@@ -91,7 +95,7 @@ def open_socket(path, resource, headers=None, method="GET", timeout=8):
 
 
 class API:
-    def __init__(self, base, tuner_socket=None):
+    def __init__(self, base, tuner_socket):
         self.base = base
         self.tuner_socket = tuner_socket
 
@@ -109,14 +113,7 @@ class API:
         return self.get("/api/channels")["channels"]
 
     def now(self, channel):
-        if self.tuner_socket:
-            return self.get(f"/v1/channels/{channel}/now", private=True)
-        return self.get(f"/api/now?id={channel}")
-
-    def live(self, channel):
-        if self.tuner_socket:
-            return self.get(f"/v1/channels/{channel}/live", private=True)["url"]
-        return self.get(f"/api/channels/{channel}/live/stream")["url"]
+        return self.get(f"/v1/channels/{channel}/now", private=True)
 
 
 def epoch(value):
@@ -128,22 +125,17 @@ class Clip:
     url: str | None
     offset: float
     duration: float
-    live: bool = False
-    private: bool = False
 
 
-def select_clip(now, at, live_url=None):
-    """Mirror Airing.mediaOffset, including trimmed/looping filler and explicit gaps."""
+def select_clip(now, at):
+    """Select the current file and offset, including trimmed or looping filler and off-air gaps."""
     current = now.get("current")
     if not current or not epoch(current["start"]) <= at < epoch(current["end"]):
         following = now.get("next")
         duration = min(5, max(.05, epoch(following["start"]) - at)) if following else 5
         return Clip(None, 0, duration)
     duration = min(30, epoch(current["end"]) - at)
-    if current.get("airingKind") == "live":
-        return Clip(live_url, 0, duration if live_url else min(5, duration), live=True)
-    source_path = current.get("sourcePath")
-    source = source_path or current.get("streamURL")
+    source = current.get("sourcePath")
     if current.get("airingKind") == "offAir" or not source:
         return Clip(None, 0, min(5, duration))
     start = float(current.get("inPoint") or 0)
@@ -156,16 +148,13 @@ def select_clip(now, at, live_url=None):
         duration = min(duration, end - offset)
     if duration <= 0:
         return Clip(None, 0, min(5, epoch(current["end"]) - at))
-    return Clip(source, offset, duration, private=bool(source_path))
+    return Clip(source, offset, duration)
 
 
 class SourceRegistry:
-    """Loopback-only capabilities keep upstream credentials out of subprocess argv.
+    """Maps per-clip loopback URLs to fixed private source paths for FFmpeg."""
 
-    Each clip owns its registry entries, including rewritten HLS children. Cleanup
-    removes them together. No endpoint accepts a caller-supplied upstream URL.
-    """
-    def __init__(self, tuner_socket=None):
+    def __init__(self, tuner_socket):
         self.lock = threading.Lock()
         self.entries = {}
         self.owners = set()
@@ -176,23 +165,14 @@ class SourceRegistry:
         with self.lock:
             self.owners.add(owner)
 
-    def add(self, url, owner, private=False):
-        if private:
-            if not self.tuner_socket or not re.fullmatch(r"/v1/channels/[1-9][0-9]*/airings/[1-9][0-9]*/source", url):
-                raise Unavailable()
-        else:
-            http_url(url)
+    def add(self, path, owner):
+        if not re.fullmatch(r"/v1/channels/[1-9][0-9]*/airings/[1-9][0-9]*/source", path):
+            raise Unavailable()
         with self.lock:
             if owner not in self.owners:
                 raise Unavailable()
-            for key, entry in self.entries.items():
-                if entry == (url, owner, private):
-                    return self.base + key
-            if sum(entry[1] == owner for entry in self.entries.values()) >= 2048:
-                raise Unavailable()
-            suffix = os.path.splitext(urlsplit(url).path)[1].lower()
-            key = "/" + uuid.uuid4().hex + (suffix if suffix in (".ts", ".m3u8", ".mp4", ".aac", ".key", ".m4s") else "")
-            self.entries[key] = (url, owner, private)
+            key = "/" + uuid.uuid4().hex
+            self.entries[key] = (path, owner)
             return self.base + key
 
     def get(self, path):
@@ -203,16 +183,6 @@ class SourceRegistry:
         with self.lock:
             self.owners.discard(owner)
             self.entries = {key: entry for key, entry in self.entries.items() if entry[1] != owner}
-
-    def playlist(self, data, url, owner):
-        lines = []
-        for line in data.decode("utf-8-sig").splitlines():
-            if line and not line.startswith("#"):
-                line = self.add(urljoin(url, line), owner)
-            else:
-                line = re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + self.add(urljoin(url, m[1]), owner) + '"', line)
-            lines.append(line)
-        return ("\n".join(lines) + "\n").encode()
 
 
 class QuietHandler(BaseHTTPRequestHandler):
@@ -249,35 +219,21 @@ class SourceHandler(QuietHandler):
         if entry is None:
             self.source_headers(404, {"Content-Length": "0"})
             return
-        url, owner, private = entry
+        path, _ = entry
         headers = {}
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
         started = False
         try:
             method = "HEAD" if head else "GET"
-            request = (open_socket(registry.tuner_socket, url, headers, method) if private
-                       else contextlib.closing(open_url(url, headers, method)))
-            with request as response:
+            with open_socket(registry.tuner_socket, path, headers, method) as response:
                 if response.status not in (200, 206):
                     self.source_error(response.status, response.headers)
-                    return
-                content_type = response.headers.get("Content-Type", "")
-                if not private and not head and ("mpegurl" in content_type.lower() or urlsplit(url).path.endswith(".m3u8")):
-                    data = response.read(1024 * 1024 + 1)
-                    if len(data) > 1024 * 1024:
-                        raise Unavailable()
-                    playlist = registry.playlist(data, url, owner)
-                    started = True
-                    self.reply(200, playlist, "application/vnd.apple.mpegurl")
                     return
                 started = True
                 self.source_headers(response.status, response.headers)
                 while not head and (data := response.read(64 * 1024)):
                     self.wfile.write(data)
-        except HTTPError as error:
-            with error:
-                self.source_error(error.code, error.headers)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:
@@ -350,10 +306,8 @@ def ffmpeg_args(config, clip, source, audio, timestamp):
     args = [config.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2",
             "-filter_threads", "1"]
     if source:
-        args += ["-re", "-rw_timeout", "8000000", "-protocol_whitelist", "http,tcp,crypto"]
-        if not clip.live:
-            args += ["-ss", str(clip.offset)]
-        args += ["-i", source]
+        args += ["-re", "-rw_timeout", "8000000", "-protocol_whitelist", "http,tcp",
+                 "-ss", str(clip.offset), "-i", source]
     else:
         args += ["-re", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=30"]
     if not source or not audio:
@@ -444,20 +398,9 @@ class Adapter:
         return ("\n".join(lines) + "\n").encode()
 
     def clip(self, channel):
-        now = self.api.now(channel)
-        live_url = None
-        if (now.get("current") or {}).get("airingKind") == "live":
-            try:
-                live_url = self.api.live(channel)
-            except Exception:
-                # A creator removed between these reads is not a deleted channel.
-                # Retry the authoritative now endpoint after a short slate.
-                pass
-        return select_clip(now, time.time(), live_url)
+        return select_clip(self.api.now(channel), time.time())
 
     def source_status(self):
-        if not self.config.tuner_socket:
-            return {"sourceMode": "legacy", "sourceAccess": "unchecked"}
         # Multiple open settings pages share the same bounded probe.
         if self.source_probe_lock.acquire(blocking=False):
             try:
@@ -472,11 +415,11 @@ class Adapter:
                     self.source_probe = (access, time.monotonic())
             finally:
                 self.source_probe_lock.release()
-        return {"sourceMode": "private", "sourceAccess": self.source_probe[0]}
+        return {"sourceAccess": self.source_probe[0]}
 
     def has_audio(self, source):
         with self.process([self.config.ffprobe, "-v", "error", "-rw_timeout", "8000000",
-                           "-protocol_whitelist", "http,tcp,crypto", "-select_streams", "a:0",
+                           "-protocol_whitelist", "http,tcp", "-select_streams", "a:0",
                            "-show_entries", "stream=index", "-of", "json", source]) as process:
             output, _ = process.communicate(timeout=10)
             if process.returncode != 0:
@@ -488,7 +431,7 @@ class Adapter:
         self.registry.begin(owner)
         try:
             started = time.monotonic()
-            source = self.registry.add(clip.url, owner, clip.private) if clip.url else None
+            source = self.registry.add(clip.url, owner) if clip.url else None
             audio = self.has_audio(source) if source else False
             # A slow source probe must not play the old tune-in coordinate or overrun
             # the selected trim/loop/program boundary. The next iteration reselects.
@@ -496,7 +439,7 @@ class Adapter:
             clip.duration -= preparation
             if clip.duration < .05:
                 return
-            if source and not clip.live:
+            if source:
                 clip.offset += preparation
             with self.process(ffmpeg_args(self.config, clip, source, audio, timeline.next_timestamp)) as process:
                 with selectors.DefaultSelector() as selector:
@@ -556,8 +499,7 @@ class Handler(QuietHandler):
         path = urlsplit(self.path).path
         try:
             if path == "/health":
-                self.reply(200, {"status": "ok", "adapter": "jellyfin-live-tv",
-                                 "sourceMode": "private" if adapter.config.tuner_socket else "legacy"})
+                self.reply(200, {"status": "ok", "adapter": "jellyfin-live-tv"})
             elif path == "/source-status":
                 self.reply(200, adapter.source_status())
             elif path == "/discover.json":
@@ -633,7 +575,7 @@ def main():
         server = Server(("0.0.0.0", config.port), Handler)
         server.adapter = adapter
     except Exception:
-        raise SystemExit("Live TV adapter configuration failed. Check URLs, ports and FFmpeg installation.") from None
+        raise SystemExit("Live TV adapter configuration failed. Check URLs, ports, the tuner socket path and FFmpeg installation.") from None
 
     def shutdown(*_):
         adapter.stop.set()

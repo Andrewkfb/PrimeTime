@@ -6,7 +6,6 @@ struct ChannelLineup: ResponseCodable {
     struct Row: Codable, Sendable {
         var channel: ChannelSummary
         var currentTitle: String?
-        var isLive: Bool = false
         var hasScheduledMedia: Bool
         var missingEntries: Int
         var horizonSeconds: Int
@@ -29,27 +28,13 @@ func addChannelLineupRoutes(_ api: RouterGroup<BasicRequestContext>, services: A
     }
     api.get("channels/lineup") { _, _ -> ChannelLineup in
         let now = Int(Date().timeIntervalSince1970)
-        var snapshot = try db.withLock {
+        return try db.withLock {
             try readLineup(db: db, store: store, now: now)
         }
-        if let live = services.live {
-            let creators = Dictionary(uniqueKeysWithValues: snapshot.creators)
-            for index in snapshot.lineup.channels.indices {
-                let id = snapshot.lineup.channels[index].channel.id
-                guard let creator = creators[id] else { continue }
-                let status = await live.status(channelID: id, creator: creator)
-                if status.state == "live" {
-                    snapshot.lineup.channels[index].currentTitle = "Live · \(status.title ?? "Live now")"
-                    snapshot.lineup.channels[index].isLive = true
-                }
-            }
-        }
-        return snapshot.lineup
     }
 }
 
-private func readLineup(db: Database, store: ChannelStore, now: Int) throws
-    -> (lineup: ChannelLineup, creators: [(Int, LiveCreator)]) {
+private func readLineup(db: Database, store: ChannelStore, now: Int) throws -> ChannelLineup {
     let channels = try store.summaries()
     let missing = try db.query("""
         SELECT e.channel_id, COUNT(*) AS count FROM channel_entries e
@@ -88,14 +73,13 @@ private func readLineup(db: Database, store: ChannelStore, now: Int) throws
         LEFT JOIN items s ON s.id = i.series_id
         """, now, now, now)
     let schedules = Dictionary(uniqueKeysWithValues: schedule.compactMap { row in row.int("id").map { ($0, row) } })
-    let lineup = ChannelLineup(channels: channels.map { channel in
+    return ChannelLineup(channels: channels.map { channel in
         let row = schedules[channel.id]
         let title = currentLineupTitle(row)
         return .init(channel: channel, currentTitle: title, hasScheduledMedia: row?.bool("has_media") ?? false,
                      missingEntries: missingCounts[channel.id] ?? 0,
                      horizonSeconds: max(0, (row?.int("horizon") ?? now) - now))
     }, groups: try store.groups())
-    return (lineup, try store.liveChannels())
 }
 
 private func currentLineupTitle(_ row: Row?) -> String? {

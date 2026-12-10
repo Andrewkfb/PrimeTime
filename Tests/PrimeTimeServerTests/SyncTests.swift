@@ -14,12 +14,6 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     private var _files: [String: [UInt8]] = [:]
     private var pendingScans: [ProviderLibraryScan] = []
     private(set) var rangeReads = 0
-    private var _played: [String] = []
-    var played: [String] { lock.withLock { _played } }
-    private var _favorites: [(String, Bool)] = []
-    var favorites: [(String, Bool)] { lock.withLock { _favorites } }
-    private var _playback: [(String, OnDemandPlaybackEvent)] = []
-    var playback: [(String, OnDemandPlaybackEvent)] { lock.withLock { _playback } }
 
     func set(libraries: [ProviderLibrary], items: [String: [ProviderItem]], collections: [ProviderCollection] = [],
              files: [String: [UInt8]] = [:]) {
@@ -47,11 +41,7 @@ final class FakeProvider: LibraryProvider, @unchecked Sendable {
     }
     func collections() async throws -> [ProviderCollection] { lock.withLock { _collections } }
     func videoFolders(in library: ProviderLibrary) async throws -> [ProviderVideoFolder] { [] }
-    func streamURL(itemID: String) -> URL? { URL(string: "http://fake/Videos/\(itemID)")! }
     func webURL(itemID: String) -> URL { URL(string: "http://fake/web/#/details?id=\(itemID)")! }
-    func markPlayed(itemID: String) async throws { lock.withLock { _played.append(itemID) } }
-    func setFavorite(itemID: String, favorite: Bool) async throws { lock.withLock { _favorites.append((itemID, favorite)) } }
-    func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws { lock.withLock { _playback.append((itemID, event)) } }
     /// Edits change the in-memory items, as Jellyfin would.
     func editItem(itemID: String, edits: [MetadataEdit]) async throws {
         lock.withLock {
@@ -200,10 +190,10 @@ func sampleLibrary(_ provider: FakeProvider) {
     movie.title = "Heat"
     movie.genres = ["Crime", "Drama"]
     movie.year = 1995
-    var mkv = video("m2", "/media/Movies/Alien.mkv")
-    mkv.kind = .movie
-    mkv.title = "Alien"
-    mkv.container = "mkv"
+    var unsupported = video("m2", "/media/Movies/Alien.avi")
+    unsupported.kind = .movie
+    unsupported.title = "Alien"
+    unsupported.container = "avi"
     let series = ProviderItem(id: "s1", kind: .series, title: "Lost", path: "/media/Shows/Lost")
     let season = ProviderItem(id: "se1", kind: .season, title: "Season 1", path: "/media/Shows/Lost/S01", seriesID: "s1", seasonNumber: 1)
     var episode = video("e1", "/media/Shows/Lost/S01/Lost S01E01.mp4")
@@ -216,7 +206,7 @@ func sampleLibrary(_ provider: FakeProvider) {
     provider.set(
         libraries: [moviesLibrary, showsLibrary, videosLibrary, musicLibrary],
         items: [
-            "lib-movies": [movie, mkv],
+            "lib-movies": [movie, unsupported],
             // Episodes before their series, as a provider might return them.
             "lib-shows": [episode, season, series],
             "lib-videos": [
@@ -242,7 +232,7 @@ func sampleLibrary(_ provider: FakeProvider) {
     #expect(summary.movies == 2 && summary.series == 1 && summary.episodes == 1 && summary.videos == 4)
     #expect(summary.videoGroups == 3 && summary.collections == 1)
     #expect(summary.flagged == 1 && summary.slow == 1)
-    #expect(summary.probed == 6) // the MKV isn't probed
+    #expect(summary.probed == 6) // the AVI is not probed
     #expect(try db.query("SELECT COUNT(*) AS n FROM libraries").first?.int("n") == 3) // music is skipped
 
     let episode = try #require(try db.query("SELECT * FROM items WHERE provider_id = 'e1'").first)
@@ -552,7 +542,7 @@ func sampleLibrary(_ provider: FakeProvider) {
     let db = try testDatabase()
     try db.run("INSERT INTO libraries (id, provider_id, name, locations) VALUES (1, 'videos', 'Videos', '[]')")
     try db.run("INSERT INTO video_groups (library_id, name, path, provider_id) VALUES (1, 'Course', '/videos/Course', 'folder')")
-    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { request in
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", personalAccount: .init(userID: "personal-user")), transport: { request in
         #expect(request.url?.path == "/Items")
         let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
         #expect(parts?.queryItems?.contains { $0.name == "ids" && $0.value == "folder" } == true)
@@ -568,7 +558,7 @@ func sampleLibrary(_ provider: FakeProvider) {
 
 @Test func fullSyncFailureNamesTheLibraryAndReasonWithoutLeakingDetails() async throws {
     let db = try testDatabase()
-    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture-secret", userID: "viewer"), transport: { request in
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture-secret", personalAccount: .init(userID: "personal-user")), transport: { request in
         let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
         let parent = parts?.queryItems?.first { $0.name == "parentId" }?.value
         switch (request.url!.path, parent) {
@@ -602,7 +592,7 @@ func sampleLibrary(_ provider: FakeProvider) {
 
 @Test func slowLibraryPagesAreRetriedSmallerInsteadOfFailingTheSync() async throws {
     let limits = LimitLog()
-    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { request in
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", personalAccount: .init(userID: "personal-user")), transport: { request in
         let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let limit = Int(query.first { $0.name == "limit" }?.value ?? "") ?? 0
         let start = Int(query.first { $0.name == "startIndex" }?.value ?? "") ?? 0
@@ -624,7 +614,7 @@ private actor LimitLog {
 }
 
 @Test func libraryPagesThatTimeOutAtTheSmallestSizeStillFail() async throws {
-    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { _ in
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", personalAccount: .init(userID: "personal-user")), transport: { _ in
         throw URLError(.timedOut)
     })
     await #expect(throws: URLError.self) {
@@ -633,7 +623,7 @@ private actor LimitLog {
 }
 
 @Test func itemsWithoutNamesGetStandInTitlesInsteadOfFailingTheSync() async throws {
-    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", userID: "viewer"), transport: { _ in
+    let provider = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture", apiKey: "fixture", personalAccount: .init(userID: "personal-user")), transport: { _ in
         HTTPResult(status: 200, data: Data(#"""
         {"Items":[
           {"Id":"s1","Name":"Show","Type":"Series","Path":"/tv/Show"},

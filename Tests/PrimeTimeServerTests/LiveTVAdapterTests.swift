@@ -21,7 +21,7 @@ import Testing
         case "/lineup.json":
             return HTTPResult(status: 200, data: Data(#"[{"GuideNumber":"101","GuideName":"Channel","URL":"http://source/stream?api_key=ignored"}]"#.utf8))
         case "/source-status":
-            return HTTPResult(status: 200, data: Data(#"{"sourceMode":"private","sourceAccess":"missing"}"#.utf8))
+            return HTTPResult(status: 200, data: Data(#"{"sourceAccess":"missing"}"#.utf8))
         default:
             Issue.record("Unexpected adapter probe path")
             return HTTPResult(status: 404, data: Data())
@@ -32,12 +32,11 @@ import Testing
             #expect(response.status == .ok)
             let body = String(buffer: response.body)
             let status = try JSONDecoder().decode(LiveTVViewingStatus.self, from: Data(body.utf8))
-            #expect(status.playbackCredential == "not configured")
             #expect(status.adapter == .reachable)
             #expect(status.tunerURL == "http://nas:8091")
             #expect(status.tunerCount == 2)
             #expect(status.channelCount == 1)
-            #expect(status.sourceMode == .private && status.sourceAccess == .missing)
+            #expect(status.sourceAccess == .missing)
             #expect(!body.contains("ignored"))
         }
     }
@@ -51,14 +50,14 @@ import Testing
         }
         return HTTPResult(status: 503, data: Data())
     }
-    let status = await partial.status(playbackCredential: "missing")
+    let status = await partial.status()
     #expect(status.adapter == .reachable)
     #expect(status.tunerCount == 1)
     #expect(status.tunerURL == nil)
     #expect(status.channelCount == nil)
 
     let unavailable = LiveTVAdapter(baseURL: base) { _ in HTTPResult(status: 302, data: Data()) }
-    #expect(await unavailable.status(playbackCredential: "missing").adapter == .unreachable)
+    #expect(await unavailable.status().adapter == .unreachable)
 }
 
 @Test func liveTVAdapterConfigurationRequiresAnOriginAndIsOptional() throws {

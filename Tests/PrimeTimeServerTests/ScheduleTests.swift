@@ -305,7 +305,7 @@ private func programs(_ airings: [AiringDraft]) -> [AiringDraft] { airings.filte
     for (start, end, hidden, group) in [(0, 300, false, "main"), (300, 400, true, "main"), (400, 500, true, "hidden"), (500, 600, true, "hidden-2"), (600, 900, false, "next")] {
         try db.run("INSERT INTO airings (channel_id, start, end, item_id, seq_index, guide_group, guide_hidden) VALUES (1, ?, ?, 1, 0, ?, ?)", start, end, group, hidden)
     }
-    let query = GuideQueries(db: db, provider: nil)
+    let query = GuideQueries(db: db)
     let merged = try query.airings(channelIDs: [1], from: 450, to: 460, merged: true)[1]!
     #expect(merged.count == 1 && merged[0].title == "Main program")
     #expect(merged[0].start.timeIntervalSince1970 == 0 && merged[0].end.timeIntervalSince1970 == 600)

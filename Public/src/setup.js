@@ -77,7 +77,7 @@ export function renderSetup(root, { channelCount: initialChannelCount = null, on
       : connection.failure === "unavailable" || connection.failure === "unchecked"
         ? "Could not check the connection. Try again."
         : connection.message || "Could not check the connection.";
-    const retry = !unconfigured && !["credentials", "userRequired"].includes(connection.failure);
+    const retry = !unconfigured && connection.failure !== "credentials";
     slot.innerHTML = `<p class="setup-state ${connection.ok ? "ok" : unconfigured ? "" : "bad"}" role="status">${h(message)}</p>
       ${retry ? `<button type="button" class="btn small" data-setup-retry>${connection.ok ? "Continue setup" : "Retry connection"}</button>` : ""}`;
     const button = slot.querySelector?.("[data-setup-retry]");

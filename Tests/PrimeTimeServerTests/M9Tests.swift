@@ -8,7 +8,7 @@ import PrimeTimeCore
 import Testing
 @testable import PrimeTimeServer
 
-@Test func nestedMigrationPreservesReferencesCoursesAndSubtreePlayback() throws {
+@Test func nestedMigrationPreservesReferencesAndSubtreeScheduling() throws {
     let db = try Database(path: ":memory:")
     try db.migrate(Array(migrations.prefix(7)))
     try db.run("INSERT INTO libraries (id, provider_id, name, kind, locations) VALUES (1, 'videos', 'Videos', 'homevideos', '[\"/videos\"]')")
@@ -33,17 +33,8 @@ import Testing
     #expect(try db.query("SELECT ref_id FROM channel_entries WHERE channel_id = ?", channelID).first?.int("ref_id") == 42)
     #expect(try CollectionStore(db: db).draft(id: collectionID)?.entries.first?.refID == 42)
     let sub = try #require(try db.query("SELECT id FROM video_groups WHERE path = '/videos/Course/Part_A'").first?.int("id"))
-    let detail = try #require(try OnDemandQueries(db: db, provider: nil).detail(kind: "videoGroup", id: 42))
-    #expect(detail.children.map(\.id) == [1, 2, 3, 4]) // old course order is unchanged
-    #expect(detail.folders?.count == 2)
-    #expect(detail.parent == nil)
-    let loose = try #require(try OnDemandQueries(db: db, provider: nil).detail(kind: "videoGroup", id: 43))
-    #expect(loose.children.map(\.id) == [5])
-    #expect(loose.folders?.isEmpty == true)
-    let child = try #require(try OnDemandQueries(db: db, provider: nil).detail(kind: "videoGroup", id: sub))
-    #expect(child.children.map(\.id) == [2, 3]) // underscore is a literal path character
-    #expect(child.parent?.id == 42)
     let index = try RuleIndex.load(db)
+    #expect(index.videosByGroup[43] == [5])
     #expect(index.videosByGroup[sub] == [2, 3])
     #expect(try ProgramList.expand([.init(kind: .videoGroup, refID: sub)], db: db).map(\.itemID) == [2, 3])
     #expect(try ProgramList.expand([.init(kind: .videoGroup, refID: 42)], db: db).map(\.itemID) == [1, 2, 3, 4])
@@ -57,33 +48,6 @@ import Testing
     try db.run("UPDATE items SET problems = 'container' WHERE id = 2")
     let flagged = try LibraryQueries(db: db).page(tab: .flagged, search: nil, genre: nil, sort: nil, offset: 0, limit: 20)
     #expect(flagged.entries.first?.usedBy == ["9 Course", "10 Part"])
-}
-
-@Test func travelPlaybackBaseKeepsProviderRequestsAndCredentialsIsolated() async throws {
-    let configuration = try JellyfinConfiguration(url: "http://internal:8096/jf", apiKey: "admin-fixture", userID: "user",
-                                                  playbackToken: "viewer+&fixture", playbackURL: "https://nas.tail.test/media")
-    let client = JellyfinClient(configuration: configuration) { request in
-        #expect(request.url?.host == "internal")
-        #expect(request.url?.path.hasPrefix("/jf/") == true)
-        if request.url?.path.hasSuffix("Users/Me") == true {
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "MediaBrowser Token=\"viewer+&fixture\"")
-            return HTTPResult(status: 200, data: Data(#"{"Id":"user","Policy":{"IsAdministrator":false,"EnableMediaPlayback":true}}"#.utf8))
-        }
-        #expect(request.value(forHTTPHeaderField: "Authorization") == "MediaBrowser Token=\"admin-fixture\"")
-        return HTTPResult(status: 206, data: Data([1]))
-    }
-    #expect(client.streamURL(itemID: "media") == nil)
-    await client.validatePlaybackCredential()
-    let url = try #require(client.streamURL(itemID: "media"))
-    #expect(url.host == "nas.tail.test" && url.path == "/media/Videos/media/stream.mp4")
-    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-    #expect(query?.first(where: { $0.name == "api_key" })?.value == "viewer+&fixture")
-    #expect(!url.absoluteString.contains("admin-fixture"))
-    #expect(url.absoluteString.contains("viewer%2B%26fixture"))
-    _ = try await client.readBytes(itemID: "media", range: 0...0)
-    for invalid in ["file:///tmp/x", "http://user:key@host", "http://host?key=x", "http://host/#x"] {
-        #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: "http://internal", apiKey: "key", playbackURL: invalid) }
-    }
 }
 
 /// Stateful transport exercises the real adapter's HTTP contract without touching a library.
@@ -136,7 +100,7 @@ private actor MirrorFixture {
 
 @Test func jellyfinMirrorRecoversRetriesAndProtectsOwnership() async throws {
     let fixture = MirrorFixture()
-    let client = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key", userID: "user")) { try await fixture.transport($0) }
+    let client = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key", personalAccount: .init(userID: "user"))) { try await fixture.transport($0) }
     await fixture.configure(loseCreateResponse: true)
     await #expect(throws: ConfigurationError.self) { try await client.mirrorCollection(marker: "owned", remoteID: nil, title: "Movies", itemIDs: ["m1"]) }
     _ = try await client.mirrorCollection(marker: "owned", remoteID: nil, title: "Movies", itemIDs: ["m1"])
@@ -163,7 +127,7 @@ private actor MirrorFixture {
     let fake = FakeProvider(); sampleLibrary(fake)
     await LibrarySync(db: db, provider: fake).runFull(trigger: "fixture")
     let fixture = MirrorFixture()
-    let provider = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key", userID: "user")) { try await fixture.transport($0) }
+    let provider = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key", personalAccount: .init(userID: "user"))) { try await fixture.transport($0) }
     let publisher = CollectionPublisher(db: db, provider: provider)
     var draft = CollectionDraft(title: "Smart shelf")
     draft.rule = SmartRule(expr: "MOVIE OR EPISODE")
@@ -191,11 +155,9 @@ private actor MirrorFixture {
     #expect(try await !other.status(id).message.contains("secret-value"))
 }
 
-@Test func jellyfinMirrorPublishesWithTheAPIKeyAloneWhenNoPlaybackUserIsSaved() async throws {
-    // The bundled install withdraws viewer sign-in, so a saved connection usually has no playback user.
+@Test func jellyfinMirrorPublishesWithTheAPIKeyAlone() async throws {
     let fixture = MirrorFixture()
-    let client = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key"),
-                                source: .saved) { try await fixture.transport($0) }
+    let client = JellyfinClient(configuration: try .init(url: "http://fixture.invalid/jf", apiKey: "fixture-key")) { try await fixture.transport($0) }
     _ = try await client.mirrorCollection(marker: "owned", remoteID: nil, title: "Movies", itemIDs: ["m1"])
     #expect(await fixture.members == ["m1"])
     #expect(await fixture.metadata["name"] == "Movies · PrimeTime")

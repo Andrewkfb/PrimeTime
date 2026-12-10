@@ -85,7 +85,6 @@ function setup({ detail, previews = () => ({ airings: [], timeZone: 'UTC' }), ro
     channelLineup: async () => lineupData,
     nextChannelNumber: async () => ({ number: nextNumber }),
     renumber: async body => { calls.push(['renumber', body]); return renumber?.(body); },
-    liveSettings: async () => ({ enabled: false }),
     channel: async id => { calls.push(['channel', id]); return structuredClone(channelDetail); },
     fillerFolders: async () => { calls.push(['fillerFolders']); return { folders: [] }; },
     fillerClips: async () => { calls.push(['fillerClips']); return { clips: [] }; },
@@ -110,7 +109,6 @@ function setup({ detail, previews = () => ({ airings: [], timeZone: 'UTC' }), ro
     createGroup: async name => { calls.push(['createGroup', name]); return { id: 4, name, channelCount: 0 }; },
     duplicateChannel: async id => { calls.push(['duplicateChannel', id]); return { channel: { id: 11, number: 106, name: 'Holidays (copy)' } }; },
     deleteChannel: async id => { calls.push(['deleteChannel', id]); },
-    liveStatus: async () => ({ status: null }),
   };
   const modules = ['entries.js', 'channel-lineup.js', 'schedule-timeline.js', 'channels.js'];
   if (withProgramming) modules.push('programming.js');

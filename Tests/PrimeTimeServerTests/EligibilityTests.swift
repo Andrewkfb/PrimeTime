@@ -33,22 +33,6 @@ private let aac = ProviderStream(type: "Audio", codec: "aac", isDefault: true)
     #expect(videoGroupOrder(["B/1.mp4", "A/1.mp4"]) == ["A/1.mp4", "B/1.mp4"])
 }
 
-@Test func eligibilityFlagsWhatAppleTVCantDirectPlay() {
-    #expect(Eligibility.problems(path: "/m/a.mp4", container: "mp4", streams: [h264, aac], missing: false, faststart: true) == [])
-    #expect(Eligibility.problems(path: "/m/a.M4V", container: "mov,mp4,m4a,3gp,3g2,mj2", streams: [h264, aac], missing: false, faststart: nil) == [])
-    #expect(Eligibility.problems(path: "/m/a.mkv", container: "mkv", streams: [h264, aac], missing: false, faststart: nil) == [.container])
-    let dts = ProviderStream(type: "Audio", codec: "dts", isDefault: true)
-    #expect(Eligibility.problems(path: "/m/a.mp4", container: "mp4", streams: [h264, dts, aac], missing: false, faststart: nil) == [.audio])
-    let mpeg2 = ProviderStream(type: "Video", codec: "mpeg2video", isDefault: true)
-    #expect(Eligibility.problems(path: "/m/a.mp4", container: "mp4", streams: [mpeg2, aac], missing: true, faststart: false)
-            == [.video, .missing, .faststart])
-    let hev1 = ProviderStream(type: "Video", codec: "hevc", codecTag: "hev1", isDefault: true)
-    #expect(Eligibility.problems(path: "/m/a.mp4", container: "mp4", streams: [hev1, aac], missing: false, faststart: true) == [.videoTag])
-    // A silent video still plays.
-    #expect(Eligibility.problems(path: "/m/a.mp4", container: "mp4", streams: [h264], missing: false, faststart: true) == [])
-    #expect(!MediaProblem.faststart.blocksPlayback)
-}
-
 @Test func fixCommandsMatchTheProblem() {
     let path = "/media/Movies/Bob's Movie.mkv"
     #expect(Eligibility.fixCommand(path: path, problems: [.container], streams: [h264, aac])
@@ -63,15 +47,15 @@ private let aac = ProviderStream(type: "Audio", codec: "aac", isDefault: true)
     #expect(Eligibility.advice(for: [.missing]).hasPrefix("Restore"))
 }
 
-@Test func tunerAcceptsMatroskaDTSAndHEVCWithEitherMP4Tag() {
+@Test func tunerEligibilityChecksFormatsAndRuntime() {
     let dts = ProviderStream(type: "Audio", codec: "dts", isDefault: true)
     let hev1 = ProviderStream(type: "Video", codec: "hevc", codecTag: "hev1", isDefault: true)
     #expect(Eligibility.problems(path: "/media/a.mkv", container: "mkv", streams: [h264, dts], missing: false,
-                                 faststart: nil, tunerMedia: true, runtimeTicks: 600_000_000).isEmpty)
+                                 faststart: nil, runtimeTicks: 600_000_000).isEmpty)
     #expect(Eligibility.problems(path: "/media/a.mp4", container: "mp4", streams: [hev1, aac], missing: false,
-                                 faststart: false, tunerMedia: true, runtimeTicks: 600_000_000) == [.faststart])
+                                 faststart: false, runtimeTicks: 600_000_000) == [.faststart])
     #expect(Eligibility.problems(path: "/media/a.mkv", container: "mkv", streams: [dts], missing: true,
-                                 faststart: nil, tunerMedia: true) == [.video, .missing, .runtime])
+                                 faststart: nil) == [.video, .missing, .runtime])
 }
 
 @Test func tunerResyncMakesSupportedFilesSchedulableAndPreservesCurrentAiring() async throws {
@@ -88,8 +72,11 @@ private let aac = ProviderStream(type: "Audio", codec: "aac", isDefault: true)
     unknown.kind = .movie
     unknown.runtimeTicks = nil
     provider.set(libraries: [moviesLibrary], items: [moviesLibrary.id: [mp4, mkv, unknown]], files: ["mp4": fastFile])
-    let legacy = LibrarySync(db: db, provider: provider)
-    await legacy.runFull(trigger: "test")
+    let initialSync = LibrarySync(db: db, provider: provider)
+    await initialSync.runFull(trigger: "test")
+    // Seed the older direct-play eligibility cache before testing the startup refresh.
+    try db.run("UPDATE settings SET value = 'false' WHERE key = 'tunerMediaEligibility'")
+    try db.run("UPDATE items SET problems = 'container' WHERE provider_id = 'mkv'")
     #expect(try LibraryQueries(db: db).counts().playable == 1)
 
     let entries = try ["mp4", "mkv", "unknown"].map { providerID -> ChannelEntry in
@@ -103,7 +90,7 @@ private let aac = ProviderStream(type: "Audio", codec: "aac", isDefault: true)
     let existing = try #require(db.query("SELECT id, item_id, end FROM airings WHERE channel_id = ? AND start <= ? AND end > ?",
                                         channel, timestamp, timestamp).first?.int("id"))
 
-    let upgraded = AppServices(provider: provider, db: db, playout: playout, usesPrivateTuner: true)
+    let upgraded = AppServices(provider: provider, db: db, playout: playout)
     #expect(await upgraded.sync.requiresMediaFormatRefresh())
     await upgraded.sync.runFull(trigger: "test")
     #expect(await !upgraded.sync.requiresMediaFormatRefresh())

@@ -4,12 +4,12 @@
 Environment:
   JELLYFIN_URL      Jellyfin base URL (required)
   JELLYFIN_API_KEY  the one server-side API key PrimeTime uses (required)
-  JELLYFIN_USER_ID  optional: the account PrimeTime reads favorites/watch history from.
-                    It may be an administrator. Without it, only metadata is checked.
+  JELLYFIN_PERSONAL_USER_ID  optional: account for favorites and watch history.
+                            It may be an administrator. Without it, only metadata is checked.
 
 Only GET/HEAD requests are sent, all with the API key, never following redirects. The output
 contains pass/fail fields, counts and codec names only: no URLs, IDs, names, paths, headers,
-tokens or response bodies. A legacy JELLYFIN_PLAYBACK_TOKEN is ignored.
+tokens or response bodies.
 """
 import json
 import os
@@ -36,7 +36,7 @@ class CheckFailed(Exception):
 def check():
     base = os.environ.get('JELLYFIN_URL', '').rstrip('/')
     key = os.environ.get('JELLYFIN_API_KEY', '')
-    user = os.environ.get('JELLYFIN_USER_ID', '').strip() or None
+    user = os.environ.get('JELLYFIN_PERSONAL_USER_ID', os.environ.get('JELLYFIN_USER_ID', '')).strip() or None
     parsed = urllib.parse.urlsplit(base)
     if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password
             or parsed.query or parsed.fragment):
@@ -44,7 +44,7 @@ def check():
     if not key.strip() or any(c in key for c in '\r\n"'):
         raise CheckFailed('Set JELLYFIN_API_KEY to the API key PrimeTime uses')
     if user and not all(c.isalnum() or c == '-' for c in user):
-        raise CheckFailed('JELLYFIN_USER_ID must be a Jellyfin user ID')
+        raise CheckFailed('JELLYFIN_PERSONAL_USER_ID must be a Jellyfin user ID')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def request(path, query=None, method='GET', headers=None, limit=2_000_000):

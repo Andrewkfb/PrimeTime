@@ -48,7 +48,7 @@ private func scratch() throws -> URL {
     }
     try Data("secret".utf8).write(to: root.appendingPathComponent("server.env"))
     try await services.playout.refreshAll()
-    let original = try GuideQueries(db: db, provider: provider).airings(channelIDs: [id], from: Int(clock.now.timeIntervalSince1970), to: Int(clock.now.timeIntervalSince1970) + 86400)
+    let original = try GuideQueries(db: db).airings(channelIDs: [id], from: Int(clock.now.timeIntervalSince1970), to: Int(clock.now.timeIntervalSince1970) + 86400)
     let backup = try Backups.export(db: db, directory: root.path)
     let decoded = try JSONDecoder().decode(BackupArchive.self, from: backup)
     #expect(decoded.files.count == 3)
@@ -73,9 +73,9 @@ private func scratch() throws -> URL {
     let playout = PlayoutService(db: restored, now: { clock.now })
     let reconnect = AppServices(provider: provider, db: restored, playout: playout)
     await reconnect.sync.runFull(trigger: "test")
-    let guide = try GuideQueries(db: restored, provider: provider).airings(channelIDs: [id], from: Int(clock.now.timeIntervalSince1970), to: Int(clock.now.timeIntervalSince1970) + 86400)
+    let guide = try GuideQueries(db: restored).airings(channelIDs: [id], from: Int(clock.now.timeIntervalSince1970), to: Int(clock.now.timeIntervalSince1970) + 86400)
     #expect(guide[id]?.map(\.itemID) == original[id]?.map(\.itemID))
-    let programmedGuide = try GuideQueries(db: restored, provider: provider).airings(channelIDs: [programmed], from: Int(clock.now.timeIntervalSince1970), to: Int(clock.now.timeIntervalSince1970) + 86400)
+    let programmedGuide = try GuideQueries(db: restored).airings(channelIDs: [programmed], from: Int(clock.now.timeIntervalSince1970), to: Int(clock.now.timeIntervalSince1970) + 86400)
     #expect(programmedGuide[programmed]?.isEmpty == false)
     #expect(try Data(contentsOf: target.appendingPathComponent("images/test.png")) == Data([137, 80, 78, 71]))
 }
@@ -132,42 +132,6 @@ private func scratch() throws -> URL {
     if version >= 5 { #expect(try db.query("SELECT programming FROM channels").first?.string("programming") == #"{"mode":"programmed","templates":[]}"#) }
 }
 
-@Test func playbackCredentialMustBeSeparateAndVerifiedNonAdmin() async throws {
-    #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: "http://nas", apiKey: "admin", playbackToken: "admin") }
-    for (policy, accepted) in [("false", true), ("true", false)] {
-        let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://nas", apiKey: "admin", userID: "viewer", playbackToken: "viewer-token")) { request in
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "MediaBrowser Token=\"viewer-token\"")
-            #expect(request.url?.path == "/Users/Me")
-            return HTTPResult(status: 200, data: Data("{\"Id\":\"viewer\",\"Policy\":{\"IsAdministrator\":\(policy),\"EnableMediaPlayback\":true}}".utf8))
-        }
-        #expect(client.streamURL(itemID: "id") == nil)
-        await client.validatePlaybackCredential()
-        #expect((client.streamURL(itemID: "id") != nil) == accepted)
-        #expect(client.streamURL(itemID: "id")?.absoluteString.contains("admin") != true)
-    }
-}
-
-@Test func playbackCredentialRecoversAfterTransientValidationFailure() async throws {
-    actor Responses {
-        var status = 200
-        func set(_ value: Int) { status = value }
-        func response() -> HTTPResult {
-            HTTPResult(status: status, data: Data(#"{"Id":"viewer","Policy":{"IsAdministrator":false,"EnableMediaPlayback":true}}"#.utf8))
-        }
-    }
-    let responses = Responses()
-    let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://fixture.invalid", apiKey: "fixture-admin", userID: "viewer", playbackToken: "fixture-viewer")) { _ in await responses.response() }
-    #expect(client.streamURL(itemID: "movie") == nil)
-    await client.validatePlaybackCredential()
-    #expect(client.streamURL(itemID: "movie") != nil)
-    await responses.set(503)
-    await client.validatePlaybackCredential()
-    #expect(client.streamURL(itemID: "movie") == nil)
-    await responses.set(200)
-    await client.validatePlaybackCredential()
-    #expect(client.streamURL(itemID: "movie") != nil)
-}
-
 @Test func batchUndoUsesFreshMetadataAndProtectsLaterChanges() async throws {
     let (db, provider, services, _) = try await playoutFixture()
     let id = try itemID(db, "m1")
@@ -186,17 +150,6 @@ private func scratch() throws -> URL {
     #expect(try await provider.items(ids: ["m1"]).first?.tags == ["fresh"])
 }
 
-@Test func quotaPersistsAndResetsAtPacificMidnight() throws {
-    let db = try Database(path: ":memory:"); try db.migrate()
-    let budget = YouTubeBudget(db: db)
-    let before = ISO8601DateFormatter().date(from: "2026-10-24T06:59:59Z")!
-    try budget.reserve(at: before)
-    #expect(try YouTubeBudget(db: db).used(at: before) == 1)
-    #expect(try budget.used(at: before.addingTimeInterval(1)) == 0)
-    try db.run("UPDATE youtube_quota SET used = ?", YouTubeBudget.limit)
-    #expect(throws: LiveError.self) { try budget.reserve(at: before) }
-}
-
 @Test func operationLogsRotateWithinBudget() throws {
     let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
     let log = OperationLog(directory: root.path, maxBytes: 100, generations: 2)
@@ -209,14 +162,13 @@ private func scratch() throws -> URL {
 @Test func operationLogsAreReadableNewestFirstAcrossGenerations() async throws {
     let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
     let db = try Database(path: ":memory:"); try db.migrate()
-    let channel = try ChannelStore(db: db).create(ChannelDraft(name: "Creator"), now: isoNow())
     let log = OperationLog(directory: root.path, maxBytes: 200, generations: 2)
     log.record(.startup, outcome: .started)
     for _ in 0..<5 { log.record(.sync, outcome: .succeeded) }
-    log.record(.live, outcome: .live, id: channel)
-    log.record(.playback, outcome: .failed, id: 999)
+    log.record(.nightly, outcome: .succeeded)
+    log.record(.batch, outcome: .failed, id: 999)
     let recent = log.recent(limit: 100)
-    #expect(recent.first?.event == "playback" && recent.dropFirst().first?.event == "live")
+    #expect(recent.first?.event == "batch" && recent.dropFirst().first?.event == "nightly")
     #expect(log.recent(limit: 3).count == 3)
     let services = AppServices(provider: nil, db: db, configDirectory: root.path, log: log)
     try await Application(router: makeRouter(services: services)).test(.router) { client in
@@ -224,15 +176,15 @@ private func scratch() throws -> URL {
             #expect(response.status == .ok)
             let page = try JSONDecoder().decode(OperationLogPage.self, from: Data(response.body.readableBytesView))
             #expect(page.available && page.entries.count == 2)
-            #expect(page.entries[0].event == "playback" && page.entries[0].id == 999 && page.entries[0].subject == nil)
-            #expect(page.entries[1].subject == "Creator")
+            #expect(page.entries[0].event == "batch" && page.entries[0].id == 999 && page.entries[0].subject == nil)
+            #expect(page.entries[1].event == "nightly")
         }
         try await client.execute(uri: "/api/system/logs/download", method: .get) { response in
             #expect(response.status == .ok)
             #expect(response.headers[.contentDisposition]?.contains("primetime-operations.jsonl") == true)
             let lines = String(decoding: Data(response.body.readableBytesView), as: UTF8.self).split(separator: "\n")
             #expect(lines.count == recent.count)
-            #expect(lines.last?.contains("playback") == true)
+            #expect(lines.last?.contains("batch") == true)
         }
     }
     let unlogged = AppServices(provider: nil, db: db, configDirectory: root.path)
@@ -276,7 +228,7 @@ private func scratch() throws -> URL {
     let playout = PlayoutService(db: db, now: { now })
     let start = Date(); try await playout.refreshAll(); let buildSeconds = Date().timeIntervalSince(start)
     let guideStart = Date()
-    let guide = try GuideQueries(db: db, provider: nil).airings(channelIDs: channels, from: 1_800_000_000, to: 1_800_086_400, merged: true)
+    let guide = try GuideQueries(db: db).airings(channelIDs: channels, from: 1_800_000_000, to: 1_800_086_400, merged: true)
     let bytes = try JSONEncoder().encode(guide).count
     let guideSeconds = Date().timeIntervalSince(guideStart)
     var usage = rusage()
@@ -300,47 +252,6 @@ private func scratch() throws -> URL {
     print("PERFORMANCE: 50 channels (25 Simple, 25 Programmed) / 7 days build=\(buildSeconds)s; 24h guide=\(guideSeconds)s bytes=\(bytes); processPeakRSSBytes=\(peakRSSBytes)")
 }
 
-private actor QuotaFixture {
-    var calls = 0
-    func send(_ request: URLRequest) throws -> Data {
-        let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
-        if request.url!.host == "www.youtube.com" {
-            let channel = parts.queryItems!.first { $0.name == "channel_id" }!.value!
-            let index = Int(channel.suffix(2))!
-            // A normal catalogue plus one live stream for each of 50 creators.
-            let ids = (0..<15).map { String(format: "%02d%09d", index, $0) }
-            return Data(("<feed xmlns:yt=\"http://www.youtube.com/xml/schemas/2015\">" + ids.map { "<entry><yt:videoId>\($0)</yt:videoId></entry>" }.joined() + "</feed>").utf8)
-        }
-        calls += 1
-        let ids = parts.queryItems!.first { $0.name == "id" }!.value!.split(separator: ",").map(String.init)
-        #expect(ids.count <= 50)
-        let items: [[String: Any]] = ids.map { id in
-            let live = id.hasSuffix("000000000")
-            return ["id": id, "snippet": ["title": "Test", "liveBroadcastContent": live ? "live" : "none"],
-                    "liveStreamingDetails": live ? ["actualStartTime": "2026-10-24T00:00:00Z"] : [:]]
-        }
-        return try JSONSerialization.data(withJSONObject: ["items": items])
-    }
-}
-
-@Test func fiftyCreatorsStayWithinDailyQuota() async throws {
-    let fixture = QuotaFixture()
-    let db = try Database(path: ":memory:"); try db.migrate()
-    try SettingsStore(db: db).setLiveEnabled(true)
-    let monitor = LiveMonitor(configuration: try LiveConfiguration(environment: ["YOUTUBE_API_KEY": "test"]), http: LiveHTTP(send: { try await fixture.send($0) }), db: db)
-    let creators = try (0..<50).map { try LiveCreator(url: "UC12345678901234567890" + String(format: "%02d", $0)) }
-    // Execute a full day of two-minute refreshes; avoid wall-clock sleeps between polling rounds.
-    for _ in 0..<720 {
-        await withTaskGroup(of: Void.self) { group in
-            for (id, creator) in creators.enumerated() { group.addTask { await monitor.refresh(channelID: id, creator: creator) } }
-        }
-    }
-    let calls = await fixture.calls
-    #expect(calls >= 720 && calls < 2000)
-    #expect(try YouTubeBudget(db: db).used() == calls)
-    #expect(await monitor.status(channelID: 0, creator: creators[0]).state == "live")
-}
-
 @Test func operationalRoutesExportStateAndShowLowHorizons() async throws {
     let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
     let db = try Database(path: ":memory:"); try db.migrate()
@@ -351,7 +262,7 @@ private actor QuotaFixture {
             #expect(response.status == .ok)
             let status = try JSONDecoder().decode(SystemStatus.self, from: Data(response.body.readableBytesView))
             #expect(status.channels.first?.warning == true)
-            #expect(status.playbackCredential == "not configured")
+            #expect(!status.jellyfinConfigured)
         }
         try await client.execute(uri: "/api/system/backup", method: .get) { response in
             #expect(response.status == .ok)

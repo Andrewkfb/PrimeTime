@@ -1,11 +1,11 @@
-// Settings → health summary: turns /api/system/status (plus whether experimental live streaming is on)
+// Settings → health summary: turns /api/system/status
 // into a short list of problems, each with one direct fix. Pure apart from escaping, so it is testable
 // without a browser. Shows no credentials: the status API never returns any.
 import { escapeHTML as h, formatDateTime } from "./main.js";
 
 // In-page Settings destinations a health action may jump to.
 export const SETTINGS_TARGETS = ["settings-channels", "settings-integrations", "settings-library", "settings-system",
-  "groups-panel", "live-panel", "integrations-panel", "jellyfin-panel", "batches-panel", "backup-panel",
+  "groups-panel", "integrations-panel", "jellyfin-panel", "batches-panel", "backup-panel",
   "system-panel", "logs-panel", "playout-panel"];
 
 const MAX_CHANNELS = 3;
@@ -15,21 +15,13 @@ const days = (seconds) => (seconds / 86400).toFixed(1);
 const time = (run) => run ? Date.parse(run.finishedAt || run.startedAt || "") : NaN;
 
 /// Returns problems before warnings.
-export function healthItems(status, { liveEnabled = false } = {}) {
+export function healthItems(status) {
   const items = [];
-  const credential = status.playbackCredential;
   const connection = (label) => settingsLink("jellyfin-panel", label);
-  // The password-based playback user is no longer part of setup. Older servers still report it; only an
-  // unconfigured connection or a saved legacy user that fails verification needs attention here.
-  if (credential === "not configured") {
+  if (!status.jellyfinConfigured) {
     items.push({ level: "problem", title: "Jellyfin is not connected",
       detail: "Connect Jellyfin to sync your library and create channels.", action: connection("Connect Jellyfin") });
-  } else if (credential === "unverified or unavailable") {
-    items.push({ level: "warning", title: "The legacy playback user couldn't be verified",
-      detail: "Check that Jellyfin is running. Then confirm tuning in Jellyfin from Settings → Integrations.",
-      action: settingsLink("integrations-panel", "Check Watch in Jellyfin") });
-  }
-  if (credential !== "not configured" && !status.jellyfinVersion) {
+  } else if (!status.jellyfinVersion) {
     items.push({ level: "warning", title: "Jellyfin didn't respond",
       detail: "PrimeTime couldn't reach Jellyfin just now. Check that Jellyfin is running and its address is right.",
       action: connection("Check the Jellyfin connection") });
@@ -71,12 +63,6 @@ export function healthItems(status, { liveEnabled = false } = {}) {
     items.push({ level: "warning", title: "Operation logs can't be written",
       detail: "PrimeTime keeps working, but new events won't be recorded. Check that the config folder is writable.",
       action: settingsLink("logs-panel", "Open logs") });
-  }
-  // Experimental live services only matter when live streaming is on.
-  if (liveEnabled && status.live?.sidecar === "unavailable") {
-    items.push({ level: "warning", title: "The live stream resolver isn't reachable",
-      detail: "Live creator channels show their fallback schedule until the Streamlink sidecar container is running.",
-      action: settingsLink("live-panel", "Open live streaming") });
   }
   return items.sort((a, b) => (a.level === b.level ? 0 : a.level === "problem" ? -1 : 1));
 }

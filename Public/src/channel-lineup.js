@@ -73,12 +73,12 @@ export function renderChannelLineup(el, data, { memory, isDisposed, isDirty, res
     }));
   }
 
-  function rowHTML({ channel, currentTitle, isLive, hasScheduledMedia, missingEntries, horizonSeconds }, groupNames) {
+  function rowHTML({ channel, currentTitle, hasScheduledMedia, missingEntries, horizonSeconds }, groupNames) {
     const { id, number, name, logoURL, favorite, groupIDs, entryCount } = channel;
     const health = [];
     if (!entryCount) health.push("No entries");
     if (missingEntries) health.push(`${missingEntries} missing ${missingEntries === 1 ? "entry" : "entries"}`);
-    if (!hasScheduledMedia && entryCount) health.push(isLive ? "No fallback scheduled" : "Nothing playable scheduled");
+    if (!hasScheduledMedia && entryCount) health.push("Nothing playable scheduled");
     if (hasScheduledMedia && horizonSeconds < LOW_SCHEDULE) health.push("Schedule running low");
     return `<tr>
       <th scope="row"><a class="lineup-channel" href="#/channels/${id}" data-open-channel="${id}">

@@ -7,15 +7,11 @@ import Hummingbird
 struct LiveTVViewingStatus: ResponseCodable {
     enum AdapterState: String, Codable { case notConfigured, unreachable, reachable }
 
-    var playbackCredential: String
     var adapter: AdapterState
     var tunerURL: String?
     var tunerCount: Int?
     var channelCount: Int?
-    var sourceMode: SourceMode?
     var sourceAccess: TunerSourceAccess?
-
-    enum SourceMode: String, Codable { case `private`, legacy }
 }
 
 /// Probes only the deployment-configured adapter's fixed discovery and lineup paths.
@@ -32,7 +28,6 @@ struct LiveTVAdapter: Sendable {
     }
 
     private struct SourceStatus: Decodable {
-        let sourceMode: LiveTVViewingStatus.SourceMode
         let sourceAccess: TunerSourceAccess
     }
 
@@ -63,18 +58,18 @@ struct LiveTVAdapter: Sendable {
         return HTTPResult(status: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
     }
 
-    func status(playbackCredential: String) async -> LiveTVViewingStatus {
+    func status() async -> LiveTVViewingStatus {
         async let lineup = read([Channel].self, path: "lineup.json")
         async let source = read(SourceStatus.self, path: "source-status")
         let discovery = await read(Discovery.self, path: "discover.json")
         guard let discovery, discovery.ModelNumber == "HDHR-PrimeTime" else {
-            return .init(playbackCredential: playbackCredential, adapter: .unreachable)
+            return .init(adapter: .unreachable)
         }
         let sourceStatus = await source
-        return .init(playbackCredential: playbackCredential, adapter: .reachable,
+        return .init(adapter: .reachable,
                      tunerURL: Self.origin(discovery.BaseURL)?.absoluteString,
                      tunerCount: (1...4).contains(discovery.TunerCount) ? discovery.TunerCount : nil,
-                     channelCount: await lineup?.count, sourceMode: sourceStatus?.sourceMode, sourceAccess: sourceStatus?.sourceAccess)
+                     channelCount: await lineup?.count, sourceAccess: sourceStatus?.sourceAccess)
     }
 
     private func read<Value: Decodable & Sendable>(_ type: Value.Type, path: String) async -> Value? {
@@ -87,11 +82,9 @@ struct LiveTVAdapter: Sendable {
 
 func addLiveTVViewingRoute(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
     api.get("setup/jellyfin-live-tv") { _, _ -> LiveTVViewingStatus in
-        let playback = services.usesPrivateTuner ? "not required"
-            : (services.provider as? JellyfinClient)?.playbackCredentialState() ?? "not configured"
         guard let adapter = services.liveTVAdapter else {
-            return .init(playbackCredential: playback, adapter: .notConfigured)
+            return .init(adapter: .notConfigured)
         }
-        return await adapter.status(playbackCredential: playback)
+        return await adapter.status()
     }
 }
