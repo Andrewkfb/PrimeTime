@@ -50,6 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from xml.etree import ElementTree
 
 import livetv_docker as containers
 
@@ -970,7 +971,7 @@ def import_live_tv(report, jf, tuner, pt):
                                                      "ImportFavoritesOnly": False, "AllowHWTranscoding": False,
                                                      "EnableStreamLooping": False, "TunerCount": 1}, expect=(200,))
         report.check("Jellyfin accepts HDHomeRun tuner", bool(host and host.get("Id")))
-        provider = jf.post("/LiveTv/ListingProviders", admin, {"Type": "xmltv", "Path": pt + "/api/guide.xml",
+        provider = jf.post("/LiveTv/ListingProviders", admin, {"Type": "xmltv", "Path": pt + "/api/guide.xml?days=1",
                                                                "EnableAllTuners": True},
                            query={"validateListings": "false", "validateLogin": "false"}, expect=(200,))
         report.check("Jellyfin accepts XMLTV guide", bool(provider and provider.get("Id")))
@@ -1179,7 +1180,9 @@ def sync_library(pt):
 
 
 def xmltv_channel_ids(pt):
-    status, _, guide = http("GET", pt + "/api/guide.xml?days=1")
+    # Channel IDs are independent of merged programme blocks. The old image's merged
+    # guide can be slow with a dense schedule of short fixture clips.
+    status, _, guide = http("GET", pt + "/api/guide.xml?days=1&raw=1")
     if status != 200:
         raise HarnessError(f"XMLTV guide returned HTTP {status}")
     return sorted(node.attrib["id"] for node in ElementTree.fromstring(guide).findall("channel"))
@@ -1270,12 +1273,12 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
                                                           "playback": "order"})
     collection_id = collection["id"]
     collection_url = f"/api/collections/{collection_id}"
-    from_collection = js("POST", pt + collection_url + "/channel", body={"kind": "primeCollection"})
+    from_collection = js("POST", pt + collection_url + "/channel", body={"kind": "pcollection"})
     lineup_id = from_collection["channel"]["id"]
     schedule = {"mode": "programmed", "keepPartsTogether": False}
     js("PUT", pt + f"/api/channels/{lineup_id}",
        body={"name": "Harness Collection", "number": 101, "programming": schedule,
-             "entries": [{"kind": "primeCollection", "refID": collection_id}]})
+             "entries": [{"kind": "pcollection", "refID": collection_id}]})
 
     def channel(name, number, entries, **extra):
         data = js("POST", pt + "/api/channels", body=dict(name=name, number=number, entries=entries, **extra))
@@ -1295,7 +1298,7 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
     retired_id = retired_collection["id"]
     watched_sort = [row["itemID"] for row in retired_collection["plays"]]
     report.check("previous Date Watched sort resolved newest first", watched_sort == legacy_refs[::-1])
-    watch_id = channel("Harness Watched", 103, [retired_rule, {"kind": "primeCollection", "refID": retired_id}])
+    watch_id = channel("Harness Watched", 103, [retired_rule, {"kind": "pcollection", "refID": retired_id}])
     creator_id = channel("Harness Creator Fallback", 104, movies, liveCreator={
         "url": "https://www.twitch.tv/primetimeacceptancefixture", "platform": "twitch", "quality": "best"})
     report.check("previous Twitch creator has scheduled fallback",
