@@ -822,6 +822,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.write_response(response, head=self.command == "HEAD")
 
+    def _write_all(self, data: Any) -> None:
+        _send_all(self.connection.send, data)
+
     def write_response(self, response: Response, head: bool) -> None:
         status = response.status
         headers = list(response.headers)
@@ -849,15 +852,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 return
             if fixed:
                 if body:
-                    self.wfile.write(body)
+                    self._write_all(body)
                 return
             for chunk in body:  # type: ignore[union-attr]
                 if not chunk:
                     continue
                 if chunked:
-                    self.wfile.write(b"%x\r\n" % len(chunk) + bytes(chunk) + b"\r\n")
+                    self._write_all(b"%x\r\n" % len(chunk) + bytes(chunk) + b"\r\n")
                 else:
-                    self.wfile.write(chunk)
+                    self._write_all(chunk)
             if chunked:
                 self.wfile.write(b"0\r\n\r\n")
         except OSError:
@@ -872,6 +875,33 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     close()
                 except Exception:  # noqa: BLE001
                     pass
+
+
+def _send_all(send: Callable[[Any], int], data: Any) -> None:
+    """Sends `data` with `send` (a socket's `send`, which reports how much it took) in slices of at most
+    `_SEND_SLICE` bytes, waiting and retrying when the kernel answers ENOBUFS.
+
+    A single `sendall` of a large body (a 60 MB backup, say) can fail with ENOBUFS on macOS when the kernel cannot
+    allocate socket buffers, and `sendall` does not say how much it already sent, so the response was cut short.
+    Hummingbird (SwiftNIO) writes in pieces and waits for the socket instead, so the whole body arrives."""
+    view = memoryview(data).cast("B")
+    offset = 0
+    retries = 0
+    while offset < len(view):
+        try:
+            sent = send(view[offset:offset + _SEND_SLICE])
+        except OSError as error:
+            if error.errno != errno.ENOBUFS or retries >= _SEND_RETRIES:
+                raise
+            retries += 1
+            time.sleep(0.01 * retries)
+            continue
+        retries = 0
+        offset += sent
+
+
+_SEND_SLICE = 256 * 1024
+_SEND_RETRIES = 50
 
 
 def _head(status: int, headers: list[tuple[str, str]]) -> bytes:

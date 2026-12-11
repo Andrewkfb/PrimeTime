@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.client
 import io
 import os
@@ -13,6 +14,7 @@ import unittest
 from dataclasses import dataclass
 from http import HTTPStatus
 
+from primetime import web
 from primetime.web import FileMiddleware, HTTPError, Request, Response, Router, Server, UnixServer, percent_decode
 from support import RunningServer, scratch
 
@@ -358,6 +360,48 @@ class ServerLifecycleTests(unittest.TestCase):
         self.addCleanup(os.remove, path)
         with self.assertRaises(OSError):
             UnixServer(routes(), path)
+
+
+class LargeResponseTests(unittest.TestCase):
+    """Found by Scripts/compare-servers.py: a 60 MB backup sent with one `sendall` failed with ENOBUFS on macOS and
+    reached the client cut short, while the Swift server delivered it whole."""
+
+    def test_bodies_go_out_in_slices_and_enobufs_is_retried_without_duplicating_bytes(self):
+        received = bytearray()
+        sizes = []
+        failures = iter([True, False, False, True, True])
+
+        def send(piece):
+            if next(failures, False):
+                raise OSError(errno.ENOBUFS, "No buffer space available")
+            taken = min(len(piece), 100_000)  # The kernel may take part of a slice.
+            sizes.append(len(piece))
+            received.extend(piece[:taken])
+            return taken
+
+        body = bytes(range(256)) * 4096  # 1 MiB
+        web._send_all(send, body)
+        self.assertEqual(bytes(received), body)
+        self.assertLessEqual(max(sizes), web._SEND_SLICE)
+
+    def test_other_send_errors_still_end_the_response(self):
+        def send(piece):
+            raise OSError(errno.EPIPE, "Broken pipe")
+
+        with self.assertRaises(OSError):
+            web._send_all(send, b"x" * 10)
+
+    def test_a_large_body_arrives_whole(self):
+        body = os.urandom(24 * 1024 * 1024)
+        router = Router()
+        router.get("big", lambda request: Response(200, [("Content-Type", "application/json")], body))
+        server = RunningServer(self, router)
+        connection = server.connection()
+        connection.request("GET", "/big")
+        response = connection.getresponse()
+        self.assertEqual(response.getheader("Content-Length"), str(len(body)))
+        self.assertEqual(response.read(), body)
+        connection.close()
 
 
 if __name__ == "__main__":
