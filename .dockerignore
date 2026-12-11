@@ -1,9 +1,12 @@
 **
-!dist/
-!dist/PrimeTimeServer
 !docker/
 !docker/Dockerfile
+!Sources/primetime/
+!Sources/primetime/**
 !Public/
 !Public/**
 !docker/jellyfin-live-tv/
 !docker/jellyfin-live-tv/adapter.py
+Sources/primetime/PORTING.md
+**/__pycache__
+**/*.pyc

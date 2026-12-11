@@ -44,10 +44,11 @@ To stop only the tuner, run `docker compose -f docker-compose.ghcr.yml stop jell
 
 ### Upgrading from a standalone container
 
-1. Record the existing image tag, port binding, config mount and private environment settings. The Linux upgrade check uses `ghcr.io/andrewkfb/primetime:sha-445e15e`.
+1. Record the existing image tag, port binding, config mount and private environment settings.
 2. Stop the standalone container. Make a private copy of the **entire** host directory mounted at `/config`, preserving file ownership and permissions. This includes `credentials.json` on installs set up in the browser. A downloaded PrimeTime backup excludes that file.
-3. Set `PRIMETIME_CONFIG_DIR` to the original directory and `PRIMETIME_BIND_IP` to the host's LAN IP. Pin the new `PRIMETIME_TAG`. Keep the saved Jellyfin connection or supply the same `JELLYFIN_URL`, `JELLYFIN_API_KEY` and previous `JELLYFIN_USER_ID` in the private Compose environment. Compose uses that user ID as the default personal-data account. Remove the obsolete playback-token setting.
-4. Run the GHCR install commands above. PrimeTime migrates the database in place. Confirm the existing lineup, then add the HDHomeRun tuner and XMLTV guide to Jellyfin if this is the first tuner install.
+3. Set `PRIMETIME_CONFIG_DIR` to the original directory and `PRIMETIME_BIND_IP` to the host's LAN IP. Keep the saved Jellyfin connection or supply the same `JELLYFIN_URL`, `JELLYFIN_API_KEY` and previous `JELLYFIN_USER_ID` in the private Compose environment. Compose uses that user ID as the default personal-data account. Remove the obsolete playback-token setting.
+4. Pin `PRIMETIME_TAG=sha-7221078` and run the GHCR install commands above. That release migrates the database in place; later images refuse an older schema and name that tag. Confirm the existing lineup, then add the HDHomeRun tuner and XMLTV guide to Jellyfin if this is the first tuner install.
+5. Pin the new tag and run the install commands again. `sha-7221078` and the current images use the same database schema (12).
 
 ### Rollback
 
@@ -55,9 +56,11 @@ To stop only the tuner, run `docker compose -f docker-compose.ghcr.yml stop jell
 2. Move the upgraded config directory aside. Restore the entire pre-upgrade copy at the original path with its ownership and permissions. The previous image refuses the newer database schema.
 3. Start the previous standalone container with its original tag, config mount, port binding and private environment settings. For an earlier Compose install, restore its Compose file and use its pinned tag. Confirm the Jellyfin connection and lineup, then disable the new tuner and guide in Jellyfin if you added them during the upgrade.
 
+From the current image back to `sha-7221078` or another schema-12 release, the database needs no restore. To roll back, run `docker compose down`, set `PRIMETIME_TAG` to the previous tag and run `up -d` on the same config directory. The Linux upgrade check switches a `sha-7221078` install to the new image and back this way.
+
 ### Local source build
 
-Build the static server (`Scripts/build-linux.sh`) and then the image from the repository root:
+Build the image from the repository root. It copies the Python server from `Sources/primetime`:
 
 ```sh
 docker build --platform linux/amd64 -f docker/Dockerfile -t primetime:local .
@@ -112,7 +115,7 @@ Origins must be HTTP(S), without embedded credentials, query, fragment or path p
 
 PrimeTime's **Watch in Jellyfin** status checks use the internal `PRIMETIME_LIVETV_ADAPTER_URL` on the **PrimeTime server**, which Compose defaults to `http://jellyfin-live-tv:8091`. The tuner address shown to users comes from the tuner's advertised public origin when available.
 
-The image is based on Python `3.13.13-alpine3.22` with Alpine FFmpeg `6.1.2-r2`. It is built for `linux/amd64` only. The PrimeTime server is a static binary and does not depend on the base image. Record the deployed image digest. Update pins deliberately and rerun the tests below plus real Jellyfin boundary/recovery acceptance. FFmpeg's build includes GPL components (libx264); retain its license/source obligations when redistributing the image. These instructions publish nothing.
+The image is based on Python `3.13.13-alpine3.22` with Alpine FFmpeg `6.1.2-r2`. It is built for `linux/amd64` only. The PrimeTime server is the standard-library Python package from `Sources/primetime`, run by the image's Python through the `/usr/local/bin/PrimeTimeServer` wrapper. Record the deployed image digest. Update pins deliberately and rerun the tests below plus real Jellyfin boundary/recovery acceptance. FFmpeg's build includes GPL components (libx264); retain its license/source obligations when redistributing the image. These instructions publish nothing.
 
 ## Verification
 

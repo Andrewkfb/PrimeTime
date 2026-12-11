@@ -7,8 +7,8 @@ import subprocess
 import uuid
 
 
-def docker(*args, env=None, check=True):
-    result = subprocess.run(["docker", *map(str, args)], env=env, capture_output=True, timeout=300)
+def docker(*args, env=None, check=True, timeout=300):
+    result = subprocess.run(["docker", *map(str, args)], env=env, capture_output=True, timeout=timeout)
     if check and result.returncode:
         # Arguments, stdout and stderr may include generated credentials.
         raise RuntimeError(f"Docker {args[0]} exited with status {result.returncode}")
@@ -62,18 +62,6 @@ def make_config(path):
 def copy_config(source, destination):
     """Copy a stopped config tree, including the file owners and protected credentials."""
     subprocess.run(["cp", "-a", str(source), str(destination)], check=True, capture_output=True)
-
-
-class Standalone:
-    def __init__(self, image, network, config, connection):
-        self.name = network.name + "-old"
-        env = dict(os.environ, **connection)
-        settings = [argument for name in connection for argument in ("--env", name)]
-        docker("run", "-d", "--rm", "--name", self.name, "--network", network.name, "--publish", "127.0.0.1:8090:8090",
-               "--mount", f"type=bind,src={config},dst=/config", *settings, image, env=env)
-
-    def stop(self):
-        docker("stop", self.name, check=False)
 
 
 # Use the tuner's own UID/GID and socket mount to make private requests. No socket is exposed to the host.
@@ -170,5 +158,6 @@ networks:
         for log in self.config.rglob("*.jsonl"):
             yield log.name, log.read_text(errors="replace")
 
-    def stop(self):
-        docker(*self.command, "down", "--volumes", "--timeout", "5", env=self.env, check=False)
+    def stop(self, volumes=True):
+        # Without volumes this is the documented `docker compose down`: the tuner volume stays for the next start.
+        docker(*self.command, "down", *(["--volumes"] if volumes else []), "--timeout", "5", env=self.env, check=False)
