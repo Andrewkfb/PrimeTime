@@ -285,6 +285,10 @@ class LibraryQueries:
             pattern = "%" + self.like_escaped(search) + "%"
             values += [pattern, pattern]
         total = _first_int(self.db.query(f"SELECT COUNT(*) AS n FROM video_groups g WHERE {condition}", *values))
+        # PERFORMANCE: Swift joins `items v ON v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id)`,
+        # which re-runs the view for every group and item pair (about 14 s on the NAS library). Joining the view's rows
+        # first gives the same groups, aggregates and order: an item belongs to a group at most once, and the extra
+        # NULL rows for missing items are ignored by COUNT/SUM/MAX and add 0 to the CASE sums.
         rows = self.db.query(f"""
             SELECT g.id, g.name, l.name AS library_name,
               COUNT(v.id) AS videos, SUM(v.runtime_ticks) AS runtime, MAX(v.date_added) AS added,
@@ -292,7 +296,7 @@ class LibraryQueries:
               SUM(CASE WHEN v.problems = 'faststart' THEN 1 ELSE 0 END) AS slow,
               {LibrarySQL.first_video}
             FROM video_groups g JOIN libraries l ON l.id = g.library_id
-            LEFT JOIN items v ON v.id IN (SELECT item_id FROM video_group_members WHERE group_id = g.id) AND v.missing = 0
+            LEFT JOIN video_group_members m ON m.group_id = g.id LEFT JOIN items v ON v.id = m.item_id AND v.missing = 0
             WHERE {condition} GROUP BY g.id ORDER BY g.name COLLATE NOCASE LIMIT ? OFFSET ?
             """, *values, limit, offset)
         return LibraryPage(total=total, offset=offset, entries=[self._group_entry(row) for row in rows])

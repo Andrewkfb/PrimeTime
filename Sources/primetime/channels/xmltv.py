@@ -4,6 +4,9 @@ here."""
 from __future__ import annotations
 
 import math
+import re
+import time as _time
+from collections.abc import Callable
 from datetime import datetime
 
 from primetime.core.channels import Airing, ChannelSummary, GuideResponse
@@ -28,48 +31,67 @@ class XMLTV:
 
     @staticmethod
     def render(guide: GuideResponse, base_url: str | None) -> str:
-        out = '<?xml version="1.0" encoding="UTF-8"?>\n'
-        out += '<tv generator-info-name="PrimeTime">\n'
-        for entry in guide.channels:
-            channel = entry.channel
-            out += f'  <channel id="{XMLTV.attribute(XMLTV.channel_id(channel.id))}">\n'
-            out += f"    <display-name>{XMLTV.text(channel.name)}</display-name>\n"
-            out += f"    <display-name>{channel.number}</display-name>\n"
-            icon = XMLTV._absolute(channel.logoURL, base_url)
-            if icon is not None:
-                out += f'    <icon src="{XMLTV.attribute(icon)}"/>\n'
-            out += "  </channel>\n"
-        for entry in guide.channels:
-            for airing in entry.airings:
-                if airing.end > airing.start:
-                    out += XMLTV._programme(airing, entry.channel, base_url)
-        return out + "</tv>\n"
+        return b"".join(XMLTV.render_chunks(guide, base_url)).decode("utf-8")
 
     @staticmethod
-    def _programme(airing: Airing, channel: ChannelSummary, base_url: str | None) -> str:
-        out = (f'  <programme start="{XMLTV.time(airing.start)}" stop="{XMLTV.time(airing.end)}" '
-               f'channel="{XMLTV.attribute(XMLTV.channel_id(channel.id))}">\n')
-        out += f"    <title>{XMLTV.text(airing.title)}</title>\n"
+    def render_chunks(guide: GuideResponse, base_url: str | None) -> list[bytes]:
+        """`render` as UTF-8 chunks (one per channel's programmes), so a week-long guide is never held as one
+        string as well as its bytes."""
+        out = ['<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="PrimeTime">\n']
+        append = out.append
+        for entry in guide.channels:
+            channel = entry.channel
+            append(f'  <channel id="{XMLTV.attribute(XMLTV.channel_id(channel.id))}">\n'
+                   f"    <display-name>{XMLTV.text(channel.name)}</display-name>\n"
+                   f"    <display-name>{channel.number}</display-name>\n")
+            icon = XMLTV._absolute(channel.logoURL, base_url)
+            if icon is not None:
+                append(f'    <icon src="{XMLTV.attribute(icon)}"/>\n')
+            append("  </channel>\n")
+        chunks = ["".join(out).encode("utf-8")]
+        times: dict[datetime, str] = {}
+        for entry in guide.channels:
+            out.clear()
+            channel_attribute = XMLTV.attribute(XMLTV.channel_id(entry.channel.id))
+            for airing in entry.airings:
+                if airing.end > airing.start:
+                    XMLTV._programme(airing, channel_attribute, base_url, append, times)
+            if out:
+                chunks.append("".join(out).encode("utf-8"))
+        chunks.append(b"</tv>\n")
+        return chunks
+
+    @staticmethod
+    def _programme(airing: Airing, channel_attribute: str, base_url: str | None, append: Callable[[str], None],
+                   times: dict[datetime, str]) -> None:
+        start = times.get(airing.start)
+        if start is None:
+            start = times[airing.start] = XMLTV.time(airing.start)
+        stop = times.get(airing.end)
+        if stop is None:
+            stop = times[airing.end] = XMLTV.time(airing.end)
+        append(f'  <programme start="{start}" stop="{stop}" channel="{channel_attribute}">\n'
+               f"    <title>{XMLTV.text(airing.title)}</title>\n")
         if airing.subtitle:
-            out += f"    <sub-title>{XMLTV.text(airing.subtitle)}</sub-title>\n"
+            append(f"    <sub-title>{XMLTV.text(airing.subtitle)}</sub-title>\n")
         if airing.overview:
-            out += f"    <desc>{XMLTV.text(airing.overview)}</desc>\n"
+            append(f"    <desc>{XMLTV.text(airing.overview)}</desc>\n")
         category = XMLTV._category(airing)
         if category is not None:
-            out += f"    <category>{category}</category>\n"
+            append(f"    <category>{category}</category>\n")
         if airing.imageURL is not None:
             url = XMLTV._absolute(airing.imageURL, base_url)
             if url is not None:
-                out += f'    <icon src="{XMLTV.attribute(url)}"/>\n'
+                append(f'    <icon src="{XMLTV.attribute(url)}"/>\n')
         if airing.year is not None and airing.year > 0:
-            out += f"    <date>{airing.year}</date>\n"
+            append(f"    <date>{airing.year}</date>\n")
         season, episode = airing.seasonNumber, airing.episodeNumber
         if airing.kind == "episode" and season is not None and episode is not None and season >= 0 and episode > 0:
-            out += f'    <episode-num system="xmltv_ns">{season - 1 if season > 0 else 0}.{episode - 1}.</episode-num>\n'
-            out += f'    <episode-num system="onscreen">S{season}E{episode}</episode-num>\n'
+            append(f'    <episode-num system="xmltv_ns">{season - 1 if season > 0 else 0}.{episode - 1}.</episode-num>\n'
+                   f'    <episode-num system="onscreen">S{season}E{episode}</episode-num>\n')
         if airing.officialRating:
-            out += f"    <rating><value>{XMLTV.text(airing.officialRating)}</value></rating>\n"
-        return out + "  </programme>\n"
+            append(f"    <rating><value>{XMLTV.text(airing.officialRating)}</value></rating>\n")
+        append("  </programme>\n")
 
     @staticmethod
     def _category(airing: Airing) -> str | None:
@@ -82,6 +104,8 @@ class XMLTV:
         """`YYYYMMDDHHMMSS +0000`, always UTC so Linux and macOS agree."""
         interval = date.timestamp() if isinstance(date, datetime) else float(date)
         seconds = int(math.floor(interval))
+        if 0 <= seconds < 253_402_300_800:  # 1970 through 9999: the same digits as the civil-from-days path.
+            return _time.strftime("%Y%m%d%H%M%S +0000", _time.gmtime(seconds))
         days = int(math.floor(float(seconds) / 86_400))
         second_of_day = seconds - days * 86_400
         # Civil-from-days (Howard Hinnant), with Swift's truncating division.
@@ -118,13 +142,25 @@ class XMLTV:
     @staticmethod
     def text(value: str) -> str:
         """Escapes text content and drops characters XML 1.0 forbids."""
-        out = []
-        for scalar in value:
-            code = ord(scalar)
-            if code in (0x9, 0xA, 0xD) or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF:
-                out.append({"&": "&amp;", "<": "&lt;", ">": "&gt;"}.get(scalar, scalar))
-        return "".join(out)
+        if _FORBIDDEN.search(value) is not None:
+            value = _FORBIDDEN.sub("", value)
+        if "&" in value:
+            value = value.replace("&", "&amp;")
+        if "<" in value:
+            value = value.replace("<", "&lt;")
+        if ">" in value:
+            value = value.replace(">", "&gt;")
+        return value
 
     @staticmethod
     def attribute(value: str) -> str:
-        return XMLTV.text(value).replace('"', "&quot;").replace("'", "&apos;")
+        value = XMLTV.text(value)
+        if '"' in value:
+            value = value.replace('"', "&quot;")
+        if "'" in value:
+            value = value.replace("'", "&apos;")
+        return value
+
+
+#: Characters XML 1.0 does not allow: controls other than tab, newline and return, surrogates, U+FFFE and U+FFFF.
+_FORBIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")

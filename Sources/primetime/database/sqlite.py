@@ -110,6 +110,40 @@ class Database:
                 raise SQLiteError.wrap(error) from None
         return [Row._from_tuple(names, row) for row in rows]
 
+    def for_each_row(self, body: Callable[[Row], None], sql: str, *values: SQLValue) -> None:
+        """Calls `body` with each row as it is read, holding the lock throughout, so a large result is never held all
+        at once (`query` copies every row out first)."""
+        with self._lock:
+            try:
+                cursor = self._connection.execute(sql, values)
+                names = [column[0] for column in cursor.description] if cursor.description else []
+            except sqlite3.Error as error:
+                raise SQLiteError.wrap(error) from None
+            try:
+                while True:
+                    try:
+                        batch = cursor.fetchmany(256)
+                    except sqlite3.Error as error:
+                        raise SQLiteError.wrap(error) from None
+                    if not batch:
+                        break
+                    for values_tuple in batch:
+                        body(Row._from_tuple(names, values_tuple))
+            finally:
+                cursor.close()
+
+    def query_values(self, sql: str, *values: SQLValue) -> list[tuple[Any, ...]]:
+        """`query` without the `Row` wrapper, for hot paths: each row is a tuple in column order. Unlike `Row`,
+        BLOB columns come back as bytes; callers apply the `Row` accessor rules themselves."""
+        with self._lock:
+            try:
+                cursor = self._connection.execute(sql, values)
+                rows = cursor.fetchall()
+                cursor.close()
+            except sqlite3.Error as error:
+                raise SQLiteError.wrap(error) from None
+        return rows
+
     def insert(self, sql: str, *values: SQLValue) -> int:
         """Runs an INSERT and returns its row ID under one lock acquisition."""
         with self._lock:

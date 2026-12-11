@@ -2,7 +2,6 @@
 guide that collapses guide blocks and hidden filler."""
 from __future__ import annotations
 
-import dataclasses
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -65,7 +64,7 @@ class GuideQueries:
             # Include the preceding visible program and following hidden rows, even when the
             # requested window lies entirely inside filler. Expand each overlapping group once
             # through the channel/group index instead of testing every airing against the window.
-            rows = self.db.query(f"""
+            rows = self.db.query_values(f"""
                 WITH windows AS (
                   SELECT c.id,
                     COALESCE((SELECT start FROM airings WHERE channel_id = c.id AND guide_hidden = 0 AND start <= ? ORDER BY start DESC LIMIT 1), ?) AS lo,
@@ -82,18 +81,30 @@ class GuideQueries:
                   SELECT a.id FROM guide_groups g JOIN airings a ON a.channel_id = g.channel_id AND a.guide_group = g.guide_group
                 )
                 {self._SELECT} WHERE a.id IN (SELECT id FROM selected)
-                ORDER BY a.channel_id, a.start
                 """, from_, from_, to, to, *channel_ids)
+            # PERFORMANCE: Swift ends this statement with `ORDER BY a.channel_id, a.start`; SQLite's sort of these wide
+            # rows (overviews included) was a third of the query. Sorting the tuples here is several times cheaper.
+            # Rows come out of `selected` in airing ID order and SQLite's sorter keeps that order for equal keys, so
+            # the airing ID breaks ties the same way (both columns are NOT NULL integers).
+            rows.sort(key=_channel_start_id)
         else:
-            rows = self.db.query(f"{self._SELECT} WHERE a.channel_id IN ({placeholders}) AND a.end > ? AND a.start < ? "
+            rows = self.db.query_values(f"{self._SELECT} WHERE a.channel_id IN ({placeholders}) AND a.end > ? AND a.start < ? "
                                  "ORDER BY a.channel_id, a.start", *channel_ids, from_, to)
         result: dict[int, list[Airing]] = {}
-        for row in rows:
-            result.setdefault(row.int("channel_id"), []).append(self.airing(row))  # type: ignore[arg-type]
+        dates: dict[object, datetime] = {}
+        make = _airing_from_values
+        for values in rows:
+            channel = _integer(values[1])
+            airings = result.get(channel)  # type: ignore[arg-type]
+            if airings is None:
+                airings = result[channel] = []  # type: ignore[index]
+            airings.append(make(values, dates))
         if not merged:
             return result
+        # Whole seconds on both sides, so comparing dates is comparing `timeIntervalSince1970`s.
+        low, high = date_from_seconds(from_), date_from_seconds(to)
         return {channel: [airing for airing in GuideQueries.merge_guide(airings)
-                          if airing.end.timestamp() > float(from_) and airing.start.timestamp() < float(to)]
+                          if airing.end > low and airing.start < high]
                 for channel, airings in result.items()}
 
     @staticmethod
@@ -110,16 +121,16 @@ class GuideQueries:
             start, end = group[0].start, group[-1].end
             visible = next((airing for airing in group if airing.guideHidden is not True), None)
             if visible is not None:
-                visible = dataclasses.replace(visible, start=start, end=end)
+                visible = _replacing(visible, start=start, end=end)
                 if visible.guideTitle is not None:
                     visible.title = visible.guideTitle
                     visible.subtitle = None
                 result.append(visible)
             elif result and result[-1].end == start:
-                result[-1] = dataclasses.replace(result[-1], end=end)
+                result[-1] = _replacing(result[-1], end=end)
             else:
-                result.append(dataclasses.replace(group[0], end=end, title="Programming", subtitle=None, itemID=0,
-                                                  imageURL=None))
+                result.append(_replacing(group[0], end=end, title="Programming", subtitle=None, itemID=0,
+                                         imageURL=None))
         return result
 
     def upcoming(self, channel_id: int, after: int, count: int) -> list[Airing]:
@@ -153,3 +164,89 @@ class GuideQueries:
                 "guide_group": draft.guide_group, "guide_title": draft.guide_title,
                 "guide_hidden": int(draft.guide_hidden), "loop": int(draft.loop)})))
         return result
+
+
+def _channel_start_id(values: tuple) -> tuple:
+    return values[1], values[2], values[0]
+
+
+def _replacing(airing: Airing, **changes: object) -> Airing:
+    """`dataclasses.replace` for `Airing` (no `__post_init__`, no init-only fields) without re-running `__init__`."""
+    copy = object.__new__(Airing)
+    copy.__dict__.update(airing.__dict__)
+    copy.__dict__.update(changes)
+    return copy
+
+
+# `Row` accessor rules for raw column values (`Database.query_values`): BLOBs and other storage classes are None.
+
+def _integer(value: object) -> int | None:
+    kind = type(value)
+    if kind is int:
+        return value  # type: ignore[return-value]
+    if kind is float:
+        return int(value)  # type: ignore[call-overload]
+    return None
+
+
+def _real(value: object) -> float | None:
+    kind = type(value)
+    if kind is float:
+        return value  # type: ignore[return-value]
+    if kind is int:
+        return float(value)  # type: ignore[arg-type]
+    return None
+
+
+def _flag(value: object) -> bool:
+    """`row.bool(column) or False`."""
+    number = _integer(value)
+    return number is not None and number != 0
+
+
+def _airing_from_values(values: tuple, dates: dict[object, datetime]) -> Airing:
+    """`GuideQueries.airing` for a `_SELECT` row as a tuple; `dates` caches start/end dates by stored value."""
+    (airing_id, channel_id, start, end, item_id, kind, title, year, rating, overview, season, episode, series_title,
+     group_name, airing_kind, in_point, out_point, guide_group, guide_title, guide_hidden, loop) = values
+    if type(kind) is not str or not kind:
+        kind = "movie"
+    if type(title) is not str:
+        title = "Off Air"
+    if type(series_title) is not str:
+        series_title = None
+    if type(season) is not int:
+        season = _integer(season)
+    if type(episode) is not int:
+        episode = _integer(episode)
+    subtitle: str | None = None
+    if kind == "episode":
+        code = " ".join(part for part in (f"S{season}" if season is not None else None,
+                                          f"E{episode}" if episode is not None else None) if part is not None)
+        subtitle = f"{code} · {title}" if code else title
+        if series_title is not None:
+            title = series_title
+    elif kind == "video":
+        subtitle = group_name if type(group_name) is str else None
+    if type(item_id) is not int:
+        item_id = _integer(item_id)
+    start_date = dates.get(start)
+    if start_date is None:
+        start_date = dates[start] = date_from_seconds(_integer(start))  # type: ignore[arg-type]
+    end_date = dates.get(end)
+    if end_date is None:
+        end_date = dates[end] = date_from_seconds(_integer(end))  # type: ignore[arg-type]
+    in_point = _real(in_point)
+    # Airing(...) without the keyword-argument __init__; keys in field order, as __init__ would set them.
+    airing = object.__new__(Airing)
+    airing.__dict__ = {
+        "id": _integer(airing_id), "channelID": _integer(channel_id), "start": start_date, "end": end_date,
+        "itemID": item_id if item_id is not None else 0, "kind": kind, "title": title, "subtitle": subtitle,
+        "seriesTitle": series_title, "seasonNumber": season, "episodeNumber": episode, "year": _integer(year),
+        "officialRating": rating if type(rating) is str else None,
+        "overview": overview if type(overview) is str else None,
+        "imageURL": f"/api/images/items/{item_id}" if item_id is not None else None,
+        "airingKind": airing_kind if type(airing_kind) is str and airing_kind else "program",
+        "inPoint": in_point if in_point is not None else 0.0, "outPoint": _real(out_point), "loop": _flag(loop),
+        "guideGroup": guide_group if type(guide_group) is str else None,
+        "guideTitle": guide_title if type(guide_title) is str else None, "guideHidden": _flag(guide_hidden)}
+    return airing

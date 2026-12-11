@@ -6,6 +6,7 @@ the older-schema message.
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import os
 import shutil
@@ -121,20 +122,25 @@ class Backups:
     @classmethod
     def export(cls, db: Database, directory: str) -> bytes:
         """The backup archive (JSON bytes) for the database and the artwork it references."""
-        def build() -> bytes:
+        return b"".join(cls.export_chunks(db, directory))
+
+    @classmethod
+    def export_chunks(cls, db: Database, directory: str) -> list[bytes]:
+        """`export` as a list of byte chunks whose concatenation is the archive. Each file is read and base64-encoded
+        a piece at a time, so the peak is about the size of the encoded archive rather than several copies of it."""
+        def build() -> list[bytes]:
             temp = os.path.join(directory, f".primetime-backup-{str(uuid.uuid4()).upper()}.sqlite")
             try:
                 db.snapshot(temp)
                 if os.stat(temp).st_size > cls.max_bytes:
                     raise ConfigurationError("Backup exceeds 64 MB.")
-                with open(temp, "rb") as handle:
-                    files = [BackupFile.of("primetime.sqlite", handle.read())]
+                files = [_encode_file("primetime.sqlite", temp)]
             finally:
                 try:
                     os.remove(temp)
                 except OSError:
                     pass
-            total = files[0].bytes
+            total = files[0][0]
             # Only referenced artwork; credentials, logs, other backups and provider media are excluded.
             for row in db.query(cls._REFERENCES):
                 path = row.string("path")
@@ -146,14 +152,20 @@ class Backups:
                 info = os.lstat(file_path)
                 if not stat.S_ISREG(info.st_mode) or total + info.st_size > cls.max_bytes:
                     raise ConfigurationError("Backup artwork is unavailable or the backup exceeds 64 MB.")
-                with open(file_path, "rb") as handle:
-                    data = handle.read()
-                total += len(data)
-                files.append(BackupFile.of(path, data))
+                encoded = _encode_file(path, file_path)
+                total += encoded[0]
+                files.append(encoded)
             if total > cls.max_bytes:
                 raise ConfigurationError("Backup exceeds 64 MB.")
-            archive = BackupArchive(schemaVersion=db.schema_version, createdAt=iso_now(), files=files)
-            return swiftjson.encode_bytes(archive, sorted_keys=True)
+            # Exactly `swiftjson.encode_bytes(BackupArchive(...), sorted_keys=True)`: keys in code point order
+            # (createdAt, files, formatVersion, schemaVersion; bytes, crc32, data, path), `/` escaped as `\\/`.
+            chunks = [b'{"createdAt":' + swiftjson.encode_bytes(iso_now()) + b',"files":[']
+            for index, (size, crc, path, data) in enumerate(files):
+                chunks.append(b'%s{"bytes":%d,"crc32":"%s","data":"' % (b"," if index else b"", size, crc.encode()))
+                chunks.extend(data)
+                chunks.append(b'","path":' + swiftjson.encode_bytes(path) + b"}")
+            chunks.append(b'],"formatVersion":1,"schemaVersion":%d}' % db.schema_version)
+            return chunks
         return db.with_lock(build)
 
     @classmethod
@@ -248,6 +260,22 @@ class Backups:
             db.close()
 
 
+#: Raw bytes per base64 piece: a multiple of 3, so the pieces join into the same text as one encoding.
+_BASE64_PIECE = 3 * 256 * 1024
+
+
+def _encode_file(path: str, file_path: str) -> tuple[int, str, str, list[bytes]]:
+    """Reads a file in pieces: its size, CRC-32 (`checksum`), archive path and base64 text with `/` escaped as JSON
+    does, as a list of byte chunks."""
+    size, crc, data = 0, 0, []
+    with open(file_path, "rb") as handle:
+        while piece := handle.read(_BASE64_PIECE):
+            size += len(piece)
+            crc = zlib.crc32(piece, crc)
+            data.append(base64.b64encode(piece).replace(b"/", b"\\/"))
+    return size, f"{crc & 0xFFFFFFFF:08x}", path, data
+
+
 def _remove(path: str) -> None:
     """FileManager.removeItem: files and links are unlinked, directories removed recursively."""
     if os.path.isdir(path) and not os.path.islink(path):
@@ -275,9 +303,9 @@ def add_backup_routes(api: RouterGroup, services: Any) -> None:
     `services.config_directory`)."""
 
     def backup(_: Request) -> Response:
-        data = Backups.export(services.db, services.config_directory)
+        chunks = Backups.export_chunks(services.db, services.config_directory)
         return Response(200, [("Content-Type", "application/json"),
                               ("Content-Disposition", 'attachment; filename="primetime-backup.json"'),
-                              ("Cache-Control", "no-store")], data)
+                              ("Cache-Control", "no-store"), ("Content-Length", str(sum(map(len, chunks))))], chunks)
 
     api.get("system/backup", backup)

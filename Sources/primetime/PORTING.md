@@ -10,6 +10,8 @@ Delete or fold this file into the README when Swift is removed (plan step 10).
 - **Same behavior.** This is a language port, not a redesign. Keep every HTTP route, JSON field name, status code, error
   message, SQL statement, file format and environment variable. If the Swift code has a bug, port it as-is and add a
   `# SWIFT-PARITY:` comment describing it; fixes come after the port. The one exception is noted in a task brief.
+  A query or algorithm may differ from Swift when that is needed to meet the "no slower than Swift" rule, provided
+  the output is identical (proved by tests and `Scripts/compare-servers.py`). Mark it with a `# PERFORMANCE:` comment.
 - **Schema 12, no new migrations.** The Python server opens schema-12 databases and creates fresh ones. It refuses
   schema 1–11 (start the last Swift image, `sha-7221078`, once to upgrade) and anything newer than 12.
 - **Byte-identical where bytes are stored or hashed**: `channels.program_hash` fingerprints, `airings.cursor` JSON, the

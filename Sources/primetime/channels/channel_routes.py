@@ -447,9 +447,11 @@ def add_channel_routes(api: Any, services: Any) -> None:
         if not 1 <= days <= 7:
             raise HTTPError(HTTPStatus.BAD_REQUEST, "Days must be 1 to 7.")
         response = build_guide(query, from_, from_ + float(days) * 86_400)
-        xml = XMLTV.render(response, request_base_url(request)).encode("utf-8")
+        chunks = XMLTV.render_chunks(response, request_base_url(request))
+        del response  # The airings are no longer needed while the body is sent.
         return Response(HTTPStatus.OK, [("Content-Type", "application/xml; charset=utf-8"),
-                                        ("Cache-Control", "no-cache"), ("Content-Length", str(len(xml)))], xml)
+                                        ("Cache-Control", "no-cache"), ("Content-Length", str(sum(map(len, chunks))))],
+                        chunks)
 
     def get_now(request: Request) -> NowResponse:
         query = request.query

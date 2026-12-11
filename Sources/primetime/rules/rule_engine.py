@@ -12,7 +12,7 @@ from datetime import date
 from typing import Any
 
 from primetime import swiftjson
-from primetime.database.sqlite import Database
+from primetime.database.sqlite import Database, Row
 from primetime.rules.language_names import LANGUAGE_NAMES
 from primetime.rules.rule_expression import RuleNode
 from primetime.rules.smart_rule import Kind, RuleField, RuleItemType, RuleRow
@@ -196,16 +196,19 @@ class RuleIndex:
         from primetime.providers.library_provider import ProviderPerson, ProviderStream
         from primetime.sync.personal_data_cache import PersonalDataCache
 
-        rows = db.query(f"""\
+        sql = f"""\
 SELECT i.*, s.title AS s_title, s.sort_title AS s_sort, s.genres AS s_genres, s.tags AS s_tags, s.studios AS s_studios,
   s.official_rating AS s_rating, s.community_rating AS s_score, s.critic_rating AS s_critic, s.people AS s_people,
   s.overview AS s_overview, g.name AS group_name, l.name AS library_name,
   ({LibrarySQL.schedulable("i")}) AS is_playable
 FROM items i LEFT JOIN items s ON s.id = i.series_id LEFT JOIN video_groups g ON g.id = i.video_group_id
 LEFT JOIN libraries l ON l.id = i.library_id
-WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')""")
+WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
         items: list[RuleItem] = []
-        for row in rows:
+
+        # Rows are read one at a time: holding every row (people and streams JSON included) at once tripled the
+        # memory this load needs on a large library.
+        def add(row: Row) -> None:
             kind = row.string("kind") or "movie"
             is_episode = kind == "episode"
             all_people = _decoded_list(row.string("people"), ProviderPerson) \
@@ -298,6 +301,8 @@ WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')""")
                 last_played=_optional_date(row.string("last_played")),
                 favorited_at=_optional_date(row.string("favorited_at")),
                 playable=row.bool("is_playable") or False))
+
+        db.for_each_row(add, sql)
         by_id = {item.id: offset for offset, item in enumerate(items)}
         episodes: dict[int, list[RuleItem]] = {}
         videos: dict[int, list[RuleItem]] = {}

@@ -32,13 +32,14 @@ from __future__ import annotations
 import base64
 import binascii
 import dataclasses
+import functools
 import json
 import math
 import re
 import types
 import typing
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -215,7 +216,69 @@ def _encoded_fields(cls: type) -> list[tuple[str, str]]:
     return fields
 
 
+#: How each type outside the fast path of `_prepare` encodes, decided once per type by `_plan`: `_TO_JSON`,
+#: `_DATETIME`, a dataclass's `_encoded_fields`, or `_GENERIC` (the checks in `_prepare_generic`).
+_PLANS: dict[type, Any] = {}
+_TO_JSON = object()
+_DATETIME = object()
+_GENERIC = object()
+
+
+def _plan(kind: type) -> Any:
+    if isinstance(kind, type) and issubclass(kind, type):
+        plan = _GENERIC  # The object is itself a class.
+    elif callable(getattr(kind, "to_json", None)):
+        plan = _TO_JSON
+    elif kind is datetime:
+        plan = _DATETIME
+    elif dataclasses.is_dataclass(kind) and not issubclass(kind, (Enum, bool, str, int, float)):
+        plan = _dataclass_encoder(kind)
+    else:
+        plan = _GENERIC
+    _PLANS[kind] = plan
+    return plan
+
+
 def _prepare_other(obj: Any, raws: list[str] | None) -> Any:
+    kind = type(obj)
+    plan = _PLANS.get(kind)
+    if plan is None:
+        plan = _plan(kind)
+    if plan is _GENERIC:
+        return _prepare_generic(obj, raws)
+    if plan is _TO_JSON:
+        to_json = getattr(obj, "to_json", None)
+        if to_json is not None and callable(to_json):
+            return _prepare(to_json(), raws)
+        return _prepare_generic(obj, raws)
+    if plan is _DATETIME:
+        return _iso8601(obj)
+    return plan(obj, raws)
+
+
+def _dataclass_encoder(cls: type) -> Callable[[Any, list[str] | None], dict[str, Any]]:
+    """A function that encodes `cls` instances like the dataclass branch of `_prepare_generic` (fields in declaration
+    order, `None` omitted), generated once per class so encoding many instances skips the per-field loop."""
+    lines = ["def encode(obj, raws):", "    result = {}"]
+    for name, key in _encoded_fields(cls):
+        lines += [f"    value = obj.{name}",
+                  "    if value is not None:",
+                  "        kind = type(value)",
+                  f"        result[{key!r}] = value if kind is str or kind is int or kind is bool "
+                  "else _prepare(value, raws)"]
+    lines.append("    return result")
+    namespace: dict[str, Any] = {"_prepare": _prepare}
+    exec("\n".join(lines), namespace)  # noqa: S102 - field names come from the dataclass definition
+    return namespace["encode"]
+
+
+@functools.lru_cache(maxsize=8192)
+def _iso8601(value: datetime) -> str:
+    """`iso8601_datetime`, cached: guide responses repeat the same start and end dates many times."""
+    return iso8601_datetime(value)
+
+
+def _prepare_generic(obj: Any, raws: list[str] | None) -> Any:
     to_json = getattr(obj, "to_json", None)
     if to_json is not None and callable(to_json) and not isinstance(obj, type):
         return _prepare(to_json(), raws)
