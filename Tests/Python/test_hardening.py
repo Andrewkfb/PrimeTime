@@ -7,7 +7,8 @@ import unittest
 
 from primetime import swiftjson
 from primetime.app import AppServices, make_router
-from primetime.configuration import ConfigurationError
+from primetime.configuration import ConfigurationError, JellyfinConfiguration
+from primetime.providers.jellyfin_client import JellyfinClient
 from primetime.database.migrations import MIGRATIONS, OLDER_SCHEMA_MESSAGE
 from primetime.database.sqlite import Database
 from primetime.operations.backup import BackupArchive, BackupFile, Backups, ConfigLock, checksum
@@ -85,7 +86,54 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(restored.query("SELECT item_id FROM airings")[0].int("item_id"), 1)
         self.assertEqual(read(os.path.join(target, "images/test.png")), PNG)
         self.assertFalse(any(name.startswith(".restore-") for name in os.listdir(target)))
-        # TODO(wave 3): replay the playout and compare guides, as the Swift test does.
+
+    def test_backup_round_trip_replays_the_playout(self):
+        """The playout half of `backupRoundTripPreservesProgrammingAndArtwork`: a restored database reconnected to the
+        same library keeps every channel's guide, including programmed channels and saved collections."""
+        from primetime.channels.channel_store import ChannelDraft, ChannelStore
+        from primetime.channels.guide_queries import GuideQueries
+        from primetime.collections.collection_store import CollectionDraft, CollectionEntry, CollectionStore
+        from primetime.programming.channel_programming import (ChannelProgramming, DatedOverride, DayTemplate,
+                                                               ProgramSlot)
+        from primetime.programming.playout_service import PlayoutService
+        from primetime.programming.program_list import ChannelEntry, EntryKind
+        from primetime.rules.smart_rule import SmartRule
+        from primetime.util import iso_now
+        from support_channels import item_id, new_york, playout_fixture
+        root = scratch(self)
+        db, provider, services, clock = playout_fixture(self)
+        movie = item_id(db, "m1")
+        channel = ChannelStore(db).create(ChannelDraft(name="Backup", entries=[ChannelEntry(EntryKind.movie, movie)]),
+                                          iso_now())
+        collection = CollectionDraft(title="Smart", rule=SmartRule(expr="MOVIE"),
+                                     entries=[CollectionEntry(EntryKind.movie, movie)])
+        collection_id = CollectionStore(db).create(collection, iso_now())
+        slot = ProgramSlot(id="saved-slot", startMinute=0, entry=ChannelEntry(EntryKind.primeCollection, collection_id))
+        programming = ChannelProgramming(mode=ChannelProgramming.Mode.programmed,
+                                         templates=[DayTemplate(id="saved-day", slots=[slot])],
+                                         overrides=[DatedOverride(date="2027-01-16", template=DayTemplate(
+                                             id="copied", name="Backup special", slots=[slot]))])
+        programmed = ChannelStore(db).create(ChannelDraft(name="Programmed", entries=[
+            ChannelEntry(EntryKind.rule, 0, rule=SmartRule(expr="MOVIE")),
+            ChannelEntry(EntryKind.primeCollection, collection_id)], programming=programming), iso_now())
+        services.playout.refresh_all()
+        start = int(clock())
+        original = GuideQueries(db).airings([channel], start, start + 86400)
+        backup = Backups.export(db, root)
+        target = os.path.join(root, "restored")
+        os.makedirs(target)
+        Backups.restore(backup, target)
+        restored = Database(os.path.join(target, "primetime.sqlite"))
+        self.assertEqual(ChannelStore(restored).draft(programmed).programming, programming)
+        self.assertEqual(CollectionStore(restored).draft(collection_id).rule, collection.rule)
+        playout = PlayoutService(restored, calendar=new_york(), now=clock)
+        reconnect = AppServices(db=restored, provider=provider, playout=playout)
+        reconnect.sync.run_full("test")
+        self.assertIsNotNone(reconnect.sync.status.lastSuccessAt, reconnect.sync.status.error)
+        guide = GuideQueries(restored).airings([channel], start, start + 86400)
+        self.assertTrue(original[channel])
+        self.assertEqual([airing.itemID for airing in guide[channel]], [airing.itemID for airing in original[channel]])
+        self.assertTrue(GuideQueries(restored).airings([programmed], start, start + 86400).get(programmed))
 
     def test_archive_format_matches_swift(self):
         root = scratch(self)
@@ -278,8 +326,9 @@ class OperationLogTests(unittest.TestCase):
         self.assertFalse(log.is_writable)
 
 
-class FakeJellyfin:
+class FakeJellyfin(JellyfinClient):
     def __init__(self, version=None, error=False):
+        super().__init__(JellyfinConfiguration("http://nas", "k"), transport=lambda _: None)
         self.version = version
         self.error = error
 
@@ -287,6 +336,44 @@ class FakeJellyfin:
         if self.error:
             raise ConnectionError("secret-host refused")
         return self.version
+
+
+class ArtworkRouteTests(unittest.TestCase):
+    def test_artwork_mutations_remove_only_unreferenced_files_and_backups_keep_their_copy(self):
+        from primetime.channels.channel_store import ChannelDraft, ChannelStore
+        from primetime.collections.collection_store import CollectionDraft, CollectionStore
+        from primetime.operations.artwork import Artwork
+        from primetime.util import iso_now
+        from support import test_database
+        root = scratch(self)
+        db = test_database()
+        channel = db.transaction(lambda: ChannelStore(db).create(ChannelDraft(name="Artwork"), iso_now()))
+        collection = db.transaction(lambda: CollectionStore(db).create(CollectionDraft(title="Artwork"), iso_now()))
+        server = RunningServer(self, make_router(AppServices(db=db, config_directory=root)))
+        for route, folder, table, column, owner in [
+                (f"channels/{channel}/logo", "logos", "channels", "logo_file", channel),
+                (f"collections/{collection}/image", "images", "collections", "image_file", collection)]:
+            def current() -> str:
+                return db.query(f"SELECT {column} AS file FROM {table} WHERE id = ?", owner)[0].string("file")
+
+            previous = None
+            for _ in range(2):
+                response = server.request("PUT", f"/api/{route}", PNG, {"Content-Type": "image/png"})
+                self.assertEqual(response.status, 200)
+                if previous is not None:
+                    self.assertFalse(os.path.exists(os.path.join(root, folder, previous)))
+                previous = current()
+            archive = swiftjson.decode(BackupArchive, swiftjson.loads(Backups.export(db, root)))
+            self.assertEqual(server.request("DELETE", f"/api/{route}").status, 200)
+            self.assertFalse(os.path.exists(os.path.join(root, folder, previous)))
+            self.assertTrue(any(file.path == f"{folder}/{previous}" and file.data == PNG for file in archive.files))
+            self.assertEqual(server.request("PUT", f"/api/{route}", PNG, {"Content-Type": "image/png"}).status, 200)
+            file = current()
+            self.assertIn(server.request("DELETE", f"/api/{table}/{owner}").status, (200, 204))
+            self.assertFalse(os.path.exists(os.path.join(root, folder, file)))
+        write(os.path.join(root, "keep.png"), b"\x01")
+        Artwork.remove("../keep.png", "logos", root, db)
+        self.assertTrue(os.path.exists(os.path.join(root, "keep.png")))
 
 
 class SystemRouteTests(unittest.TestCase):

@@ -17,7 +17,6 @@ from primetime.rules.smart_rule import RuleItemType, SmartRule
 from primetime.util import iso_now
 from support import RunningServer, scratch, test_database
 from support_rules import (
-    ARTWORK,
     CHANNELS,
     CORE,
     INDEX,
@@ -342,7 +341,7 @@ class NestedVideoGroupTests(unittest.TestCase):
         self.assertEqual(set(store.play(selected, index=index).item_ids), {1, 2, 3, 4})
 
 
-@requires(*CORE, *INDEX, *CHANNELS, *ARTWORK)
+@requires(*CORE, *INDEX, *CHANNELS)
 class CollectionImageTests(unittest.TestCase):
     """The collection half of `artworkMutationsRemoveOnlyUnreferencedFilesAndBackupsKeepTheirCopy`."""
 
@@ -370,6 +369,27 @@ class CollectionImageTests(unittest.TestCase):
         file = current()
         self.assertEqual(server.request("DELETE", f"/api/collections/{collection}").status, 200)
         self.assertFalse(os.path.exists(os.path.join(root, "images", file)))
+
+
+class FanartTests(unittest.TestCase):
+    def test_fanart_logos_rank_english_and_likes(self):
+        from primetime.channels.fanart import FanartClient
+        from primetime.providers.jellyfin_client import HTTPResult
+        body = (b'{"hdtvlogo":[{"url":"https://assets.fanart.tv/a.png","lang":"de","likes":"9"},'
+                b'{"url":"https://assets.fanart.tv/b.png","lang":"en","likes":"2"},'
+                b'{"url":"https://assets.fanart.tv/c.png","lang":"en","likes":"5"}]}')
+        urls: list[str] = []
+
+        def transport(request):
+            urls.append(request.full_url)
+            return HTTPResult(status=200, data=body)
+
+        client = FanartClient("test", transport)
+        logos = client.logos(movie_tmdb=None, show_tvdb="123", title="Lost")
+        self.assertEqual(urls, ["https://webservice.fanart.tv/v3/tv/123?api_key=test"])
+        self.assertEqual([logo.url for logo in logos], ["https://assets.fanart.tv/c.png", "https://assets.fanart.tv/b.png"])
+        self.assertEqual(client.logos(movie_tmdb=None, show_tvdb=None, title="Nothing"), [])
+        self.assertNotIn("test", repr(client))
 
 
 if __name__ == "__main__":

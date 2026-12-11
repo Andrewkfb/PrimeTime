@@ -183,12 +183,9 @@ class SystemStatus:
 
 
 def jellyfin_client(provider: Any) -> Any:
-    """Swift `services.provider as? JellyfinClient`. Until the Jellyfin client is ported this is duck-typed: a
-    provider with a `server_version()` method counts as a Jellyfin client.
-    TODO(wave 3): use `isinstance(provider, JellyfinClient)` once it exists."""
-    if provider is not None and callable(getattr(provider, "server_version", None)):
-        return provider
-    return None
+    """Swift `services.provider as? JellyfinClient`."""
+    from primetime.providers.jellyfin_client import JellyfinClient
+    return provider if isinstance(provider, JellyfinClient) else None
 
 
 def add_system_routes(api: RouterGroup, services: Any) -> None:

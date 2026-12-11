@@ -17,6 +17,7 @@ from primetime.collections.collection_store import (
     CollectionSummary,
     UsedByChannel,
 )
+from primetime.operations.artwork import Artwork
 from primetime.rules.rule_engine import RuleIndex
 from primetime.rules.smart_rule import RuleItemType
 from primetime.rules.swift_text import prefix
@@ -354,7 +355,7 @@ WHERE c.missing = 0 ORDER BY c.sort_title, c.id""")]
         def locked() -> CollectionDetail:
             if store.draft(collection_id) is None:
                 raise HTTPError(HTTPStatus.NOT_FOUND)
-            _artwork().replace(data, f"collection-{collection_id}", ext, "images", services.config_directory, db,
+            Artwork.replace(data, f"collection-{collection_id}", ext, "images", services.config_directory, db,
                             lambda: store.image_file(collection_id),
                             lambda file: store.set_image_file(collection_id, file, iso_now()))
             return detail(collection_id)
@@ -389,16 +390,9 @@ WHERE c.missing = 0 ORDER BY c.sort_title, c.id""")]
     api.delete("collections/:id/image", delete_image)
 
 
-def _artwork() -> Any:
-    from primetime.operations.artwork import Artwork
-    return Artwork
-
-
 def _remove_image(file: str | None, directory: str, db: Any) -> None:
-    """`Artwork.remove(file, folder: "images", ...)`, which returns at once for no file; skipping the call then also
-    keeps collection deletes working where the artwork module isn't importable."""
-    if file is not None:
-        _artwork().remove(file, "images", directory, db)
+    """`Artwork.remove(file, folder: "images", ...)`."""
+    Artwork.remove(file, "images", directory, db)
 
 
 def _description(error: Exception) -> str:

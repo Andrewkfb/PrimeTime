@@ -133,15 +133,13 @@ class TunerResyncTests(unittest.TestCase):
         existing = db.query("SELECT id, item_id, end FROM airings WHERE channel_id = ? AND start <= ? AND end > ?",
                             channel, current_time, current_time)[0].int("id")
         upgraded = AppServices(db=db, provider=provider, playout=playout)
-        if upgraded.sync is None:
-            self.skipTest("app.py does not build LibrarySync yet")
         self.assertTrue(upgraded.sync.requires_media_format_refresh())
         upgraded.sync.run_full("test")
         self.assertFalse(upgraded.sync.requires_media_format_refresh())
         self.assertEqual(db.query("SELECT id FROM airings WHERE channel_id = ? AND start <= ? AND end > ?",
                                   channel, current_time, current_time)[0].int("id"), existing)
         self.assertTrue(db.query("SELECT id FROM airings WHERE channel_id = ? AND item_id = ? AND start > ? LIMIT 1",
-                                 channel, entries[1].ref_id, current_time))
+                                 channel, entries[1].refID, current_time))
         server = RunningServer(self, make_router(upgraded))
         search = server.request("GET", "/api/library/search?kind=movie").json()
         self.assertEqual({entry["title"] for entry in search["results"]}, {"Original.mp4", "Matroska.mkv"})

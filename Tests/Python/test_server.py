@@ -14,6 +14,7 @@ from primetime.app import AppServices, make_router, require_provider, seconds_un
 from primetime.configuration import ConfigurationError, JellyfinConfiguration, JellyfinSource, ServerConfiguration
 from primetime.database.migrations import MIGRATIONS
 from primetime.providers.credential_store import PersonalAccount
+from primetime.providers.jellyfin_client import HTTPResult, JellyfinClient
 from primetime.util import URLComponents, iso8601, iso_now, same_jellyfin_id, swift_int, trim_whitespace
 from primetime.web import HTTPError
 from support import RunningServer, scratch, test_database
@@ -97,7 +98,27 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(response.text, '{"status":"ok","milestone":"Phase 1","sqliteVersion":"%s","schemaVersion":%d,'
                                         '"jellyfinConfigured":false}' % (sqlite3.sqlite_version, len(MIGRATIONS)))
-        # TODO(wave 3): `/jellyfin/ping` and `POST /api/library/sync` answer 503 without a provider.
+        self.assertEqual(server.request("GET", "/jellyfin/ping").status, 503)
+        self.assertEqual(server.request("POST", "/api/library/sync").status, 503)
+
+    def test_ping_lists_libraries_and_sanitizes_errors(self):
+        config = JellyfinConfiguration("http://nas", "test-secret")
+        provider = JellyfinClient(config, lambda _: HTTPResult(
+            200, b'[{"ItemId":"1","Name":"Movies","CollectionType":"movies"}]'))
+        server = RunningServer(self, make_router(AppServices(db=test_database(), provider=provider)))
+        response = server.request("GET", "/jellyfin/ping")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.json()["libraries"][0]["name"], "Movies")
+
+        def failing(_):
+            raise ConfigurationError("test-secret http://private-nas/media")
+        server = RunningServer(self, make_router(AppServices(db=test_database(),
+                                                             provider=JellyfinClient(config, failing))))
+        for uri in ["/jellyfin/ping", "/api/library/test"]:
+            body = server.request("GET", uri).text
+            self.assertNotIn("test-secret", body)
+            self.assertNotIn("private-nas", body)
+        self.assertEqual(server.request("GET", "/jellyfin/ping").status, 502)
 
     def test_health_reports_a_provider(self):
         services = AppServices(db=test_database(), provider=object())
@@ -135,6 +156,38 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(seconds_until_next_nightly_run(datetime(2026, 12, 11, 3, 0, tzinfo=zone)), 86400)
             # The night clocks go back is 25 hours long.
             self.assertEqual(seconds_until_next_nightly_run(datetime(2026, 10, 31, 3, 0, tzinfo=zone)), 90000)
+
+    def test_nightly_run_is_at_three_am(self):
+        """Swift `nightlyRunIsAtThreeAM` (SyncTests), with an explicit zone."""
+        zone = ZoneInfo("America/New_York")
+        self.assertEqual(seconds_until_next_nightly_run(datetime(2026, 10, 20, 22, tzinfo=zone), zone), 5 * 3600)
+        self.assertEqual(seconds_until_next_nightly_run(datetime(2026, 10, 21, 2, 30, tzinfo=zone), zone), 30 * 60)
+
+    def test_nightly_run_across_daylight_saving_changes(self):
+        """Values from Swift `Calendar.nextDate(after:matching: 3:00, matchingPolicy: .nextTime)` in New York."""
+        zone = ZoneInfo("America/New_York")
+        cases = [
+            # Spring forward (2027-03-14, 2:00 EST -> 3:00 EDT): the night is an hour shorter.
+            (datetime(2027, 3, 13, 22, tzinfo=zone), 4 * 3600),
+            (datetime(2027, 3, 13, 3, tzinfo=zone), 23 * 3600),
+            (datetime(2027, 3, 14, 1, 59, 59, tzinfo=zone), 1),
+            (datetime(2027, 3, 14, 3, tzinfo=zone), 24 * 3600),
+            # Fall back (2026-11-01, 2:00 EDT -> 1:00 EST): the night is an hour longer.
+            (datetime(2026, 10, 31, 22, tzinfo=zone), 6 * 3600),
+            (datetime(2026, 11, 1, 1, 30, tzinfo=zone), 2.5 * 3600),  # the first 1:30 (EDT)
+            (datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=zone), 1.5 * 3600),  # the second 1:30 (EST)
+            (datetime(2026, 11, 1, 3, tzinfo=zone), 24 * 3600),
+        ]
+        for now, expected in cases:
+            self.assertEqual(seconds_until_next_nightly_run(now, zone), expected, now)
+            self.assertEqual(seconds_until_next_nightly_run(now.timestamp(), zone), expected, now)
+        # Where 3:00 itself is skipped (Helsinki springs forward 3:00 EET -> 4:00 EEST), `.nextTime` takes the
+        # first moment after the gap.
+        helsinki = ZoneInfo("Europe/Helsinki")
+        evening = datetime(2027, 3, 27, 22, tzinfo=helsinki)
+        after_gap = datetime(2027, 3, 28, 4, tzinfo=helsinki)
+        self.assertEqual(seconds_until_next_nightly_run(evening, helsinki), after_gap.timestamp() - evening.timestamp())
+        self.assertEqual(seconds_until_next_nightly_run(evening, helsinki), 5 * 3600)
 
 
 class MainTests(unittest.TestCase):

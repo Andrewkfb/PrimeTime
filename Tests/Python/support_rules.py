@@ -31,7 +31,6 @@ def requires(*modules: str):
 CORE = ("primetime.programming.program_list", "primetime.core.logos")
 INDEX = ("primetime.sync.personal_data_cache", "primetime.library.library_sql", "primetime.providers.library_provider")
 CHANNELS = ("primetime.channels.channel_store",)
-ARTWORK = ("primetime.operations.artwork",)
 
 
 def rule_item(id: int, kind: str, title: str, series: int | None = None, genres: list[str] | None = None,  # noqa: A002

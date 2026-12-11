@@ -7,11 +7,9 @@ now/next, playout status and the content picker.
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import unicodedata
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -43,6 +41,7 @@ from primetime.core.channels import (
 )
 from primetime.core.logos import GeneratedLogo, character_count, character_prefix, characters, is_letter, is_number
 from primetime.database.sqlite import Database, Row, SQLiteError
+from primetime.operations.artwork import Artwork
 from primetime.programming.channel_programming import ChannelProgramming, trim_whitespaces
 from primetime.programming.playout_builder import AiringDraft, PlayoutBuilder
 from primetime.programming.program_list import ChannelEntry, EntryKind, ProgramList, first_video_sql, like_escaped, \
@@ -811,57 +810,6 @@ def request_base_url(request: Request) -> str | None:
 # MARK: Artwork
 
 
-def _artwork() -> Any:
-    """`primetime.operations.artwork.Artwork` when that port exists, else the local copy below."""
-    try:
-        from primetime.operations.artwork import Artwork
-        return Artwork
-    except ImportError:
-        return _LocalArtwork
-
-
-class _LocalArtwork:
-    """Port of `Operations/Artwork.swift` used until the operations port provides it. Managed artwork mutations share
-    the backup lock. Delete only a safe, unreferenced file, after its database reference has changed successfully."""
-
-    @staticmethod
-    def replace(data: bytes, prefix: str, ext: str, folder: str, directory: str, db: Database,
-                current: Callable[[], str | None], save: Callable[[str], None]) -> None:
-        base = os.path.join(directory, folder)
-        os.makedirs(base, exist_ok=True)
-        file = f"{prefix}-{str(uuid.uuid4()).lower()}.{ext}"
-        previous = current()
-        path = os.path.join(base, file)
-        temporary = path + ".tmp-" + uuid.uuid4().hex
-        with open(temporary, "wb") as handle:
-            handle.write(data)
-        os.replace(temporary, path)
-        try:
-            save(file)
-        except BaseException:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            raise
-        _LocalArtwork.remove(previous, folder, directory, db)
-
-    @staticmethod
-    def remove(file: str | None, folder: str, directory: str, db: Database) -> None:
-        from primetime.operations.backup import Backups
-        if file is None or not Backups.valid_path(f"{folder}/{file}"):
-            return
-        if folder not in ("logos", "images"):
-            return
-        reference = "channels WHERE logo_file" if folder == "logos" else "collections WHERE image_file"
-        if db.query(f"SELECT id FROM {reference} = ? LIMIT 1", file):
-            return
-        base = os.path.join(directory, folder)
-        if os.path.islink(base):
-            return
-        # Cleanup is best effort; a filesystem failure must not turn a successful mutation into a failed response.
-        try:
-            os.remove(os.path.join(base, file))
-        except OSError:
-            pass
-
+def _artwork() -> type[Artwork]:
+    """`Operations/Artwork.swift` (kept as a function for callers and tests that look it up here)."""
+    return Artwork
