@@ -71,11 +71,10 @@ final class OperationLog: @unchecked Sendable {
         }
         return data
     }
-    enum Event: String { case sync, webhook, nightly, live, playback, startup, batch }
-    enum Outcome: String { case started, succeeded, failed, deferred, live, offline, unavailable }
+    enum Event: String { case sync, webhook, nightly, startup, batch }
+    enum Outcome: String { case started, succeeded, failed, deferred }
 }
 
-struct SetupStatus: ResponseCodable { var tvConnected: Bool }
 
 struct OperationLogPage: ResponseCodable {
     struct Line: Codable { var time: String; var event: String; var outcome: String; var id: Int?; var subject: String? }
@@ -90,20 +89,12 @@ struct SystemStatus: ResponseCodable {
     var webhookSync: Run?
     var nightly: String?
     var channels: [Horizon]
-    var live: LiveDiagnostics?
+    var jellyfinConfigured: Bool
     var jellyfinVersion: String?
-    var playbackCredential: String
     var logging: String
 }
 
 func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServices) {
-    api.get("setup") { _, _ -> SetupStatus in
-        SetupStatus(tvConnected: try services.db.query("SELECT value FROM settings WHERE key = 'tvConnected'").first?.string("value") == "true")
-    }
-    api.post("setup/tv-connected") { _, _ -> SetupStatus in
-        try services.db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('tvConnected', 'true')")
-        return SetupStatus(tvConnected: true)
-    }
     api.get("system/status") { _, _ -> SystemStatus in
         let db = services.db
         func run(_ condition: String) throws -> SystemStatus.Run? {
@@ -119,8 +110,7 @@ func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServi
         let jellyfin = services.provider as? JellyfinClient
         return SystemStatus(fullSync: try run("trigger != 'webhook'"), webhookSync: try run("trigger = 'webhook'"),
             nightly: try db.query("SELECT value FROM settings WHERE key = 'lastNightly'").first?.string("value"),
-            channels: horizons, live: await services.live?.diagnostics(), jellyfinVersion: try? await jellyfin?.serverVersion(),
-            playbackCredential: jellyfin?.playbackCredentialState() ?? "not configured",
+            channels: horizons, jellyfinConfigured: jellyfin != nil, jellyfinVersion: try? await jellyfin?.serverVersion(),
             logging: services.log?.isWritable == true ? "ok" : "unavailable")
     }
     // Entries hold only fixed event/outcome names and numeric IDs; names are looked up here for display.
@@ -134,6 +124,7 @@ func addSystemRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServi
             let rows = try services.db.query("SELECT id, \(column) AS name FROM \(table) WHERE id IN (\(placeholders))", ids.map { $0 as any SQLBindable })
             return Dictionary(rows.compactMap { row in row.int("id").flatMap { id in row.string("name").map { (id, $0) } } }, uniquingKeysWith: { a, _ in a })
         }
+        // Resolve subjects for retained log entries from earlier releases.
         let channels = try names("channels", "name", Array(Set(entries.filter { $0.event == "live" }.compactMap(\.id))))
         let items = try names("items", "title", Array(Set(entries.filter { $0.event == "playback" }.compactMap(\.id))))
         return OperationLogPage(available: true, entries: entries.map { entry in

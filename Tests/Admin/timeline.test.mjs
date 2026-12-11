@@ -53,10 +53,10 @@ test('timeline widths use elapsed time on a 25-hour day and clip cross-midnight 
   assert.equal(module().timelineGeometry(spring).span, 23 * 3600);
 });
 
-test('forecast distinguishes cuts, filler, current airing, partial coverage, historical reconstruction and live fallback', () => {
+test('forecast distinguishes cuts, filler, current airing, partial coverage, and historical reconstruction', () => {
   const data = day(); data.truncated = true; data.historical = true;
-  const html = module().timelineHTML(data, { live: true });
-  for (const text of ['Cut to fit', 'Kept when saving', 'timeline-filler', 'timeline-offAir', 'Requested', 'First forecast block', 'Striped areas have no forecast', 'not off air', 'not a recording', 'fallback schedule']) assert.ok(html.includes(text), text);
+  const html = module().timelineHTML(data);
+  for (const text of ['Cut to fit', 'Kept when saving', 'timeline-filler', 'timeline-offAir', 'Requested', 'First forecast block', 'Striped areas have no forecast', 'not off air', 'not a recording']) assert.ok(html.includes(text), text);
   assert.ok(html.includes('&#60;A movie&#62;'));
   assert.ok(!html.includes('<A movie>'));
 });

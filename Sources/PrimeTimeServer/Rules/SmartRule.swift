@@ -140,7 +140,6 @@ struct RuleField: Sendable {
         RuleField(key: "director", label: "Directors", one: "Director", kind: .text, keyword: "DIRECTOR"),
         RuleField(key: "folder", label: "Folder", one: "Folder", kind: .list, keyword: "FOLDER"),
         RuleField(key: "favorite", label: "Favorited", one: "Favorited", kind: .bool, keyword: "FAVORITE"),
-        RuleField(key: "watched", label: "Watched", one: "Watched", kind: .bool, keyword: "WATCHED"),
         RuleField(key: "added", label: "Date Added", one: "Added", kind: .days, keyword: "ADDED", unit: "days"),
         RuleField(key: "released", label: "Date Released", one: "Released", kind: .days, keyword: "RELEASEDATE", unit: "days"),
         RuleField(key: "writer", label: "Writers", one: "Writer", kind: .text, keyword: "WRITER"),
@@ -156,7 +155,13 @@ struct RuleField: Sendable {
         RuleField(key: "filename", label: "File Name", one: "File name", kind: .text, keyword: "FILENAME"),
     ]
 
-    static let byKey: [String: RuleField] = Dictionary(uniqueKeysWithValues: all.map { ($0.key, $0) })
+    /// Fields new rules can't use. Saved rules that use them keep their last resolved result (see RetiredRules).
+    static let retired: [RuleField] = [
+        RuleField(key: "watched", label: "Watched", one: "Watched", kind: .bool, keyword: "WATCHED"),
+    ]
+
+    /// Every field, retired ones included, so saved rules still summarize and convert.
+    static let byKey: [String: RuleField] = Dictionary(uniqueKeysWithValues: (all + retired).map { ($0.key, $0) })
 
     /// Keywords and aliases (Auto Collections spellings included) to field keys.
     static let keywords: [String: String] = {
@@ -166,10 +171,10 @@ struct RuleField: Sendable {
             "PARENTALRATING": "contentRating", "PARENTAL": "contentRating", "CONTENTRATING": "contentRating",
             "DURATION": "duration", "LENGTH": "duration", "OVERVIEW": "summary", "DESCRIPTION": "summary", "PLOT": "summary",
             "CAST": "cast", "ADDEDDATE": "added", "RELEASE": "released", "CRITICS": "criticScore",
-            "QUALITY": "resolution", "AUDIOCHANNELS": "audioChannels", "ACODEC": "audioCodec", "UNWATCHED": "watched",
-            "UNPLAYED": "watched", "PLAYED": "watched",
+            "QUALITY": "resolution", "AUDIOCHANNELS": "audioChannels", "ACODEC": "audioCodec",
         ]
         map.merge(aliases) { a, _ in a }
+        for keyword in RetiredRules.keywords { map[keyword] = nil }
         return map
     }()
 

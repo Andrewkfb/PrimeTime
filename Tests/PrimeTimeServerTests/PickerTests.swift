@@ -9,8 +9,8 @@ import Testing
     try db.transaction {
         for id in 1...65 {
             try db.run("""
-                INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at)
-                VALUES (?, ?, 'movie', 'Holiday 100% Film', 'shared title', 'now')
+                INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at, runtime_ticks)
+                VALUES (?, ?, 'movie', 'Holiday 100% Film', 'shared title', 'now', 600000000)
                 """, id, "movie-\(id)")
         }
         try db.run("""
@@ -20,16 +20,16 @@ import Testing
             (68, 'show', 'series', 'A Holiday Series', 'shared title', 'now', 0)
             """)
         try db.run("""
-            INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at, series_id)
-            VALUES (69, 'episode', 'episode', 'Pilot', 'pilot', 'now', 68)
+            INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at, series_id, runtime_ticks)
+            VALUES (69, 'episode', 'episode', 'Pilot', 'pilot', 'now', 68, 600000000)
             """)
         try db.run("INSERT INTO collections (id, title, created_at, updated_at) VALUES (4, 'Test collection', 'now', 'now')")
         try db.run("INSERT INTO provider_collections (id, provider_id, title, sort_title) VALUES (4, 'collection', 'Test collection', 'test collection')")
         try db.run("INSERT INTO libraries (id, provider_id, name, locations) VALUES (1, 'videos', 'Videos', '[]')")
         try db.run("INSERT INTO video_groups (id, name, path, library_id) VALUES (1, 'Holiday Folder', '/holiday', 1)")
         try db.run("""
-            INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at, video_group_id)
-            VALUES (70, 'video', 'video', 'Holiday Video', 'holiday video', 'now', 1)
+            INSERT INTO items (id, provider_id, kind, title, sort_title, synced_at, video_group_id, runtime_ticks)
+            VALUES (70, 'video', 'video', 'Holiday Video', 'holiday video', 'now', 1, 600000000)
             """)
     }
 

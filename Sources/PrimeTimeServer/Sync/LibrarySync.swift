@@ -40,6 +40,7 @@ actor LibrarySync {
     let log: OperationLog?
     let db: Database
     let provider: (any LibraryProvider)?
+    private static let formatKey = "tunerMediaEligibility"
     private(set) var status = SyncStatus()
     private var queue: Task<Void, Never>?
     private var fullSyncQueued = false
@@ -76,6 +77,11 @@ actor LibrarySync {
     }
 
     var isRunning: Bool { status.state == "running" }
+
+    func requiresMediaFormatRefresh() -> Bool {
+        let stored = try? db.query("SELECT value FROM settings WHERE key = ?", Self.formatKey).first?.string("value")
+        return stored != "true"
+    }
 
     /// Stops queued and running work (the server is being rebuilt with different credentials) and waits for it.
     func shutdown() async {
@@ -158,6 +164,7 @@ actor LibrarySync {
 
     private func performUserData(_ ids: [String]) async {
         guard let provider else { return }
+        if (try? PersonalDataCache(db: db).state()) != .ready { return }
         let (stamp, runID) = begin(trigger: "webhook")
         do {
             let items = try await provider.userData(ids: ids)
@@ -257,6 +264,8 @@ actor LibrarySync {
             var summary = try db.transaction {
                 if recheck { try db.run("UPDATE items SET faststart = NULL, faststart_size = NULL WHERE faststart = 0") }
                 try writer.writeFull(fetched, collections: collections)
+                try PersonalDataCache(db: db).completeFullSync()
+                try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", Self.formatKey, "true")
                 return writer.summary
             }
             try await refreshVideoFolders(provider: provider, libraries: libraries)
@@ -317,7 +326,7 @@ actor LibrarySync {
             try await probe(provider: provider, writer: writer, summary: &summary)
             summary = try writer.counts(summary)
             finish(runID: runID, summary: summary, error: nil)
-            await afterSync?()
+            if try PersonalDataCache(db: db).state() != .pending { await afterSync?() }
         } catch {
             finish(runID: runID, summary: nil, error: error)
         }

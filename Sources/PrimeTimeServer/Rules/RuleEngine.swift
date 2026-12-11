@@ -59,6 +59,7 @@ struct RuleItem: Sendable {
 struct RuleIndex: Sendable {
     var items: [RuleItem]
     var byID: [Int: Int]
+    var personalDataAvailable = true
     /// Playable episodes of each series in season/episode order.
     var episodesBySeries: [Int: [Int]]
     /// Playable videos of each group in filename order.
@@ -78,12 +79,15 @@ struct RuleIndex: Sendable {
         }
     }
 
+    /// A fresh index that bypasses and leaves alone the shared cache (the upgrade capture reads mid-migration).
+    static func loadFresh(_ db: Database) throws -> RuleIndex { try loadUncached(db) }
+
     private static func loadUncached(_ db: Database) throws -> RuleIndex {
         let rows = try db.query("""
             SELECT i.*, s.title AS s_title, s.sort_title AS s_sort, s.genres AS s_genres, s.tags AS s_tags, s.studios AS s_studios,
               s.official_rating AS s_rating, s.community_rating AS s_score, s.critic_rating AS s_critic, s.people AS s_people,
               s.overview AS s_overview, g.name AS group_name, l.name AS library_name,
-              (i.kind IN ('movie', 'episode', 'video') AND i.problems IN ('', 'faststart') AND COALESCE(i.runtime_ticks, 0) >= 10000000) AS is_playable
+              (\(LibrarySQL.schedulable("i"))) AS is_playable
             FROM items i LEFT JOIN items s ON s.id = i.series_id LEFT JOIN video_groups g ON g.id = i.video_group_id
             LEFT JOIN libraries l ON l.id = i.library_id
             WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')
@@ -194,7 +198,7 @@ struct RuleIndex: Sendable {
         }
         let allVideos = videos.mapValues { list in list.sorted { ($0.groupOrder ?? .max, $0.id) < ($1.groupOrder ?? .max, $1.id) } }
         return RuleIndex(
-            items: items, byID: byID,
+            items: items, byID: byID, personalDataAvailable: try PersonalDataCache(db: db).state() == .ready,
             episodesBySeries: allEpisodes.mapValues { $0.filter(\.playable).map(\.id) },
             videosByGroup: allVideos.mapValues { $0.filter(\.playable).map(\.id) },
             allEpisodesBySeries: allEpisodes.mapValues { $0.map(\.id) }, allVideosByGroup: allVideos.mapValues { $0.map(\.id) })
@@ -238,12 +242,30 @@ struct RuleIndex: Sendable {
     }
 
     func test(_ item: RuleItem, _ node: RuleNode, now: Date) -> Bool {
+        match(item, node, now: now) == true
+    }
+
+    /// Unknown personal data stays unknown through NOT. An independent true OR or false AND
+    /// term can still determine the result.
+    private func match(_ item: RuleItem, _ node: RuleNode, now: Date) -> Bool? {
         switch node {
-        case .and(let nodes): return nodes.allSatisfy { test(item, $0, now: now) }
-        case .or(let nodes): return nodes.contains { test(item, $0, now: now) }
-        case .not(let inner): return !test(item, inner, now: now)
-        case .term(let row): return test(item, row, now: now)
+        case .and(let nodes): return combine(item, nodes, decisive: false, now: now)
+        case .or(let nodes): return combine(item, nodes, decisive: true, now: now)
+        case .not(let inner): return match(item, inner, now: now).map { !$0 }
+        case .term(let row):
+            if !personalDataAvailable && (row.field == "favorite" || row.field == "watched") { return nil }
+            return test(item, row, now: now)
         }
+    }
+
+    private func combine(_ item: RuleItem, _ nodes: [RuleNode], decisive: Bool, now: Date) -> Bool? {
+        var complete = true
+        for node in nodes {
+            let result = match(item, node, now: now)
+            if result == decisive { return decisive }
+            if result == nil { complete = false }
+        }
+        return complete ? !decisive : nil
     }
 
     private func test(_ item: RuleItem, _ row: RuleRow, now: Date) -> Bool {

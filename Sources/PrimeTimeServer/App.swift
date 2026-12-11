@@ -24,7 +24,6 @@ struct AppServices: Sendable {
     var db: Database
     var sync: LibrarySync
     var playout: PlayoutService
-    var live: LiveMonitor?
     var liveTVAdapter: LiveTVAdapter?
     var webhookSecret: String?
     /// fanart.tv logo suggestions; nil without FANART_API_KEY.
@@ -44,7 +43,7 @@ struct AppServices: Sendable {
 
     init(provider: (any LibraryProvider)?, db: Database, webhookSecret: String? = nil, publicDirectory: String? = nil,
          configDirectory: String = NSTemporaryDirectory(), databasePath: String = ":memory:",
-         playout: PlayoutService? = nil, live: LiveMonitor? = nil, log: OperationLog? = nil) {
+         playout: PlayoutService? = nil, log: OperationLog? = nil) {
         let publisher = CollectionPublisher(db: db, provider: provider)
         self.publisher = publisher
         self.batchEditor = BatchEditor(db: db)
@@ -53,9 +52,10 @@ struct AppServices: Sendable {
         self.db = db
         let playout = playout ?? PlayoutService(db: db)
         self.playout = playout
-        self.live = live
         // A sync can add, remove or fix items; rebuild only the channels whose program list changed.
-        self.sync = LibrarySync(db: db, provider: provider, log: log, afterUserData: { try? await playout.refreshAll() }, afterSync: { try? await playout.refreshAll(); await publisher.refreshAll() })
+        self.sync = LibrarySync(db: db, provider: provider, log: log,
+                                afterUserData: { try? await playout.refreshAll() },
+                                afterSync: { try? await playout.refreshAll(); await publisher.refreshAll() })
         self.webhookSecret = webhookSecret
         self.publicDirectory = publicDirectory
         self.configDirectory = configDirectory
@@ -92,13 +92,11 @@ func makeRouter(services: AppServices) -> Router<BasicRequestContext> {
     addSystemRoutes(router.group("api"), services: services)
     addLibraryRoutes(router.group("api"), services: services)
     addChannelRoutes(router.group("api"), services: services)
-    addPlaybackRoutes(router.group("api"), services: services)
     addRuleRoutes(router.group("api"), services: services)
     addBatchRoutes(router.group("api"), services: services)
     addLogoSuggestionRoutes(router.group("api"), services: services)
     addCollectionRoutes(router.group("api"), services: services)
     addPublicationRoutes(router.group("api"), services: services)
-    addOnDemandRoutes(router.group("api"), services: services)
     return router
 }
 
@@ -113,13 +111,6 @@ func requireProvider(_ provider: (any LibraryProvider)?) throws -> any LibraryPr
 func upstream<T>(_ body: () async throws -> T) async throws -> T {
     do {
         return try await body()
-    } catch let error as JellyfinError {
-        switch error {
-        case .userRequired, .playbackUserRequired:
-            throw HTTPError(.badGateway, message: error.description)
-        default: break
-        }
-        throw HTTPError(.badGateway, message: "Jellyfin connection failed. Check its address, API key and availability.")
     } catch let error as HTTPError {
         throw error
     } catch {
@@ -170,15 +161,17 @@ enum PrimeTimeServer {
     /// Runs one generation of the server. Returns true when asked to reload (the port is released and
     /// the background work has stopped), false when the process is shutting down.
     static func runGeneration(_ configuration: ServerConfiguration, db: Database, log: OperationLog, isReload: Bool) async throws -> Bool {
-        let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0, source: configuration.jellyfinSource) }
-        let live = LiveMonitor(configuration: try LiveConfiguration(), db: db, log: log)
+        let provider = configuration.jellyfin.map { JellyfinClient(configuration: $0) }
+        let personalData = PersonalDataCache(db: db)
+        try personalData.prepare(for: configuration.jellyfin)
+        let waitingForPersonalData = try personalData.state() == .pending
         var isDirectory: ObjCBool = false
         let hasPublic = FileManager.default.fileExists(atPath: configuration.publicDirectory, isDirectory: &isDirectory)
             && isDirectory.boolValue
         let reloadSignal = ReloadSignal()
         var assembled = AppServices(provider: provider, db: db, webhookSecret: configuration.webhookSecret,
                                    publicDirectory: hasPublic ? configuration.publicDirectory : nil,
-                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, live: live, log: log)
+                                   configDirectory: configuration.configDirectory, databasePath: configuration.databasePath, log: log)
         assembled.fanart = configuration.fanartKey.map { FanartClient(apiKey: $0) }
         assembled.liveTVAdapter = configuration.liveTVAdapterURL.map { LiveTVAdapter(baseURL: $0) }
         assembled.credentials = CredentialStore(directory: configuration.configDirectory)
@@ -188,12 +181,13 @@ enum PrimeTimeServer {
 
         // Catch the playout up at startup, then sync daily at 3:00 AM local time (TZ) and extend every
         // channel's 7-day playout. A startup sync also runs if the last one is over a day old, and after
-        // a reload (new credentials mean a different server or viewer).
+        // a reload (new credentials mean a different server or personal-data account).
         let background = [
             Task {
-                try? await services.playout.refreshAll()
+                if !waitingForPersonalData { try? await services.playout.refreshAll() }
                 let syncAtStartup = await services.sync.status
-                if isReload || syncAtStartup.waitingForScan
+                let refreshMediaFormats = await services.sync.requiresMediaFormatRefresh()
+                if isReload || waitingForPersonalData || syncAtStartup.waitingForScan || refreshMediaFormats
                     || (syncAtStartup.lastSuccessAt.map({ Date().timeIntervalSince($0) > 86_400 }) ?? true) {
                     await services.sync.startFull(trigger: isReload ? "reconnect" : "startup")
                 }
@@ -206,7 +200,8 @@ enum PrimeTimeServer {
                         // Successful full sync already refreshed playout through afterSync. Keep
                         // extending the last usable cache when the provider is absent/unavailable.
                         let sync = await services.sync.status
-                        if provider == nil || sync.state == "failed" || sync.waitingForScan {
+                        if provider == nil || (sync.state == "failed" || sync.waitingForScan)
+                            && (try? personalData.state()) != .pending {
                             try await services.playout.refreshAll()
                         }
                         try db.run("INSERT OR REPLACE INTO settings (key, value) VALUES ('lastNightly', ?)", isoNow())
@@ -216,19 +211,11 @@ enum PrimeTimeServer {
             },
             Task {
                 while !Task.isCancelled {
-                    await provider?.validatePlaybackCredential()
                     let status = await services.sync.status
                     if status.state == "failed", let finished = status.finishedAt, Date().timeIntervalSince(finished) >= 60 {
                         await services.sync.startFull(trigger: "recovery")
                     }
                     try? await Task.sleep(for: .seconds(60))
-                }
-            },
-            // The monitor owns transient status only; scheduled airings remain the offline fallback.
-            Task {
-                while !Task.isCancelled {
-                    if let channels = try? ChannelStore(db: db).liveChannels() { await live.poll(channels) }
-                    try? await Task.sleep(for: .seconds(10))
                 }
             },
         ]
@@ -238,16 +225,23 @@ enum PrimeTimeServer {
             for task in background { _ = await task.value }
         }
 
-        let app = Application(
+        var app = Application(
             router: makeRouter(services: services),
             configuration: .init(address: .hostname(configuration.host, port: configuration.port))
         )
+        let socket = configuration.tunerSocket
+        app.addServices(Application(router: makeTunerRouter(services: services, open: TunerMediaTransport.open),
+                                    configuration: .init(address: .unixDomainSocket(path: socket)),
+                                    onServerRunning: { _ in
+                                        try? FileManager.default.setAttributes([.posixPermissions: 0o660], ofItemAtPath: socket)
+                                    }))
+        let publicApp = app
         let reloading: Bool
         do {
             reloading = try await withThrowingTaskGroup(of: Bool.self) { group in
                 group.addTask {
                     // Cancelling this task is a graceful shutdown of the server: it stops listening and returns.
-                    do { try await app.runService() } catch where Task.isCancelled {}
+                    do { try await publicApp.runService() } catch where Task.isCancelled {}
                     return false
                 }
                 group.addTask { await reloadSignal.wait(); return !Task.isCancelled }

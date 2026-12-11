@@ -10,8 +10,6 @@ enum JellyfinError: Error, CustomStringConvertible {
     /// A refused request, naming the endpoint and (for HTTP 400) which parameters Jellyfin rejected.
     /// Parameter names only: Jellyfin echoes the offending values, which can include credentials or paths.
     case rejected(status: Int, endpoint: String, parameters: [String])
-    case userRequired(count: Int)
-    case playbackUserRequired
 
     var description: String {
         switch self {
@@ -22,10 +20,6 @@ enum JellyfinError: Error, CustomStringConvertible {
                 + (parameters.isEmpty ? "." : " (rejected: \(parameters.joined(separator: ", ")))."
                     + (parameters.contains { $0.lowercased() == "userid" }
                         ? " Check the Jellyfin user setting: it must be the user's ID, not their username." : ""))
-        case .userRequired(let count):
-            "Jellyfin has \(count) users. Set JELLYFIN_USER_ID to the user whose watch state PrimeTime reads."
-        case .playbackUserRequired:
-            "Choose a playback user in PrimeTime's Jellyfin connection settings first."
         }
     }
 }
@@ -38,12 +32,6 @@ struct HTTPResult: Sendable {
     func header(_ name: String) -> String? {
         headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
     }
-}
-
-/// The resolved Jellyfin user, looked up once when JELLYFIN_USER_ID isn't set.
-private actor UserCache {
-    var userID: String?
-    func set(_ id: String) { userID = id }
 }
 
 struct JellyfinClient: LibraryProvider {
@@ -60,18 +48,13 @@ struct JellyfinClient: LibraryProvider {
 
     let configuration: JellyfinConfiguration
     let transport: Transport
-    /// Web setup can sync the catalog before any Jellyfin user's data is selected.
-    let readsMetadataOnly: Bool
     /// Paged `/Items` reads. A 200-item page with people and streams can take Jellyfin well over 10 seconds
     /// to build on a NAS, so these get their own longer timeouts; everything else stays short.
     let libraryTransport: Transport
-    private let userCache = UserCache()
-    private let playbackAccess = PlaybackAccess()
 
-    init(configuration: JellyfinConfiguration, source: JellyfinSource = .environment, transport: Transport? = nil) {
+    init(configuration: JellyfinConfiguration, transport: Transport? = nil) {
         self.configuration = configuration
         self.transport = transport ?? Self.defaultTransport()
-        self.readsMetadataOnly = source == .saved && configuration.userID == nil
         self.libraryTransport = transport ?? Self.defaultTransport(requestTimeout: 60, resourceTimeout: 180)
     }
 
@@ -94,8 +77,8 @@ struct JellyfinClient: LibraryProvider {
 
     // MARK: Requests
 
-    private func url(_ path: String, query: [String: String] = [:], baseURL: URL? = nil) -> URL {
-        let base = (baseURL ?? configuration.baseURL).appendingPathComponent(path)
+    private func url(_ path: String, query: [String: String] = [:]) -> URL {
+        let base = configuration.baseURL.appendingPathComponent(path)
         guard !query.isEmpty, var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return base
         }
@@ -132,24 +115,11 @@ struct JellyfinClient: LibraryProvider {
             .sorted().prefix(5).map { $0 }
     }
 
-    func userID() async throws -> String {
-        guard !readsMetadataOnly else { throw JellyfinError.playbackUserRequired }
-        if let id = configuration.userID { return id }
-        if let id = await userCache.userID { return id }
-        let users = try await get([JellyfinUser].self, "Users")
-        guard users.count == 1 else { throw JellyfinError.userRequired(count: users.count) }
-        await userCache.set(users[0].id)
-        return users[0].id
-    }
-
     /// Fetches every page of an `/Items` query.
     private func allItems(_ query: [String: String], fields: String = Self.fields) async throws -> [JellyfinItem] {
         var query = query
-        if readsMetadataOnly {
-            query["enableUserData"] = "false"
-        } else {
-            query["userId"] = try await userID()
-        }
+        query["userId"] = configuration.personalUserID
+        query["enableUserData"] = configuration.personalUserID == nil ? "false" : "true"
         query["fields"] = fields
         query["enableImageTypes"] = "Primary"
         query["imageTypeLimit"] = "1"
@@ -165,7 +135,14 @@ struct JellyfinClient: LibraryProvider {
                 limit = max(Self.minimumLibraryPageSize, limit / 2)
                 continue
             }
-            items += page.items
+            if configuration.personalUserID == nil {
+                for var item in page.items {
+                    item.userData = nil
+                    items.append(item)
+                }
+            } else {
+                items += page.items
+            }
             if page.items.isEmpty || items.count >= page.totalRecordCount { return items }
         }
     }
@@ -215,7 +192,7 @@ struct JellyfinClient: LibraryProvider {
     }
 
     func userData(ids: [String]) async throws -> [ProviderUserDataChange] {
-        guard !readsMetadataOnly else { return [] }
+        guard configuration.personalUserID != nil else { return [] }
         var result: [ProviderUserDataChange] = []
         for start in stride(from: 0, to: ids.count, by: Self.pageSize) {
             let batch = ids[start..<min(start + Self.pageSize, ids.count)]
@@ -251,37 +228,9 @@ struct JellyfinClient: LibraryProvider {
             }
     }
 
-    func streamURL(itemID: String) -> URL? {
-        guard playbackAccess.valid, let token = configuration.playbackToken else { return nil }
-        return url("Videos/\(itemID)/stream.mp4", query: ["static": "true", "api_key": token], baseURL: configuration.playbackBaseURL)
-    }
-
     func serverVersion() async throws -> String {
         struct Info: Decodable { var Version: String }
         return try await get(Info.self, "System/Info/Public").Version
-    }
-
-    /// Verify the token's own identity, not an admin-key lookup of another user's policy.
-    func validatePlaybackCredential() async {
-        guard let token = configuration.playbackToken, let expected = configuration.userID else {
-            playbackAccess.set(false); return
-        }
-        do {
-            var req = request(url("Users/Me"))
-            req.setValue("MediaBrowser Token=\"\(token)\"", forHTTPHeaderField: "Authorization")
-            let result = try await transport(req)
-            struct User: Decodable {
-                struct Policy: Decodable { var IsAdministrator: Bool; var EnableMediaPlayback: Bool }
-                var Id: String; var Policy: Policy
-            }
-            guard result.status == 200 else { throw JellyfinError.httpStatus(result.status) }
-            let user = try JSONDecoder().decode(User.self, from: result.data)
-            playbackAccess.set(user.Id == expected && !user.Policy.IsAdministrator && user.Policy.EnableMediaPlayback)
-        } catch { playbackAccess.set(false) }
-    }
-
-    func playbackCredentialState() -> String {
-        configuration.playbackToken == nil ? "missing" : playbackAccess.valid ? "verified non-admin" : "unverified or unavailable"
     }
 
     func readBytes(itemID: String, range: ClosedRange<Int64>) async throws -> RangeRead {
@@ -294,6 +243,15 @@ struct JellyfinClient: LibraryProvider {
         return RangeRead(data: result.status == 206 ? result.data : Data(), totalSize: total)
     }
 
+    /// The internal origin and API key are used only by the server-side static media transport.
+    func tunerSourceRequest(itemID: String, method: String, range: String?) -> URLRequest {
+        let target = url("Videos/\(itemID)/stream", query: ["static": "true"])
+        var source = request(target, accept: "*/*", range: range)
+        source.httpMethod = method
+        source.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        return source
+    }
+
     func image(itemID: String, tag: String?, maxHeight: Int) async throws -> (data: Data, contentType: String)? {
         var query = ["maxHeight": String(maxHeight), "quality": "90"]
         if let tag { query["tag"] = tag }
@@ -303,78 +261,20 @@ struct JellyfinClient: LibraryProvider {
         return (result.data, result.header("Content-Type") ?? "image/jpeg")
     }
 
-    func markPlayed(itemID: String) async throws {
-        var request = request(url("UserPlayedItems/\(itemID)", query: ["userId": try await userID()]))
-        request.httpMethod = "POST"
-        let result = try await transport(request)
-        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
-    }
-
-    func setFavorite(itemID: String, favorite: Bool) async throws {
-        var change = request(url("Users/\(try await userID())/FavoriteItems/\(itemID)"))
-        change.httpMethod = favorite ? "POST" : "DELETE"
-        let result = try await transport(change)
-        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
-    }
-
-    func reportPlayback(itemID: String, event: OnDemandPlaybackEvent) async throws {
-        guard !readsMetadataOnly else { throw JellyfinError.playbackUserRequired }
-        let path: String
-        switch event.kind {
-        case .started: path = "Sessions/Playing"
-        case .progress: path = "Sessions/Playing/Progress"
-        case .stopped: path = "Sessions/Playing/Stopped"
-        }
-        var report = request(url(path))
-        report.httpMethod = "POST"
-        report.setValue("MediaBrowser Client=\"PrimeTime\", Device=\"PrimeTime Server\", DeviceId=\"primetime-server\", Version=\"0.5\", Token=\"\(configuration.apiKey)\"",
-                        forHTTPHeaderField: "Authorization")
-        report.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = [
-            "ItemId": itemID, "MediaSourceId": itemID, "PlayMethod": "DirectPlay",
-            "CanSeek": true, "PositionTicks": max(0, event.positionTicks), "IsPaused": event.paused,
-            "PlayedToCompletion": event.ended,
-        ]
-        if let sessionID = event.sessionID { body["PlaySessionId"] = sessionID }
-        report.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let result = try await transport(report)
-        guard result.status == 200 || result.status == 204 else { throw JellyfinError.httpStatus(result.status) }
-
-        // Jellyfin accepts session reports made with an API key but does not always project their
-        // position onto the selected user's UserData. Update that user explicitly so Resume is durable.
-        guard event.kind != .started else { return }
-        let user = try await userID()
-        let userDataURL = url("Users/\(user)/Items/\(itemID)/UserData")
-        let fetched = try await transport(request(userDataURL))
-        guard fetched.status == 200,
-              var userData = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any]
-        else { throw JellyfinError.httpStatus(fetched.status) }
-        if event.ended, userData["Played"] as? Bool != true {
-            try await markPlayed(itemID: itemID)
-            let refreshed = try await transport(request(userDataURL))
-            guard refreshed.status == 200,
-                  let latest = try JSONSerialization.jsonObject(with: refreshed.data) as? [String: Any]
-            else { throw JellyfinError.httpStatus(refreshed.status) }
-            userData = latest
-        }
-        userData["PlaybackPositionTicks"] = event.ended ? 0 : max(0, event.positionTicks)
-        var save = request(userDataURL)
-        save.httpMethod = "POST"
-        save.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        save.httpBody = try JSONSerialization.data(withJSONObject: userData)
-        let saved = try await transport(save)
-        guard saved.status == 200 || saved.status == 204 else { throw JellyfinError.httpStatus(saved.status) }
-    }
-
     /// Fetches the full item, changes only the edited fields and posts it back, as Jellyfin's own editor does, so
     /// every field PrimeTime doesn't know about is kept.
     func editItem(itemID: String, edits: [MetadataEdit]) async throws {
         try await editItemRecorded(itemID: itemID, edits: edits, expected: nil) { _, _ in }
     }
 
+    /// Includes user data only for the selected personal account.
+    private var singleItemQuery: [String: String] {
+        configuration.personalUserID.map { ["userId": $0] } ?? ["enableUserData": "false"]
+    }
+
     func editItemRecorded(itemID: String, edits: [MetadataEdit], expected: MetadataValues?,
                           record: @Sendable (MetadataValues, MetadataValues) throws -> Void) async throws {
-        let fetched = try await transport(request(url("Items/\(itemID)", query: ["userId": try await userID()])))
+        let fetched = try await transport(request(url("Items/\(itemID)", query: singleItemQuery)))
         guard fetched.status == 200 else { throw JellyfinError.httpStatus(fetched.status) }
         guard var item = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any] else {
             throw JellyfinError.invalidResponse
@@ -393,9 +293,6 @@ struct JellyfinClient: LibraryProvider {
     }
 
     func collectionPublishingInfo() async throws -> CollectionPublishingInfo {
-        guard !readsMetadataOnly else {
-            throw PublicationError(JellyfinError.playbackUserRequired.description)
-        }
         struct Info: Decodable { var Id: String; var Version: String }
         let info = try await get(Info.self, "System/Info/Public")
         // Conservative compatibility policy: only movie/series shelves on known server families.
@@ -429,7 +326,7 @@ struct JellyfinClient: LibraryProvider {
             id = try JSONDecoder().decode(Created.self, from: result.data).Id
         }
         guard let id, !id.isEmpty else { throw JellyfinError.invalidResponse }
-        let fetched = try await transport(request(url("Items/\(id)", query: ["userId": try await userID()])))
+        let fetched = try await transport(request(url("Items/\(id)", query: singleItemQuery)))
         guard fetched.status == 200, var metadata = try JSONSerialization.jsonObject(with: fetched.data) as? [String: Any],
               metadata["Type"] as? String == "BoxSet" else { throw JellyfinError.invalidResponse }
         var identifiers = metadata["ProviderIds"] as? [String: String] ?? [:]
@@ -497,11 +394,6 @@ private struct VirtualFolder: Decodable {
     }
 }
 
-private struct JellyfinUser: Decodable {
-    let id: String
-    enum CodingKeys: String, CodingKey { case id = "Id" }
-}
-
 struct JellyfinItemPage: Decodable {
     let items: [JellyfinItem]
     let totalRecordCount: Int
@@ -536,7 +428,7 @@ struct JellyfinItem: Decodable {
     let providerIDs: [String: String]?
     let imageTags: [String: String]?
     let dateCreated: String?
-    let userData: UserData?
+    var userData: UserData?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id", name = "Name", type = "Type", sortName = "SortName", path = "Path", overview = "Overview"
@@ -646,15 +538,5 @@ struct JellyfinItem: Decodable {
                 played: userData?.played ?? false, favorite: userData?.isFavorite ?? false,
                 playCount: userData?.playCount ?? 0, positionTicks: userData?.playbackPositionTicks ?? 0,
                 lastPlayed: userData?.lastPlayedDate))
-    }
-}
-
-private final class PlaybackAccess: @unchecked Sendable {
-    private let lock = NSLock()
-    private var until = Date.distantPast
-    var valid: Bool { lock.lock(); defer { lock.unlock() }; return until > Date() }
-    func set(_ valid: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        until = valid ? Date().addingTimeInterval(300) : .distantPast
     }
 }

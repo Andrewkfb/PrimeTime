@@ -3,12 +3,17 @@
 import { api } from "./api.js";
 import { escapeHTML as h, toast } from "./main.js";
 import { openModal, closeModal, KIND_LABELS } from "./picker.js";
-import { playbackRuleSource } from "./jellyfin-connect.js";
+import { personalDataSource } from "./jellyfin-connect.js";
+import { retiredTerms } from "./entries.js";
 
 const TYPES = [["movie", "Movies"], ["show", "Shows"], ["episode", "Episodes"], ["video", "Videos"]];
 const KEYWORDS = ["TITLE", "SHOWNAME", "EPISODETITLE", "GENRE", "LABEL", "TAG", "RATING", "SCORE", "CRITICSRATING", "RUNTIME", "YEAR",
   "SEASON", "EPISODE", "ACTOR", "DIRECTOR", "WRITER", "PRODUCER", "STUDIO", "SUMMARY", "FOLDER", "LIBRARY", "RESOLUTION", "CHANNELS",
-  "AUDIOCODEC", "LANG", "SUB", "FILENAME", "FAVORITE", "WATCHED", "UNWATCHED", "ADDED", "RELEASEDATE", "MOVIE", "SHOW", "VIDEO"];
+  "AUDIOCODEC", "LANG", "SUB", "FILENAME", "FAVORITE", "ADDED", "RELEASEDATE", "MOVIE", "SHOW", "VIDEO"];
+// Retired conditions can't be chosen for new rows. A saved rule that still uses one opens unchanged and must be
+// repaired explicitly: the editor never rewrites, drops or converts the condition on its own.
+const RETIRED_FIELDS = { watched: "Watched (retired)" };
+const RETIRED_HELP = "Watched and Unwatched conditions are no longer available. Replace or remove them, then save. Until then PrimeTime keeps the last resolved matches.";
 
 let fieldsPromise = null;
 const suggestionCache = new Map();
@@ -44,6 +49,9 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
     return;
   }
   const byKey = Object.fromEntries(list.map((f) => [f.key, f]));
+  const selectable = list.filter((f) => !RETIRED_FIELDS[f.key]);
+  // A row whose field is retired, or no longer offered by the server, is shown as is until it is replaced.
+  const retiredRow = (r) => !!RETIRED_FIELDS[r.field] || !byKey[r.field];
   const newRow = (key = "genre") => {
     const f = byKey[key];
     return { field: f.key, op: f.operators[0][0], value: defaultValue(f.kind) };
@@ -65,7 +73,8 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
     <div class="rule-types"><span class="meta">Looks at</span><div class="segmented" role="group" aria-label="Item types" id="rl-types"></div></div>
     <div class="rule-top" id="rl-top"></div>
     <div id="rl-body"></div>
-    <p id="rl-playback-user" class="meta">Checking the Jellyfin account for Watched and Favorited conditions…</p>
+    <p id="rl-retired" class="rule-status bad" role="status" hidden></p>
+    <p id="rl-playback-user" class="meta">Checking the Jellyfin account for Favorited conditions…</p>
     <div class="rule-preview"><div class="rule-preview-head"><h3>Preview</h3><span class="meta" id="rl-count" aria-live="polite"></span></div>
       <div id="rl-results"></div></div>`, { wide: true });
   modal.querySelector("[data-cancel]").addEventListener("click", closeModal);
@@ -76,8 +85,8 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
   refresh(0);
   const accountNote = modal.querySelector("#rl-playback-user");
   api.jellyfinConnection().then(
-    (info) => { accountNote.textContent = playbackRuleSource(info); },
-    () => { accountNote.textContent = playbackRuleSource(null); },
+    (info) => { accountNote.textContent = personalDataSource(info); },
+    () => { accountNote.textContent = personalDataSource(null); },
   );
 
   function current() {
@@ -127,7 +136,9 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
         refresh();
       }));
       el.querySelector("#rl-advanced").addEventListener("click", async () => {
+        if (model.rows.some(retiredRow)) { toast("Replace or remove the retired condition before switching to Advanced Mode."); return; }
         await refresh(0);
+        if (model.preview?.error) { toast("Fix the conditions before switching to Advanced Mode."); return; }
         model.text = model.preview?.expression || "";
         model.adv = true;
         renderTop();
@@ -153,8 +164,9 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
           <p>Example: <code>GENRE "Comedy" AND YEAR "&gt;=1980" AND NOT LABEL "Kids OK"</code>. It's the Jellyfin Auto Collections syntax,
           so its expressions work here too (TAGLINE, HDR, CUSTOMRATING, PRODUCTIONLOCATION and EPISODEAIRDATE aren't synced).</p></details>`;
       const area = el.querySelector("#rl-expr");
-      area.addEventListener("input", () => { model.text = area.value; refresh(); });
+      area.addEventListener("input", () => { model.text = area.value; renderRetired(); refresh(); });
       renderStatus();
+      renderRetired();
       return;
     }
     el.innerHTML = `<ol class="rule-rows">${model.rows.map((r, i) => rowHTML(r, i)).join("")}</ol>
@@ -167,13 +179,37 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
       refresh();
     });
     model.rows.forEach((r, i) => bindRow(el.querySelector(`[data-row="${i}"]`), r, i));
+    renderRetired();
+  }
+
+  function renderRetired() {
+    const el = modal.querySelector("#rl-retired");
+    if (!el) return;
+    const retired = model.adv ? retiredTerms(model.text).length > 0 : model.rows.some(retiredRow);
+    el.hidden = !retired;
+    el.textContent = retired ? RETIRED_HELP : "";
+  }
+
+  function fieldOptions(r) {
+    return selectable.map((x) => `<option value="${x.key}" ${x.key === r.field ? "selected" : ""}>${h(x.label)}</option>`).join("");
   }
 
   function rowHTML(r, i) {
+    const join = `<span class="rule-join">${i === 0 ? "Where" : model.match === "any" ? "or" : "and"}</span>`;
+    if (retiredRow(r)) {
+      const label = RETIRED_FIELDS[r.field] || `${byKey[r.field]?.label || r.field} (unavailable)`;
+      const value = r.field === "watched" ? (r.op === "isNot" ? "Unwatched" : "Watched") : Array.isArray(r.value) ? r.value.join(", ") : String(r.value ?? "");
+      return `<li class="rule-row retired" data-row="${i}" data-retired="${h(r.field)}">${join}
+        <select data-role="field" aria-label="Field"><option value="${h(r.field)}" selected disabled>${h(label)}</option>${fieldOptions(r)}</select>
+        <span class="meta">${h(value)}</span>
+        <span class="badge flagged">Needs repair</span>
+        <button type="button" class="icon-btn" data-role="remove" aria-label="Remove condition" ${model.rows.length < 2 ? "disabled" : ""}>✕</button>
+      </li>`;
+    }
     const f = byKey[r.field];
     return `<li class="rule-row" data-row="${i}">
-      <span class="rule-join">${i === 0 ? "Where" : model.match === "any" ? "or" : "and"}</span>
-      <select data-role="field" aria-label="Field">${list.map((x) => `<option value="${x.key}" ${x.key === r.field ? "selected" : ""}>${h(x.label)}</option>`).join("")}</select>
+      ${join}
+      <select data-role="field" aria-label="Field">${fieldOptions(r)}</select>
       <select data-role="op" aria-label="Condition">${f.operators.map(([v, l]) => `<option value="${v}" ${v === r.op ? "selected" : ""}>${h(l)}</option>`).join("")}</select>
       <div class="rule-value">${valueHTML(r, f, i)}</div>
       <button type="button" class="icon-btn" data-role="remove" aria-label="Remove condition" ${model.rows.length < 2 ? "disabled" : ""}>✕</button>
@@ -193,17 +229,22 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
     if (f.kind === "text") {
       return `<input data-role="text" list="${id}" value="${h(r.value)}" aria-label="${h(f.label)} value" autocomplete="off"><datalist id="${id}"></datalist>`;
     }
-    return `<span class="meta">${f.key === "watched" ? (r.op === "isNot" ? "Unwatched" : "Watched") : (r.op === "isNot" ? "Not favorited" : "Favorited")}</span>`;
+    return `<span class="meta">${r.op === "isNot" ? "Not favorited" : "Favorited"}</span>`;
   }
 
   function bindRow(li, r, i) {
     const f = byKey[r.field];
     li.querySelector('[data-role="field"]').addEventListener("change", (e) => {
+      if (!byKey[e.target.value] || RETIRED_FIELDS[e.target.value]) return;
       model.rows[i] = newRow(e.target.value);
       renderBody();
       modal.querySelector(`[data-row="${i}"] [data-role="field"]`)?.focus();
       refresh();
     });
+    if (retiredRow(r)) {
+      li.querySelector('[data-role="remove"]').addEventListener("click", () => { model.rows.splice(i, 1); renderBody(); refresh(); });
+      return;
+    }
     li.querySelector('[data-role="op"]').addEventListener("change", (e) => {
       r.op = e.target.value;
       if (f.kind === "bool" || f.kind === "days") renderBody();
@@ -328,6 +369,10 @@ export async function openRuleEditor({ rule, types, title, onSave, saveLabel = "
     const p = model.preview;
     if (model.adv && !model.text.trim()) { toast("Type an expression, or go back to the visual editor."); return; }
     if (model.adv && p?.error) { toast("Fix the expression before saving."); modal.querySelector("#rl-expr")?.focus(); return; }
+    if (model.adv ? retiredTerms(model.text).length : model.rows.some(retiredRow)) {
+      toast("Replace or remove the retired Watched or Unwatched condition before saving.");
+      return;
+    }
     if (!model.types.length) { toast("Pick at least one item type."); return; }
     if (p?.summary === "No conditions yet") { toast("Add at least one complete condition."); return; }
     const rule = model.adv

@@ -208,7 +208,7 @@ final class LibraryWriter: @unchecked Sendable {
         let playable = Self.playableKinds.contains(item.kind)
         let problems = playable
             ? Eligibility.problems(path: item.path, container: item.container, streams: item.streams,
-                                   missing: false, faststart: faststart)
+                                   missing: false, faststart: faststart, runtimeTicks: item.runtimeTicks)
             : []
         let video = Eligibility.defaultStream("Video", in: item.streams)
         let audio = Eligibility.defaultStream("Audio", in: item.streams)
@@ -323,22 +323,24 @@ final class LibraryWriter: @unchecked Sendable {
     /// Present, direct-playable items whose faststart state is unknown for their current file size.
     func probeCandidates() throws -> [ProbeCandidate] {
         try db.query("""
-            SELECT id, provider_id, problems FROM items
+            SELECT id, provider_id, problems, path FROM items
             WHERE kind IN ('movie', 'episode', 'video') AND missing = 0 AND faststart IS NULL
             ORDER BY id
             """).compactMap { row in
             let problems = (row.string("problems") ?? "").split(separator: ",").compactMap { MediaProblem(rawValue: String($0)) }
-            guard !problems.contains(where: \.blocksPlayback) else { return nil }
+            guard !problems.contains(where: \.blocksPlayback),
+                  Eligibility.mp4Path(row.string("path")) else { return nil }
             return ProbeCandidate(id: row.int64("id")!, providerID: row.string("provider_id")!)
         }
     }
 
     func recordProbe(itemID: Int64, result: FaststartProbe.Result) throws {
-        guard let row = try db.query("SELECT path, container, streams, missing, file_size FROM items WHERE id = ?", itemID).first
+        guard let row = try db.query("SELECT path, container, streams, missing, file_size, runtime_ticks FROM items WHERE id = ?", itemID).first
         else { return }
         let streams = (try? JSONDecoder().decode([ProviderStream].self, from: Data((row.string("streams") ?? "[]").utf8))) ?? []
         let problems = Eligibility.problems(path: row.string("path"), container: row.string("container"), streams: streams,
-                                            missing: row.bool("missing") ?? false, faststart: result.faststart)
+                                            missing: row.bool("missing") ?? false, faststart: result.faststart,
+                                            runtimeTicks: row.int64("runtime_ticks"))
         let size = row.int64("file_size") ?? result.fileSize
         try db.run("UPDATE items SET faststart = ?, faststart_size = ?, file_size = ?, problems = ? WHERE id = ?",
                    result.faststart, size, size, problems.map(\.rawValue).joined(separator: ","), itemID)

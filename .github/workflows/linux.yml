@@ -23,18 +23,5 @@ jobs:
         run: for file in Public/src/*.js; do node --input-type=module --check < "$file"; done
       - name: Admin render and interaction regressions
         run: node --test Tests/Admin/*.test.mjs
-      - name: Sidecar syntax
-        run: python3 -m py_compile docker/streamlink/resolve.py
       - name: Jellyfin Live TV adapter contracts and FFmpeg playback
         run: python3 -m unittest discover -s Tests/LiveTV -v
-
-  android:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - name: Android JVM tests and shared API contracts
-        run: Scripts/android.sh :core:test

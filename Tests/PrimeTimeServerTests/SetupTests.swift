@@ -89,8 +89,10 @@ private final class FakeJellyfin: @unchecked Sendable {
             guard isAdmin else { return json(401) }
             let parameters = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let library = parameters.contains { $0.name == "parentId" && $0.value == "library" }
+            let userID = parameters.first { $0.name == "userId" }?.value
             let movies: [[String: Any]] = [["Id": "movie", "Name": "Example", "Type": "Movie",
-                                           "Path": "/media/example.mp4", "RunTimeTicks": 600_000_000]]
+                                           "Path": "/media/example.mp4", "RunTimeTicks": 600_000_000,
+                                           "UserData": ["IsFavorite": true, "Played": userID == kidID]]]
             return json(200, ["Items": library ? movies : [], "TotalRecordCount": library ? 1 : 0])
         default:
             return json(404)
@@ -124,8 +126,7 @@ private struct SetupFixture {
         let source = source ?? (saved == nil ? .none : .saved)
         var provider: JellyfinClient?
         if let saved {
-            let configuration = try JellyfinConfiguration(url: saved.url, apiKey: saved.apiKey, userID: saved.userID, playbackToken: saved.playbackToken)
-            provider = JellyfinClient(configuration: configuration, source: source, transport: jellyfin.transport)
+            provider = JellyfinClient(configuration: try saved.configuration(), transport: jellyfin.transport)
         }
         services = AppServices(provider: provider, db: try testDatabase(), configDirectory: root.path)
         services.credentials = store
@@ -162,10 +163,10 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     #expect(mode == 0o600)
     try store.update { current in
         var next = try #require(current)
-        next.userID = "bbbb2222"; next.playbackToken = "token"; next.viewerName = "kid"
+        next.personalAccount = .init(userID: "bbbb2222", name: "kid")
         return next
     }
-    #expect(store.load()?.playbackToken == "token" && store.load()?.apiKey == "k1")
+    #expect(store.load()?.personalAccount?.userID == "bbbb2222" && store.load()?.apiKey == "k1")
     #expect((try FileManager.default.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int) == 0o600)
     // No temp files are left behind.
     #expect(try FileManager.default.contentsOfDirectory(atPath: directory) == ["credentials.json"])
@@ -183,24 +184,43 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
 @Test func environmentOverridesSavedCredentials() throws {
     let root = try scratchDirectory(); defer { try? FileManager.default.removeItem(at: root) }
     let store = CredentialStore(directory: root.path)
-    try store.save(SavedCredentials(url: "http://saved:8096", apiKey: "saved-key", userID: "bbbb2222", playbackToken: "saved-token", viewerName: "kid"))
+    // A retired token, even one that used to make the file invalid, is ignored.
+    let older = #"{"url":"http://saved:8096","apiKey":"saved-key","userID":"bbbb2222","playbackToken":"saved-key","viewerName":"kid"}"#
+    try older.write(toFile: store.path, atomically: true, encoding: .utf8)
     let base = ["PRIMETIME_CONFIG_DIR": root.path]
 
     let saved = try ServerConfiguration(environment: base, loadSavedCredentials: true)
     #expect(saved.jellyfinSource == .saved)
     #expect(saved.jellyfin?.baseURL.absoluteString == "http://saved:8096")
-    #expect(saved.jellyfin?.apiKey == "saved-key" && saved.jellyfin?.userID == "bbbb2222" && saved.jellyfin?.playbackToken == "saved-token")
-    #expect(saved.jellyfin?.playbackBaseURL.absoluteString == "http://saved:8096")
+    #expect(saved.jellyfin?.apiKey == "saved-key")
+    #expect(saved.jellyfin?.personalAccount == .init(userID: "bbbb2222", name: "kid"))
+    #expect(saved.jellyfin?.inheritsPersonalData == true)
+    let db = try testDatabase()
+    try PersonalDataCache(db: db).prepare(for: saved.jellyfin)
+    #expect(try PersonalDataCache(db: db).state() == .ready)
+    let upgraded = try #require(store.load())
+    try store.save(upgraded)
+    let persisted = try String(contentsOfFile: store.path, encoding: .utf8)
+    #expect(!persisted.contains("playbackToken") && !persisted.contains("viewerName"))
+    #expect(try store.load()?.configuration().personalUserID == "bbbb2222")
 
-    // JELLYFIN_PLAYBACK_URL stays environment-only and applies on top of saved credentials.
-    let withPlayback = try ServerConfiguration(environment: base.merging(["JELLYFIN_PLAYBACK_URL": "http://tv.lan:8096"]) { $1 }, loadSavedCredentials: true)
-    #expect(withPlayback.jellyfinSource == .saved)
-    #expect(withPlayback.jellyfin?.playbackBaseURL.absoluteString == "http://tv.lan:8096")
+    // An explicit no-account selection takes precedence over the previous identity.
+    let disabled = #"{"url":"http://saved:8096","apiKey":"saved-key","userID":"bbbb2222","personalAccount":{}}"#
+    try disabled.write(toFile: store.path, atomically: true, encoding: .utf8)
+    #expect(try ServerConfiguration(environment: base, loadSavedCredentials: true).jellyfin?.personalUserID == nil)
 
     let environment = try ServerConfiguration(environment: base.merging(["JELLYFIN_URL": "http://env:8096", "JELLYFIN_API_KEY": "env-key"]) { $1 }, loadSavedCredentials: true)
     #expect(environment.jellyfinSource == .environment)
     #expect(environment.jellyfin?.baseURL.absoluteString == "http://env:8096")
-    #expect(environment.jellyfin?.apiKey == "env-key" && environment.jellyfin?.userID == nil && environment.jellyfin?.playbackToken == nil)
+    #expect(environment.jellyfin?.apiKey == "env-key" && environment.jellyfin?.personalUserID == nil)
+    let previousEnvironment = ["JELLYFIN_URL": "http://env:8096", "JELLYFIN_API_KEY": "env-key",
+                               "JELLYFIN_USER_ID": "bbbb2222"]
+    for (setting, account) in [([String: String](), "bbbb2222"), (["JELLYFIN_PERSONAL_USER_ID": "aaaa1111"], "aaaa1111"),
+                               (["JELLYFIN_PERSONAL_USER_ID": ""], nil)] {
+        let config = try ServerConfiguration(environment: previousEnvironment.merging(setting) { $1 })
+        #expect(config.jellyfin?.inheritsPersonalData == (account == "bbbb2222"))
+        #expect(config.jellyfin?.personalUserID == account)
+    }
     // The environment's own validation, including its error for partial configuration, is unchanged.
     #expect(throws: ConfigurationError.self) {
         try ServerConfiguration(environment: base.merging(["JELLYFIN_URL": "http://env:8096"]) { $1 }, loadSavedCredentials: true)
@@ -212,8 +232,6 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     let corrupt = try ServerConfiguration(environment: base, loadSavedCredentials: true)
     #expect(corrupt.jellyfin == nil && corrupt.jellyfinSource == .none)
     try store.save(SavedCredentials(url: "ftp://nas", apiKey: "k"))
-    #expect(try ServerConfiguration(environment: base, loadSavedCredentials: true).jellyfinSource == .none)
-    try store.save(SavedCredentials(url: "http://nas", apiKey: "same", userID: "u", playbackToken: "same"))
     #expect(try ServerConfiguration(environment: base, loadSavedCredentials: true).jellyfinSource == .none)
 }
 
@@ -234,7 +252,7 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     let saved = try #require(fixture.store.load())
     #expect(saved.apiKey == key && saved.apiKey != "old-key")
     #expect(saved.url == "http://nas:8096/")
-    #expect(saved.userID == nil && saved.playbackToken == nil)
+    #expect(saved.personalAccount == nil)
     #expect(!(try String(contentsOfFile: fixture.store.path, encoding: .utf8)).contains("adminpw"))
     // The key is the new one, the password went only to Jellyfin, and the admin session was logged out.
     #expect(fixture.jellyfin.paths("POST") == ["/Users/AuthenticateByName", "/Auth/Keys?app=PrimeTime", "/Sessions/Logout"])
@@ -312,92 +330,21 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     }
 }
 
-@Test func connectingAgainClearsTheSavedViewer() async throws {
-    let fixture = try SetupFixture(saved: SavedCredentials(url: "http://nas:8096", apiKey: "old-key", userID: "bbbb2222", playbackToken: "tok", viewerName: "kid"))
+@Test func connectingAgainClearsThePersonalAccount() async throws {
+    let fixture = try SetupFixture(saved: SavedCredentials(url: "http://nas:8096", apiKey: "old-key", personalAccount: .init(userID: "bbbb2222", name: "kid")))
     defer { fixture.cleanup() }
     try await fixture.run { client in
         try await client.execute(uri: "/api/setup/jellyfin", method: .post, headers: setupHeaders,
                                  body: json(#"{"url":"http://other:8096","apiKey":"old-key"}"#)) { #expect($0.status == .ok) }
     }
     let saved = try #require(fixture.store.load())
-    #expect(saved.url == "http://other:8096" && saved.userID == nil && saved.playbackToken == nil && saved.viewerName == nil)
-}
-
-// MARK: Viewer
-
-@Test func viewerMustBeANonAdminWhoseSignInMatches() async throws {
-    let fixture = try SetupFixture(saved: connected); defer { fixture.cleanup() }
-    try await fixture.run { client in
-        try await client.execute(uri: "/api/setup/jellyfin/users", method: .get) { response in
-            #expect(response.status == .ok)
-            let users = try JSONDecoder().decode(SetupUsersResponse.self, from: Data(response.body.readableBytesView)).users
-            #expect(users.map(\.name) == ["admin", "kid"]) // the disabled account is not offered
-            #expect(users.first?.isAdministrator == true && users.last?.isAdministrator == false)
-            #expect(!String(buffer: response.body).contains("old-key"))
-        }
-        // An administrator can't be the viewer, and no sign-in is attempted for one.
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"aaaa1111","password":"adminpw"}"#)) { response in
-            #expect(response.status == .badRequest)
-            #expect(String(buffer: response.body).contains("regular, non-admin"))
-        }
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"nobody","password":"x"}"#)) { #expect($0.status == .badRequest) }
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"bbbb2222","password":"wrong"}"#)) { response in
-            #expect(response.status == .unauthorized)
-            #expect(String(buffer: response.body).contains("Jellyfin rejected that password."))
-        }
-        // Jellyfin answering with someone else's id is refused.
-        fixture.jellyfin.idReportedForKid = "aaaa1111"
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"bbbb2222","password":"kidpw"}"#)) { #expect($0.status == .badRequest) }
-        // So is an account that turned out to be an administrator.
-        fixture.jellyfin.idReportedForKid = nil
-        fixture.jellyfin.kidIsAdministrator = true
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"bbbb2222","password":"kidpw"}"#)) { #expect($0.status == .badRequest) }
-    }
-    #expect(fixture.store.load() == connected)
-    #expect(fixture.jellyfin.recorded.filter { $0.path == "/Users/AuthenticateByName" && $0.body.contains("adminpw") }.isEmpty)
-    #expect(fixture.reloads.count == 0)
-}
-
-@Test func viewerSignInSavesTheTokenWithoutThePassword() async throws {
-    let fixture = try SetupFixture(saved: connected); defer { fixture.cleanup() }
-    try await fixture.run { client in
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"BBBB2222","password":"kidpw"}"#)) { response in
-            #expect(response.status == .ok)
-            let body = String(buffer: response.body)
-            let ack = try JSONDecoder().decode(SetupAck.self, from: Data(body.utf8))
-            #expect(ack.ok && ack.restarting)
-        }
-    }
-    let saved = try #require(fixture.store.load())
-    #expect(saved.apiKey == "old-key" && saved.url == "http://nas:8096")
-    #expect(saved.userID == "bbbb2222" && saved.viewerName == "kid")
-    #expect(saved.playbackToken?.hasPrefix("session-") == true && saved.playbackToken != saved.apiKey)
-    #expect(!(try String(contentsOfFile: fixture.store.path, encoding: .utf8)).contains("kidpw"))
-    // The result is a configuration the server accepts.
-    let configuration = try ServerConfiguration(environment: ["PRIMETIME_CONFIG_DIR": fixture.root.path], loadSavedCredentials: true)
-    #expect(configuration.jellyfinSource == .saved && configuration.jellyfin?.playbackToken == saved.playbackToken)
-    #expect(await fixture.reloads.waitForReload())
-}
-
-@Test func viewerNeedsAConnectionFirst() async throws {
-    let fixture = try SetupFixture(); defer { fixture.cleanup() }
-    try await fixture.run { client in
-        try await client.execute(uri: "/api/setup/jellyfin/users", method: .get) { #expect($0.status == .serviceUnavailable) }
-        try await client.execute(uri: "/api/setup/jellyfin/viewer", method: .post, headers: setupHeaders,
-                                 body: json(#"{"userId":"bbbb2222","password":"kidpw"}"#)) { #expect($0.status == .serviceUnavailable) }
-    }
+    #expect(saved.url == "http://other:8096" && saved.personalAccount == nil)
 }
 
 // MARK: Status, forgetting, guards
 
 @Test func statusNeverLeaksSecrets() async throws {
-    let fixture = try SetupFixture(saved: SavedCredentials(url: "http://nas:8096", apiKey: "very-secret-key", userID: "bbbb2222", playbackToken: "very-secret-token", viewerName: "kid"))
+    let fixture = try SetupFixture(saved: SavedCredentials(url: "http://nas:8096", apiKey: "very-secret-key", personalAccount: .init(userID: "bbbb2222", name: "kid")))
     defer { fixture.cleanup() }
     try await fixture.run { client in
         try await client.execute(uri: "/api/setup/jellyfin", method: .get) { response in
@@ -406,8 +353,9 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
             #expect(!body.contains("very-secret"))
             let status = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
             #expect(status["source"] as? String == "saved" && status["url"] as? String == "http://nas:8096")
-            #expect(status["apiKeySaved"] as? Bool == true && status["viewerUserId"] as? String == "bbbb2222" && status["viewerName"] as? String == "kid")
-            #expect(Set(status.keys) == ["source", "url", "apiKeySaved", "viewerUserId", "viewerName"])
+            #expect(status["apiKeySaved"] as? Bool == true)
+            #expect(status["personalUserId"] as? String == "bbbb2222" && status["personalName"] as? String == "kid")
+            #expect(status["personalDataState"] as? String == "ready")
         }
     }
     let empty = try SetupFixture(); defer { empty.cleanup() }
@@ -415,7 +363,9 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
         try await client.execute(uri: "/api/setup/jellyfin", method: .get) { response in
             let status = try #require(try JSONSerialization.jsonObject(with: Data(response.body.readableBytesView)) as? [String: Any])
             #expect(status["source"] as? String == "none" && status["apiKeySaved"] as? Bool == false)
-            #expect(status["url"] is NSNull && status["viewerUserId"] is NSNull && status["viewerName"] is NSNull)
+            #expect(status["url"] is NSNull)
+            #expect(status["personalUserId"] is NSNull && status["personalName"] is NSNull)
+            #expect(status["personalDataState"] as? String == "none")
         }
     }
 }
@@ -446,7 +396,7 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     let fixture = try SetupFixture(saved: connected); defer { fixture.cleanup() }
     try await fixture.run { client in
         for (uri, method, body) in [("/api/setup/jellyfin", HTTPRequest.Method.post, #"{"url":"http://nas:8096","username":"admin","password":"adminpw"}"#),
-                                    ("/api/setup/jellyfin/viewer", .post, #"{"userId":"bbbb2222","password":"kidpw"}"#),
+                                    ("/api/setup/jellyfin/personal-account", .put, #"{"userId":"aaaa1111"}"#),
                                     ("/api/setup/jellyfin", .delete, "")] {
             try await client.execute(uri: uri, method: method, body: json(body)) { #expect($0.status == .forbidden) }
             // A wrong value is no better than none; a text/plain form post carries neither.
@@ -464,7 +414,7 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     let fixture = try SetupFixture(saved: connected, source: .environment); defer { fixture.cleanup() }
     try await fixture.run { client in
         for (uri, method, body) in [("/api/setup/jellyfin", HTTPRequest.Method.post, #"{"url":"http://nas:8096","apiKey":"x"}"#),
-                                    ("/api/setup/jellyfin/viewer", .post, #"{"userId":"bbbb2222","password":"kidpw"}"#),
+                                    ("/api/setup/jellyfin/personal-account", .put, #"{"userId":null}"#),
                                     ("/api/setup/jellyfin", .delete, "")] {
             try await client.execute(uri: uri, method: method, headers: setupHeaders, body: json(body)) { response in
                 #expect(response.status == .conflict)
@@ -492,7 +442,7 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     }
 }
 
-@Test func savedWebConnectionCanReadAndSyncTheLibraryBeforeChoosingAPlaybackUser() async throws {
+@Test func savedWebConnectionCanReadAndSyncWithoutPersonalData() async throws {
     let fixture = try SetupFixture(saved: connected); defer { fixture.cleanup() }
     try await fixture.run { client in
         try await client.execute(uri: "/api/library/test", method: .get) { response in
@@ -509,33 +459,102 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
     #expect(!requests.contains("/Users"))
     #expect(!itemRequests.isEmpty)
     #expect(itemRequests.allSatisfy { $0.contains("enableUserData=false") && !$0.contains("userId=") })
-    let provider = try #require(fixture.services.provider)
-    #expect(provider.streamURL(itemID: "movie") == nil)
-    await #expect(throws: JellyfinError.self) { try await provider.markPlayed(itemID: "movie") }
     #expect(fixture.jellyfin.paths("POST").isEmpty)
 }
 
-@Test func connectionTestDistinguishesRejectedCredentialsFromMissingEnvironmentUser() async throws {
+@Test func connectionTestAcceptsEnvironmentConnectionWithoutAnAccountAndRejectsInvalidKeys() async throws {
     let invalid = try SetupFixture(saved: SavedCredentials(url: connected.url, apiKey: "invalid"))
     let environment = try SetupFixture(saved: connected, source: .environment)
     defer { invalid.cleanup(); environment.cleanup() }
-    for (fixture, failure) in [(invalid, ConnectionTest.Failure.credentials), (environment, .userRequired)] {
+    for (fixture, failure) in [(invalid, ConnectionTest.Failure.credentials), (environment, nil)] {
         try await fixture.run { client in
             try await client.execute(uri: "/api/library/test", method: .get) { response in
                 #expect(response.status == .ok)
                 let result = try JSONDecoder().decode(ConnectionTest.self, from: Data(buffer: response.body))
-                #expect(!result.ok && result.failure == failure)
+                #expect(result.ok == (failure == nil) && result.failure == failure)
             }
         }
     }
+    await environment.services.sync.runFull(trigger: "test")
+    #expect(await environment.services.sync.status.lastSuccessAt != nil)
+    #expect(!environment.jellyfin.paths("GET").contains("/Users"))
+    let item = try #require(environment.services.db.query("SELECT favorite, played FROM items WHERE provider_id = 'movie'").first)
+    #expect(item.bool("favorite") == false && item.bool("played") == false)
 }
 
+@Test func personalAccountSelectionAcceptsAnAdminAndKeepsTheConnection() async throws {
+    let original = SavedCredentials(url: connected.url, apiKey: connected.apiKey, personalAccount: .init(userID: "bbbb2222", name: "kid"))
+    let fixture = try SetupFixture(saved: original)
+    defer { fixture.cleanup() }
+    try await fixture.run { client in
+        for unavailable in ["cccc3333", "dddd4444"] {
+            try await client.execute(uri: "/api/setup/jellyfin/personal-account", method: .put, headers: setupHeaders,
+                                     body: json(#"{"userId":"\#(unavailable)"}"#)) { #expect($0.status == .badRequest) }
+        }
+        try await client.execute(uri: "/api/setup/jellyfin/personal-account", method: .put, headers: setupHeaders,
+                                 body: json(#"{"userId":"aaaa1111"}"#)) { #expect($0.status == .ok) }
+        let saved = try #require(fixture.store.load())
+        #expect(saved.personalAccount == .init(userID: "aaaa1111", name: "admin"))
+        #expect(saved.url == original.url && saved.apiKey == original.apiKey)
+        let configuration = try ServerConfiguration(environment: ["PRIMETIME_CONFIG_DIR": fixture.root.path], loadSavedCredentials: true)
+        #expect(configuration.jellyfin?.personalUserID == "aaaa1111")
+
+        try await client.execute(uri: "/api/setup/jellyfin/personal-account", method: .put, headers: setupHeaders,
+                                 body: json(#"{"userId":null}"#)) { #expect($0.status == .ok) }
+        let cleared = try ServerConfiguration(environment: ["PRIMETIME_CONFIG_DIR": fixture.root.path], loadSavedCredentials: true)
+        #expect(cleared.jellyfin?.personalUserID == nil)
+    }
+    #expect(fixture.jellyfin.paths("POST").isEmpty)
+}
+
+@Test func switchingPersonalAccountsClearsPreviousValuesAndReenablesMatchesAfterFullSync() async throws {
+    let fixture = try SetupFixture(saved: SavedCredentials(url: connected.url, apiKey: connected.apiKey, personalAccount: .init(userID: "bbbb2222")))
+    defer { fixture.cleanup() }
+    let db = fixture.services.db
+    let cache = PersonalDataCache(db: db)
+    let initialProvider = try #require(fixture.services.provider as? JellyfinClient)
+    try cache.prepare(for: initialProvider.configuration)
+    await fixture.services.sync.runFull(trigger: "test")
+    try db.run("UPDATE items SET favorited_at = '2000-01-01T00:00:00Z' WHERE favorite = 1")
+    let initial = try #require(db.query("SELECT favorite, played FROM items").first)
+    #expect(initial.bool("favorite") == true && initial.bool("played") == true)
+
+    let admin = try JellyfinConfiguration(url: connected.url, apiKey: connected.apiKey,
+                                        personalAccount: .init(userID: "aaaa1111"))
+    try cache.prepare(for: admin)
+    #expect(try cache.state() == .pending)
+    #expect(try db.query("SELECT id FROM items WHERE favorite = 1 OR played = 1 OR favorited_at IS NOT NULL").isEmpty)
+    let pending = try RuleIndex.load(db)
+    let favorite = try RuleExpression.parse("FAVORITE")
+    let negative = try RuleExpression.parse("NOT (FAVORITE OR WATCHED)", allowRetired: true)
+    let row = RuleNode.term(RuleRow(field: "favorite", op: "isNot", value: .bool(true)))
+    #expect(pending.evaluate(favorite, types: [.movie]).isEmpty)
+    #expect(pending.evaluate(negative, types: [.movie]).isEmpty)
+    #expect(pending.evaluate(row, types: [.movie]).isEmpty)
+    #expect(try pending.evaluate(RuleExpression.parse(#"NOT FAVORITE OR TITLE "=Example""#), types: [.movie]).count == 1)
+
+    let provider = JellyfinClient(configuration: admin, transport: fixture.jellyfin.transport)
+    let sync = LibrarySync(db: db, provider: provider)
+    await sync.runFull(trigger: "reconnect")
+    #expect(try cache.state() == .ready)
+    let selected = try #require(db.query("SELECT favorite, played, favorited_at FROM items").first)
+    #expect(selected.bool("favorite") == true && selected.bool("played") == false)
+    #expect(selected.string("favorited_at") != "2000-01-01T00:00:00Z")
+    #expect(try RuleIndex.load(db).evaluate(favorite, types: [.movie]).count == 1)
+
+    let noAccount = try JellyfinConfiguration(url: connected.url, apiKey: connected.apiKey,
+                                             personalAccount: .init())
+    try cache.prepare(for: noAccount)
+    #expect(try cache.state() == .none)
+    #expect(try RuleIndex.load(db).evaluate(negative, types: [.movie]).isEmpty)
+}
 // MARK: Backups
 
 @Test func backupsNeverContainCredentials() throws {
     let root = try scratchDirectory(); defer { try? FileManager.default.removeItem(at: root) }
     let store = CredentialStore(directory: root.path)
-    try store.save(SavedCredentials(url: "http://nas:8096", apiKey: "backup-secret-key", userID: "u", playbackToken: "backup-secret-token"))
+    try #"{"url":"http://nas:8096","apiKey":"backup-secret-key","userID":"u","playbackToken":"backup-secret-token"}"#
+        .write(toFile: store.path, atomically: true, encoding: .utf8)
     let db = try Database(path: ":memory:"); try db.migrate()
     let backup = try Backups.export(db: db, directory: root.path)
     let archive = try JSONDecoder().decode(BackupArchive.self, from: backup)
@@ -569,7 +588,7 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
 
 @Test func sync400NamesTheEndpointAndRejectedParameterButNotItsValue() async throws {
     let body = #"{"title":"One or more validation errors occurred.","errors":{"userId":["The value 'secret-name' is not valid."]}}"#
-    let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://nas:8096", apiKey: "admin-key", userID: "bob")) { _ in
+    let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://nas:8096", apiKey: "admin-key", personalAccount: .init(userID: "bob"))) { _ in
         HTTPResult(status: 400, data: Data(body.utf8))
     }
     do {
@@ -585,7 +604,7 @@ private func json(_ text: String) -> ByteBuffer { ByteBuffer(string: text) }
 }
 
 @Test func nonValidationFailuresStayGeneric() async throws {
-    let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://nas:8096", apiKey: "k", userID: "bob")) { _ in
+    let client = JellyfinClient(configuration: try JellyfinConfiguration(url: "http://nas:8096", apiKey: "k", personalAccount: .init(userID: "bob"))) { _ in
         HTTPResult(status: 500, data: Data(#"{"errors":{"userId":["x"]}}"#.utf8))
     }
     do { _ = try await client.libraries(); Issue.record("expected a failure") }

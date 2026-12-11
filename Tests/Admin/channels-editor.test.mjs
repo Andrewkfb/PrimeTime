@@ -85,7 +85,6 @@ function setup({ detail, previews = () => ({ airings: [], timeZone: 'UTC' }), ro
     channelLineup: async () => lineupData,
     nextChannelNumber: async () => ({ number: nextNumber }),
     renumber: async body => { calls.push(['renumber', body]); return renumber?.(body); },
-    liveSettings: async () => ({ enabled: false }),
     channel: async id => { calls.push(['channel', id]); return structuredClone(channelDetail); },
     fillerFolders: async () => { calls.push(['fillerFolders']); return { folders: [] }; },
     fillerClips: async () => { calls.push(['fillerClips']); return { clips: [] }; },
@@ -110,7 +109,6 @@ function setup({ detail, previews = () => ({ airings: [], timeZone: 'UTC' }), ro
     createGroup: async name => { calls.push(['createGroup', name]); return { id: 4, name, channelCount: 0 }; },
     duplicateChannel: async id => { calls.push(['duplicateChannel', id]); return { channel: { id: 11, number: 106, name: 'Holidays (copy)' } }; },
     deleteChannel: async id => { calls.push(['deleteChannel', id]); },
-    liveStatus: async () => ({ status: null }),
   };
   const modules = ['entries.js', 'channel-lineup.js', 'schedule-timeline.js', 'channels.js'];
   if (withProgramming) modules.push('programming.js');
@@ -353,6 +351,27 @@ test('starting a channel from tags keeps existing draft edits and uses the norma
   const body = ui.calls.find(([method]) => method === 'createChannel')[1];
   assert.equal(body.name, 'My existing draft');
   assert.deepEqual(JSON.parse(JSON.stringify(body.entries)), [{ kind: 'rule', refID: 0, rule, ruleTypes: ['movie', 'show'] }]);
+});
+
+test('a saved channel rule with a retired Watched condition is flagged for repair and saved unchanged by unrelated edits', async () => {
+  const retired = { kind: 'rule', refID: 0, rule: { match: 'all', rows: [], expr: 'GENRE "Comedy" AND UNWATCHED' }, ruleTypes: ['movie'],
+    title: 'Smart Rule', subtitle: 'Comedy, unwatched', status: 'ok' };
+  const backend = { kind: 'rule', refID: 0, rule: { match: 'all', rows: [{ field: 'genre', op: 'any', value: ['Drama'] }] }, ruleTypes: ['movie'],
+    title: 'Smart Rule', status: 'ok', ruleError: 'This rule uses a retired condition.' };
+  const ui = setup({ detail: {
+    channel: { id: 5, number: 105, name: 'Holidays', favorite: false, orderMode: 'custom', groupIDs: [], logoURL: '/api/channels/5/logo' },
+    entries: [SHOW, retired, backend], followCollectionOrder: true, programming: null, customLogoURL: null, hasUploadedLogo: false,
+  } });
+  await flush();
+  const badges = ui.root.querySelectorAll('[data-rule-repair]');
+  assert.equal(badges.length, 2);
+  assert.match(badges[0].attrs.title, /retired Watched or Unwatched condition/);
+  assert.equal(badges[1].attrs.title, 'This rule uses a retired condition.');
+  ui.$('f-name').value = 'Renamed';
+  await ui.$('f-name').fire('input');
+  await ui.$('save').fire('click');
+  const body = ui.calls.find(([method]) => method === 'saveChannel')[2];
+  assert.deepEqual(JSON.parse(JSON.stringify(body.entries[1])), { kind: 'rule', refID: 0, rule: retired.rule, ruleTypes: ['movie'] });
 });
 
 test('Preview lists saved airings and marks collection blocks while following collection order', async () => {

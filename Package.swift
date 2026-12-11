@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "PrimeTime",
-    platforms: [.macOS(.v14), .tvOS(.v17)],
+    platforms: [.macOS(.v14)],
     products: [
         .library(name: "PrimeTimeCore", targets: ["PrimeTimeCore"]),
         .executable(name: "PrimeTimeServer", targets: ["PrimeTimeServer"]),
@@ -21,7 +21,6 @@ let package = Package(
             "PrimeTimeCore", "CSQLite",
             .product(name: "Hummingbird", package: "hummingbird"),
         ]),
-        .testTarget(name: "PrimeTimeCoreTests", dependencies: ["PrimeTimeCore"]),
         .testTarget(name: "PrimeTimeServerTests", dependencies: [
             "PrimeTimeServer",
             .product(name: "HummingbirdTesting", package: "hummingbird"),

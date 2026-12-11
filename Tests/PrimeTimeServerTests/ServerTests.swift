@@ -14,18 +14,22 @@ import Testing
     #expect(config.host == "127.0.0.1")
     #expect(config.databasePath == "data/primetime.sqlite")
     #expect(config.webhookSecret == nil)
+    #expect(config.tunerSocket == "/run/primetime-tuner/source.sock")
+    for path in ["", "relative.sock", "/invalid\nfile", "/" + String(repeating: "x", count: 104)] {
+        #expect(throws: ConfigurationError.self) { try ServerConfiguration(environment: ["PRIMETIME_TUNER_SOCKET": path]) }
+    }
     #expect(throws: ConfigurationError.self) { try ServerConfiguration(environment: ["PRIMETIME_PORT": "0"]) }
     #expect(throws: ConfigurationError.self) { try ServerConfiguration(environment: ["JELLYFIN_URL": "http://nas:8096"]) }
     for url in ["file:///tmp/key", "http://name:password@nas", "http://nas?api_key=secret", "http://nas/#fragment"] {
         #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: url, apiKey: "secret") }
     }
     #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: "http://nas", apiKey: #"se"cret"#) }
-    #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: "http://nas", apiKey: "k", userID: "a/b") }
+    #expect(throws: ConfigurationError.self) { try JellyfinConfiguration(url: "http://nas", apiKey: "k", personalAccount: .init(userID: "a/b")) }
     let full = try ServerConfiguration(environment: [
         "JELLYFIN_URL": "http://nas:8096", "JELLYFIN_API_KEY": "k", "JELLYFIN_USER_ID": "abc123",
         "PRIMETIME_CONFIG_DIR": "/config", "PRIMETIME_WEBHOOK_SECRET": "s",
     ])
-    #expect(full.jellyfin?.userID == "abc123")
+    #expect(full.jellyfin?.personalUserID == "abc123")
     #expect(full.databasePath == "/config/primetime.sqlite")
     #expect(full.webhookSecret == "s")
 }
@@ -42,7 +46,6 @@ import Testing
     let libraries = try await client.libraries()
     #expect(libraries == [ProviderLibrary(id: "movies", name: "Movies", kind: "movies", locations: ["/media/Movies"]),
                           ProviderLibrary(id: "videos", name: "Home Videos", kind: nil, locations: [])])
-    #expect(client.streamURL(itemID: "abc") == nil) // Never expose the server API key.
     #expect(client.webURL(itemID: "abc").absoluteString == "http://nas:8096/jellyfin/web/#/details?id=abc")
 }
 
@@ -107,19 +110,4 @@ func testDatabase() throws -> Database {
     let db = try Database(path: ":memory:")
     try db.migrate()
     return db
-}
-
-@Test func setupTracksSuccessfulTVConnection() async throws {
-    let services = AppServices(provider: nil, db: try testDatabase())
-    try await Application(router: makeRouter(services: services)).test(.router) { client in
-        try await client.execute(uri: "/api/setup", method: .get) { response in
-            #expect(String(buffer: response.body).contains("false"))
-        }
-        try await client.execute(uri: "/api/setup/tv-connected", method: .post) { response in
-            #expect(response.status == .ok)
-        }
-        try await client.execute(uri: "/api/setup", method: .get) { response in
-            #expect(String(buffer: response.body).contains("true"))
-        }
-    }
 }

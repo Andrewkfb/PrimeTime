@@ -259,6 +259,29 @@ let migrations: [String] = [
     ALTER TABLE collections ADD COLUMN jellyfin_import_id TEXT REFERENCES provider_collections(provider_id) ON DELETE SET NULL;
     CREATE UNIQUE INDEX collections_jellyfin_import ON collections(jellyfin_import_id);
     """,
+    // 11: Watched filters and the Date Watched sort are retired. Saved configurations that used them keep their last
+    // resolved order, captured once after the migrations finish (RetiredRules.captureIfPending).
+    """
+    CREATE TABLE retired_rule_results (
+      scope TEXT NOT NULL,
+      key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      reasons TEXT NOT NULL,
+      original TEXT NOT NULL,
+      result TEXT,
+      captured_at TEXT NOT NULL,
+      PRIMARY KEY (scope, key)
+    );
+    INSERT INTO settings (key, value) VALUES ('retiredRuleCapture', 'pending')
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+    """,
+    // 12: Retire live creator sources without touching channel identities, entries or airings.
+    """
+    UPDATE channels SET live_url = NULL, live_platform = NULL, live_quality = 'best'
+      WHERE live_url IS NOT NULL OR live_platform IS NOT NULL OR live_quality <> 'best';
+    DELETE FROM settings WHERE key = 'liveEnabled';
+    DROP TABLE IF EXISTS youtube_quota;
+    """,
 ]
 
 extension Database {
@@ -275,6 +298,8 @@ extension Database {
                         index + 1, ISO8601DateFormatter().string(from: Date()))
             }
         }
+        // Reads the fully migrated schema, so later migrations can't break it.
+        if migrations.count >= 11 { try RetiredRules.captureIfPending(self) }
     }
 
     var schemaVersion: Int {

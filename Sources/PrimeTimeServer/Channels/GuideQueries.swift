@@ -4,17 +4,15 @@ import PrimeTimeCore
 
 extension GuideResponse: ResponseEncodable {}
 extension NowResponse: ResponseEncodable {}
-extension AppleTVSettings: ResponseEncodable {}
 extension ChannelSummary: ResponseEncodable {}
 extension ChannelGroupInfo: ResponseEncodable {}
 extension ChannelList: ResponseEncodable {}
 
 struct GuideQueries {
     let db: Database
-    let provider: (any LibraryProvider)?
 
     private static let select = """
-        SELECT a.id AS airing_id, a.channel_id, a.start, a.end, a.item_id, i.kind, i.title, i.provider_id, i.year,
+        SELECT a.id AS airing_id, a.channel_id, a.start, a.end, a.item_id, i.kind, i.title, i.year,
           i.official_rating, i.overview, i.season_number, i.episode_number, s.title AS series_title, g.name AS group_name,
           a.airing_kind, a.in_point, a.out_point, a.guide_group, a.guide_title, a.guide_hidden, a.loop
         FROM airings a LEFT JOIN items i ON i.id = a.item_id
@@ -44,7 +42,6 @@ struct GuideQueries {
             title: title, subtitle: subtitle, seriesTitle: row.string("series_title"), seasonNumber: season,
             episodeNumber: episode, year: row.int("year"), officialRating: row.string("official_rating"),
             overview: row.string("overview"), imageURL: row.int("item_id").map { "/api/images/items/\($0)" },
-            streamURL: row.string("provider_id").flatMap { provider?.streamURL(itemID: $0)?.absoluteString },
             airingKind: row.string("airing_kind") ?? "program", inPoint: row.double("in_point") ?? 0,
             outPoint: row.double("out_point"), loop: row.bool("loop") ?? false, guideGroup: row.string("guide_group"),
             guideTitle: row.string("guide_title"), guideHidden: row.bool("guide_hidden") ?? false)
@@ -57,19 +54,25 @@ struct GuideQueries {
         let rows: [Row]
         if merged {
             // Include the preceding visible program and following hidden rows, even when the
-            // requested window lies entirely inside filler. Expand custom blocks in full.
+            // requested window lies entirely inside filler. Expand each overlapping group once
+            // through the channel/group index instead of testing every airing against the window.
             rows = try db.query("""
                 WITH windows AS (
                   SELECT c.id,
                     COALESCE((SELECT start FROM airings WHERE channel_id = c.id AND guide_hidden = 0 AND start <= ? ORDER BY start DESC LIMIT 1), ?) AS lo,
                     COALESCE((SELECT start FROM airings WHERE channel_id = c.id AND guide_hidden = 0 AND start >= ? ORDER BY start LIMIT 1), ?) AS hi
                   FROM channels c WHERE c.id IN (\(placeholders))
-                ), context AS (
+                ), context AS MATERIALIZED (
                   SELECT a.id, a.channel_id, a.guide_group FROM airings a JOIN windows w ON w.id = a.channel_id
                   WHERE a.end > w.lo AND a.start < w.hi
+                ), guide_groups AS (
+                  SELECT DISTINCT channel_id, guide_group FROM context WHERE guide_group IS NOT NULL
+                ), selected AS (
+                  SELECT id FROM context
+                  UNION
+                  SELECT a.id FROM guide_groups g JOIN airings a ON a.channel_id = g.channel_id AND a.guide_group = g.guide_group
                 )
-                \(Self.select) WHERE a.id IN (SELECT id FROM context)
-                  OR (a.guide_group IS NOT NULL AND EXISTS (SELECT 1 FROM context w WHERE w.channel_id = a.channel_id AND w.guide_group = a.guide_group))
+                \(Self.select) WHERE a.id IN (SELECT id FROM selected)
                 ORDER BY a.channel_id, a.start
                 """, [from, from, to, to] + channelIDs.map { $0 as SQLBindable })
         } else {
@@ -100,7 +103,7 @@ struct GuideQueries {
             } else {
                 var placeholder = group[0]
                 placeholder.end = end; placeholder.title = "Programming"; placeholder.subtitle = nil
-                placeholder.itemID = 0; placeholder.imageURL = nil; placeholder.streamURL = nil
+                placeholder.itemID = 0; placeholder.imageURL = nil
                 result.append(placeholder)
             }
         }
@@ -111,47 +114,26 @@ struct GuideQueries {
         try db.query("\(Self.select) WHERE a.channel_id = ? AND a.end > ? ORDER BY a.start LIMIT ?", channelID, time, count).map(airing)
     }
 
+    func now(channel: ChannelSummary, at now: Date) throws -> NowResponse {
+        let next = try upcoming(channelID: channel.id, after: Int(now.timeIntervalSince1970), count: 2)
+        let current = next.first.flatMap { $0.start <= now ? $0 : nil }
+        return NowResponse(channel: channel, current: current, next: current == nil ? next.first : next.dropFirst().first)
+    }
+
     /// Item details for preview airings that aren't stored yet.
     func previewAirings(_ drafts: [AiringDraft], channelID: Int) throws -> [Airing] {
         try drafts.enumerated().compactMap { index, draft in
             let row = try db.query("""
-                SELECT i.id AS item_id, i.kind, i.title, i.provider_id, i.year, i.official_rating, i.overview, i.season_number,
+                SELECT i.id AS item_id, i.kind, i.title, i.year, i.official_rating, i.overview, i.season_number,
                   i.episode_number, s.title AS series_title, g.name AS group_name
                 FROM items i LEFT JOIN items s ON s.id = i.series_id LEFT JOIN video_groups g ON g.id = i.video_group_id
                 WHERE i.id = ?
                 """, draft.itemID).first ?? db.query("SELECT NULL AS item_id").first!
-            var airing = airing(row.merging(["airing_id": .integer(Int64(-index - 1)), "channel_id": .integer(Int64(channelID)),
+            return airing(row.merging(["airing_id": .integer(Int64(-index - 1)), "channel_id": .integer(Int64(channelID)),
                 "start": .integer(Int64(draft.start)), "end": .integer(Int64(draft.end)),
                 "airing_kind": .text(draft.airingKind), "in_point": .real(draft.inPoint), "out_point": draft.outPoint.sqlValue,
                 "guide_group": draft.guideGroup.sqlValue, "guide_title": draft.guideTitle.sqlValue,
                 "guide_hidden": draft.guideHidden.sqlValue, "loop": draft.loop.sqlValue]))
-            airing.streamURL = nil
-            return airing
         }
-    }
-}
-
-struct SettingsStore {
-    let db: Database
-
-    func liveEnabled() throws -> Bool {
-        try db.query("SELECT value FROM settings WHERE key = 'liveEnabled'").first?.string("value") == "true"
-    }
-
-    func setLiveEnabled(_ enabled: Bool) throws {
-        try db.run("INSERT INTO settings (key, value) VALUES ('liveEnabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", enabled ? "true" : "false")
-    }
-
-    func appleTV() throws -> AppleTVSettings {
-        guard let text = try db.query("SELECT value FROM settings WHERE key = 'appletv'").first?.string("value"),
-              let settings = try? JSONDecoder().decode(AppleTVSettings.self, from: Data(text.utf8)) else {
-            return AppleTVSettings()
-        }
-        return settings
-    }
-
-    func setAppleTV(_ settings: AppleTVSettings) throws {
-        let text = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
-        try db.run("INSERT INTO settings (key, value) VALUES ('appletv', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", text)
     }
 }

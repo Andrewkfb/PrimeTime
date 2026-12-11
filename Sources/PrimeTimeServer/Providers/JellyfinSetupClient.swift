@@ -6,8 +6,6 @@ import Hummingbird
 
 struct SetupAccount: Sendable {
     var token: String
-    var userID: String
-    var name: String
     var isAdministrator: Bool
 }
 
@@ -69,7 +67,7 @@ struct JellyfinSetupClient: Sendable {
     private struct AuthResponse: Decodable {
         struct User: Decodable {
             struct Policy: Decodable { var IsAdministrator: Bool? }
-            var Id: String; var Name: String?; var Policy: Policy?
+            var Policy: Policy?
         }
         var AccessToken: String; var User: User
     }
@@ -82,8 +80,7 @@ struct JellyfinSetupClient: Sendable {
         case 200:
             let response = try decode(AuthResponse.self, result)
             guard !response.AccessToken.isEmpty else { throw HTTPError(.badRequest, message: Self.unexpected) }
-            return SetupAccount(token: response.AccessToken, userID: response.User.Id,
-                                name: response.User.Name ?? username,
+            return SetupAccount(token: response.AccessToken,
                                 isAdministrator: response.User.Policy?.IsAdministrator ?? false)
         case 400, 401, 403:
             throw HTTPError(.unauthorized, message: rejected)

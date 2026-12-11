@@ -44,12 +44,11 @@ async function waitForServer({ initialDelay = 1200, interval = 700, timeout = 30
 }
 
 export const api = {
-  setup: () => request("GET", "/api/setup"),
   jellyfinViewing: () => request("GET", "/api/setup/jellyfin-live-tv"),
   jellyfinConnection: () => request("GET", "/api/setup/jellyfin"),
   connectJellyfin: (body) => request("POST", "/api/setup/jellyfin", body, SETUP_HEADERS),
   jellyfinUsers: () => request("GET", "/api/setup/jellyfin/users"),
-  setViewer: (body) => request("POST", "/api/setup/jellyfin/viewer", body, SETUP_HEADERS),
+  setPersonalAccount: (userId) => request("PUT", "/api/setup/jellyfin/personal-account", { userId }, SETUP_HEADERS),
   disconnectJellyfin: () => request("DELETE", "/api/setup/jellyfin", undefined, SETUP_HEADERS),
   waitForServer,
   publication: (id) => request("GET", `/api/collections/${id}/publication`),
@@ -74,7 +73,6 @@ export const api = {
   channel: (id) => request("GET", `/api/channels/${id}`),
   createChannel: (draft) => request("POST", "/api/channels", draft),
   saveChannel: (id, draft) => request("PUT", `/api/channels/${id}`, draft),
-  liveStatus: (id) => request("GET", `/api/channels/${id}/live`),
   deleteChannel: (id) => request("DELETE", `/api/channels/${id}`),
   duplicateChannel: (id) => request("POST", `/api/channels/${id}/duplicate`),
   upNext: (id) => request("GET", `/api/channels/${id}/upnext?count=10`),
@@ -94,11 +92,6 @@ export const api = {
   renumber: (body) => request("POST", "/api/channels/renumber", body),
   guide: (params) => request("GET", "/api/guide?" + new URLSearchParams(params)),
   playout: () => request("GET", "/api/playout"),
-  liveSettings: () => request("GET", "/api/settings/live"),
-  saveLiveSettings: (settings) => request("PUT", "/api/settings/live", settings),
-  appleTV: () => request("GET", "/api/settings/appletv"),
-  saveAppleTV: (settings) => request("PUT", "/api/settings/appletv", settings),
-  transitionClips: () => request("GET", "/api/settings/transition-clips"),
   fillerFolders: () => request("GET", "/api/library/filler-folders"),
   fillerClips: (folder = "", q = "") => request("GET", "/api/library/filler-clips?" + new URLSearchParams({ folder, q })),
   logoSuggestions: (id) => request("GET", `/api/channels/${id}/logo-suggestions`),

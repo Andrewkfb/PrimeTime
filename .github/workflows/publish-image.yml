@@ -1,8 +1,5 @@
 name: Publish images
-# Builds the linux/amd64 server and both sidecars, smoke-tests the source-free
-# Compose stack, and pushes the images to GHCR. Uses the built-in GITHUB_TOKEN, so
-# no personal access token is needed. Package visibility (private/public) is
-# set once in the GitHub package settings; it is not changed by this workflow.
+# Builds and tests the shared PrimeTime and tuner image, then publishes it to GHCR.
 on:
   workflow_dispatch:
   push:
@@ -13,10 +10,14 @@ on:
       - "Package.swift"
       - "Package.resolved"
       - "Scripts/build-linux.sh"
+      - "Scripts/check-jellyfin.py"
+      - "Scripts/livetv_docker.py"
+      - "Scripts/test-jellyfin-live-tv.py"
       - "docker/Dockerfile"
+      - "docker/docker-compose.yml"
       - "docker/docker-compose.ghcr.yml"
-      - "docker/jellyfin-live-tv/**"
-      - "docker/streamlink/**"
+      - "docker/jellyfin-live-tv/adapter.py"
+      - ".dockerignore"
       - ".github/workflows/publish-image.yml"
 concurrency:
   group: publish-image
@@ -58,34 +59,61 @@ jobs:
         with:
           name: PrimeTimeServer
           path: dist
-      - name: Compute image names
+      - name: Compute image name
         run: |
           owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
           prefix="ghcr.io/$owner"
           echo "PRIMETIME_IMAGE_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "SERVER_IMAGE=$prefix/primetime" >> "$GITHUB_ENV"
-          echo "SIDECAR_IMAGE=$prefix/primetime-streamlink" >> "$GITHUB_ENV"
-          echo "LIVETV_IMAGE=$prefix/primetime-jellyfin-live-tv" >> "$GITHUB_ENV"
+          echo "IMAGE=$prefix/primetime" >> "$GITHUB_ENV"
           echo "SHA_TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-      - name: Build images
+      - name: Build image
         run: |
           label="org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
           docker build --platform linux/amd64 --label "$label" \
-            -f docker/Dockerfile -t "$SERVER_IMAGE:$SHA_TAG" .
-          docker build --platform linux/amd64 --label "$label" \
-            -t "$SIDECAR_IMAGE:$SHA_TAG" docker/streamlink
-          docker build --platform linux/amd64 --label "$label" \
-            -t "$LIVETV_IMAGE:$SHA_TAG" docker/jellyfin-live-tv
-      - name: Check image environment
+            -f docker/Dockerfile -t "$IMAGE:$SHA_TAG" .
+      - name: Check image contents
         run: |
-          for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
-            env_dump="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image:$SHA_TAG")"
-            if grep -qE '^(JELLYFIN_API_KEY|JELLYFIN_PLAYBACK_TOKEN|PRIMETIME_WEBHOOK_SECRET|TWITCH_CLIENT_SECRET|YOUTUBE_API_KEY)=.+' <<< "$env_dump"; then
-              echo "Credential found in image environment: $image" >&2
-              exit 1
-            fi
-          done
-      - name: Smoke test source-free Compose
+          ref="$IMAGE:$SHA_TAG"
+          env_dump="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$ref")"
+          if grep -qE '^(JELLYFIN_API_KEY|PRIMETIME_WEBHOOK_SECRET|FANART_API_KEY)=.+' <<< "$env_dump"; then
+            echo "Credential found in image environment: $ref" >&2
+            exit 1
+          fi
+          [[ "$(docker image inspect --format '{{.Config.User}} {{.Os}}/{{.Architecture}}' "$ref")" == "10001:10001 linux/amd64" ]]
+          [[ "$(docker image inspect --format '{{json .Config.Entrypoint}}' "$ref")" == '["/usr/local/bin/PrimeTimeServer"]' ]]
+          tuner_dir="$(docker run --rm --entrypoint stat "$ref" -c '%u:%g %a' /run/primetime-tuner)"
+          [[ "$tuner_dir" == "10001:10001 750" ]] || { echo "Unexpected /run/primetime-tuner: $tuner_dir" >&2; exit 1; }
+          docker run --rm --entrypoint sh "$ref" -euc '
+            test -f /usr/local/lib/primetime/jellyfin-live-tv/adapter.py
+            python --version | grep -qx "Python 3.13.13"
+            ffmpeg -hide_banner -version | head -n 1 | grep -q "^ffmpeg version 6\.1\.2 "
+            ffprobe -hide_banner -version > /dev/null
+          '
+      - name: Validate Compose files
+        run: |
+          export PRIMETIME_IMAGE="$IMAGE:$SHA_TAG" PRIMETIME_TAG="$SHA_TAG" PRIMETIME_BIND_IP=127.0.0.1
+          export PRIMETIME_CONFIG_DIR=/tmp/primetime-validate
+          check() {
+            docker compose "$@" config --format json | jq -e --arg image "$IMAGE:$SHA_TAG" '
+              ([.services | keys[]] | sort) == ["jellyfin-live-tv", "primetime"]
+              and ([.services[].image] | unique) == [$image]
+              and .services.primetime.user == null
+              and .services.primetime.entrypoint == null
+              and .services["jellyfin-live-tv"].user == "65532:65532"
+              and .services["jellyfin-live-tv"].group_add == ["10001"]
+              and .services["jellyfin-live-tv"].entrypoint == ["python", "-B", "/usr/local/lib/primetime/jellyfin-live-tv/adapter.py"]
+              and .services.primetime.environment.PRIMETIME_TUNER_SOCKET == "/run/primetime-tuner/source.sock"
+              and .services["jellyfin-live-tv"].environment.PRIMETIME_TUNER_SOCKET == "/run/primetime-tuner/source.sock"
+              and .services["jellyfin-live-tv"].environment.LIVETV_PUBLIC_URL == "http://127.0.0.1:8091"
+              and ([.services.primetime.volumes[] | select(.target == "/run/primetime-tuner")][0].read_only != true)
+              and ([.services["jellyfin-live-tv"].volumes[] | select(.target == "/run/primetime-tuner")][0].read_only == true)
+              and ([.services[] | select(any(.volumes[]?; .source == "primetime-tuner"))] | length) == 2
+            ' > /dev/null || { echo "Unexpected Compose model: docker compose $*" >&2; exit 1; }
+          }
+          # Validate the standard source and release installs.
+          check -f docker/docker-compose.ghcr.yml
+          check -f docker/docker-compose.yml
+      - name: Smoke test source-free Compose (local image)
         run: |
           install_dir="$(mktemp -d)"
           cp docker/docker-compose.ghcr.yml "$install_dir/"
@@ -94,18 +122,45 @@ jobs:
           install -d -m 0777 "$PRIMETIME_CONFIG_DIR"
           cd "$install_dir"
           compose=(docker compose -f docker-compose.ghcr.yml)
-          trap '"${compose[@]}" --profile jellyfin-live-tv down' EXIT
-          # Check opt-in behavior, then use only the locally built image tags.
-          "${compose[@]}" up -d --no-build --pull never
-          started_services="$("${compose[@]}" --profile jellyfin-live-tv ps --all --services)"
-          if grep -qx 'jellyfin-live-tv' <<< "$started_services"; then
-            echo "The adapter must stay off when its profile is disabled" >&2
-            exit 1
-          fi
-          "${compose[@]}" --profile jellyfin-live-tv up -d --no-build --pull never --wait --wait-timeout 90
+          trap '"${compose[@]}" down --volumes' EXIT
+          # The standard install starts the tuner without a profile flag.
+          "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
+          running="$("${compose[@]}" ps --status running --services | sort | tr '\n' ' ')"
+          [[ "$running" == "jellyfin-live-tv primetime " ]] || { echo "Running: $running" >&2; exit 1; }
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$SHA_TAG")"
+          echo "IMAGE_ID=$image_id" >> "$GITHUB_ENV"
+          for id in $("${compose[@]}" ps -q); do
+            [[ "$(docker inspect --format '{{.Image}}' "$id")" == "$image_id" ]] || { echo "Container $id uses another image" >&2; exit 1; }
+          done
+          # Distinct users; the server keeps its native UID and entrypoint.
+          [[ "$("${compose[@]}" exec -T primetime id -u):$("${compose[@]}" exec -T primetime id -G)" == "10001:10001" ]]
+          [[ "$("${compose[@]}" exec -T jellyfin-live-tv id -u)" == "65532" ]]
+          # Private tuner IPC: server-owned directory and socket; tuner connects by group, read-only.
+          "${compose[@]}" exec -T primetime sh -euc '
+            test "$(stat -c "%u:%g %a" /run/primetime-tuner)" = "10001:10001 750"
+            test -S /run/primetime-tuner/source.sock
+            test "$(stat -c "%u:%g %a" /run/primetime-tuner/source.sock)" = "10001:10001 660"
+          '
+          "${compose[@]}" exec -T jellyfin-live-tv python -c '
+          import os, socket
+          path = os.environ["PRIMETIME_TUNER_SOCKET"]
+          assert path == "/run/primetime-tuner/source.sock", path
+          assert sorted(os.getgroups()) == [10001, 65532], os.getgroups()
+          try:
+              open("/run/primetime-tuner/write-test", "w")
+          except OSError:
+              pass
+          else:
+              raise SystemExit("tuner can write to the socket directory")
+          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          s.settimeout(5)
+          s.connect(path)
+          s.close()
+          '
           python3 - <<'PY'
           import json
           from urllib.request import urlopen
+          from urllib.error import HTTPError
           from xml.etree import ElementTree
 
           def get(url):
@@ -123,21 +178,87 @@ jobs:
           viewing = json.loads(get(server + "/api/setup/jellyfin-live-tv"))
           assert viewing["adapter"] == "reachable"
           assert viewing["tunerCount"] == 1 and viewing["channelCount"] == 0
+          assert viewing["sourceAccess"] == "unchecked"
+          try:
+              get(server + "/v1/source-status")
+          except HTTPError as error:
+              assert error.code == 404
+          else:
+              raise AssertionError("Private tuner source route reached on the public port")
           guide = json.loads(get(tuner + "/"))["xmltv"]
           assert guide == server + "/api/guide.xml", guide
           assert ElementTree.fromstring(get(guide)).tag == "tv"
           PY
+          device_id="$(curl -fsS http://127.0.0.1:8091/discover.json | jq -r .DeviceID)"
+          echo "Tuner DeviceID for http://127.0.0.1:8091: $device_id"
+      - name: Test the release image with installed Jellyfin
+        timeout-minutes: 20
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          docker pull jellyfin/jellyfin:12.4
+          docker pull ghcr.io/andrewkfb/primetime:sha-445e15e
+          results="$RUNNER_TEMP/primetime-acceptance"
+          install -d -m 0700 "$results"
+          outcome=0
+          for mode in clean saved environment; do
+            args=()
+            if [[ "$mode" != clean ]]; then
+              args+=(--upgrade "$mode")
+            fi
+            # The harness preserves real UID/GID and file modes in the bind-mounted config and rollback copy.
+            sudo --preserve-env=GITHUB_ACTIONS python3 Scripts/test-jellyfin-live-tv.py \
+              --image "$IMAGE:$SHA_TAG" --output "$results/$mode.json" "${args[@]}" || outcome=1
+            if [[ ! -s "$results/$mode.json" ]]; then
+              echo "No acceptance results for $mode" >&2
+              outcome=1
+              continue
+            fi
+            jq -e --arg id "$IMAGE_ID" '.facts.imageID == $id and .summary.fail == 0 and .summary.skip == 0' \
+              "$results/$mode.json" >/dev/null || outcome=1
+            jq -r --arg mode "$mode" '
+              "### Jellyfin acceptance — " + $mode,
+              "",
+              "- Local image ID: `" + (.facts.imageID // "unavailable") + "`",
+              "- Jellyfin: `" + (.facts.jellyfinVersion // "unavailable") + "`",
+              "- Tuner FFmpeg: `" + (.facts.tunerFFmpeg // "unavailable") + "`",
+              "- Runner FFmpeg: `" + (.facts.ffmpeg // "unavailable") + "`",
+              "",
+              "| Check | Result |",
+              "| --- | --- |",
+              (.checks[] | select(.status != "info") | "| " + .check + " | " + .status + " |"),
+              ""
+            ' "$results/$mode.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$outcome"
+      - name: Retain sanitized acceptance results
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jellyfin-acceptance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/primetime-acceptance/*.json
+          retention-days: 14
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push versioned images
+      - name: Push versioned image
         run: |
-          for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
-            docker push "$image:$SHA_TAG"
+          [[ "$(docker image inspect --format '{{.Id}}' "$IMAGE:$SHA_TAG")" == "$IMAGE_ID" ]]
+          # Retry registry upload failures without rebuilding or retagging the tested image.
+          for attempt in 1 2 3; do
+            if docker push "$IMAGE:$SHA_TAG"; then
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then
+              sleep "$((attempt * 5))"
+            fi
           done
-      - name: Verify source-free install from GHCR
+          exit 1
+      - name: Verify source-free install from GHCR (authenticated)
+        # Pulls with this workflow's GITHUB_TOKEN. It proves the pushed image starts the
+        # whole stack, not that an anonymous tester can pull it; see the next step.
         run: |
           install_dir="$(mktemp -d)"
           cp docker/docker-compose.ghcr.yml "$install_dir/"
@@ -145,30 +266,44 @@ jobs:
           export PRIMETIME_BIND_IP=127.0.0.1 PRIMETIME_TAG="$SHA_TAG"
           install -d -m 0777 "$PRIMETIME_CONFIG_DIR"
           cd "$install_dir"
-          compose=(docker compose -f docker-compose.ghcr.yml --profile jellyfin-live-tv)
-          trap '"${compose[@]}" down' EXIT
+          compose=(docker compose -f docker-compose.ghcr.yml)
+          trap '"${compose[@]}" down --volumes' EXIT
+          docker image rm "$IMAGE:$SHA_TAG" > /dev/null
           "${compose[@]}" pull
+          [[ "$(docker image inspect --format '{{.Id}}' "$IMAGE:$SHA_TAG")" == "$IMAGE_ID" ]]
           "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
           viewing="$(curl -fsS http://127.0.0.1:8090/api/setup/jellyfin-live-tv)"
           jq -e '.adapter == "reachable" and .tunerCount == 1 and .channelCount == 0' <<< "$viewing"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$SHA_TAG")"
+          echo "IMAGE_DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: Report anonymous pull access
+        # Informational only; never changes package visibility and never fails.
+        # The standard install needs anonymous pull of this one package.
+        run: |
+          anon_config="$(mktemp -d)"
+          if DOCKER_CONFIG="$anon_config" docker manifest inspect "$IMAGE:$SHA_TAG" > /dev/null 2>&1; then
+            echo "ANON_PULL=available without credentials" >> "$GITHUB_ENV"
+          else
+            echo "ANON_PULL=**requires registry access**; the standard install cannot pull it anonymously" >> "$GITHUB_ENV"
+          fi
       - name: Promote latest on main
         if: github.ref == 'refs/heads/main'
         run: |
-          for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
-            docker tag "$image:$SHA_TAG" "$image:latest"
-            docker push "$image:latest"
-          done
+          docker tag "$IMAGE:$SHA_TAG" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
       - name: Summary
         run: |
           {
-            echo "Pushed:"
-            for image in "$SERVER_IMAGE" "$SIDECAR_IMAGE" "$LIVETV_IMAGE"; do
-              echo "- \`$image:$SHA_TAG\`"
-            done
+            echo "Pushed \`$IMAGE:$SHA_TAG\`"
+            echo
+            echo "Digest: \`${IMAGE_DIGEST:-unknown}\`"
+            echo
+            echo "Anonymous pull: ${ANON_PULL:-not checked}"
             if [[ "$GITHUB_REF" == refs/heads/main ]]; then
               echo
-              echo "The three latest tags were updated from main."
+              echo "\`latest\` was updated from main."
             fi
             echo
-            echo "New packages are private until set to Public in GitHub package settings."
+            echo "This image runs PrimeTime and the Jellyfin Live TV tuner."
+            echo "To pin this build, set PRIMETIME_TAG=$SHA_TAG with the matching docker-compose.ghcr.yml."
           } >> "$GITHUB_STEP_SUMMARY"

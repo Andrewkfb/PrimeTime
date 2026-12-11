@@ -21,8 +21,6 @@ private let autoCollectionsExamples = [
     #"MOVIE AND COMMUNITYRATING ">8.0" AND NOT GENRE "Documentary""#,
     #"FILENAME "REMUX" OR (FILENAME "2160p" AND (FILENAME "DV" OR FILENAME "HDR"))"#,
     #"LANG "French" AND NOT SUB "English""#,
-    #"MOVIE AND UNPLAYED AND COMMUNITYRATING ">7.5""#,
-    #"SHOW AND WATCHED AND GENRE "Drama""#,
     #"TAG "Family" AND LIBRARY "Movies""#,
     #"LIBRARY "4K Movies" AND RESOLUTION "4K""#,
     #"NOT RESOLUTION "4K""#,
@@ -44,6 +42,9 @@ private let autoCollectionsExamples = [
     let tagline = parseError(#"OVERVIEW "heist" OR TAGLINE "one last job""#)
     #expect(tagline?.position == 21 && tagline?.message.contains("isn't available") == true)
     #expect(parseError(#"RESOLUTION "4K" AND HDR "DOVI""#)?.position == 21)
+    // Watch-history examples were retired from PrimeTime (2026-12-04).
+    #expect(parseError(#"MOVIE AND UNPLAYED AND COMMUNITYRATING ">7.5""#)?.position == 11)
+    #expect(parseError(#"SHOW AND WATCHED AND GENRE "Drama""#)?.message.contains("was removed") == true)
 }
 
 @Test func expressionStructureAndErrors() throws {
@@ -53,7 +54,7 @@ private let autoCollectionsExamples = [
         Issue.record("unexpected tree \(node)")
         return
     }
-    #expect(try parsed(#"MOVIE AND (WATCHED)"#) == .and([
+    #expect(try RuleExpression.parse(#"MOVIE AND (WATCHED)"#, allowRetired: true) == .and([
         .term(RuleRow(field: "category", op: "any", value: .list(["Movie"]))),
         .term(RuleRow(field: "watched", op: "is", value: .bool(true))),
     ]))
@@ -76,18 +77,18 @@ private let autoCollectionsExamples = [
         RuleRow(field: "genre", op: "any", value: .list(["Comedy", "Drama"])),
         RuleRow(field: "year", op: ">=", value: .number(1980)),
         RuleRow(field: "label", op: "not", value: .list(["Kids OK"])),
-        RuleRow(field: "watched", op: "isNot", value: .bool(true)),
+        RuleRow(field: "favorite", op: "isNot", value: .bool(true)),
         RuleRow(field: "title", op: "startsWith", value: .text("The")),
         RuleRow(field: "added", op: "withinDays", value: .number(30)),
         RuleRow(field: "category", op: "any", value: .list(["Movie"])),
     ])
     let expression = RuleExpression.expression(for: rule)
-    #expect(expression == #"(GENRE "Comedy" OR GENRE "Drama") AND YEAR ">=1980" AND NOT LABEL "Kids OK" AND UNWATCHED AND TITLE "^The" AND ADDED "<=30" AND MOVIE"#)
+    #expect(expression == #"(GENRE "Comedy" OR GENRE "Drama") AND YEAR ">=1980" AND NOT LABEL "Kids OK" AND NOT FAVORITE AND TITLE "^The" AND ADDED "<=30" AND MOVIE"#)
     let back = try #require(RuleExpression.rows(for: try parsed(expression)))
     #expect(back.match == .all && back.rows == rule.rows)
     // Nested expressions stay in Advanced Mode.
     #expect(RuleExpression.rows(for: try parsed(#"(GENRE "A" AND YEAR "1990") OR TITLE "x""#)) == nil)
-    #expect(RuleExpression.summary(for: rule).hasPrefix("Genre is Comedy or Drama · Year 1980 or later · Label is not Kids OK · Unwatched"))
+    #expect(RuleExpression.summary(for: rule).hasPrefix("Genre is Comedy or Drama · Year 1980 or later · Label is not Kids OK · Not favorited"))
     // Incomplete rows don't count; no conditions match nothing.
     #expect(try RuleExpression.node(for: SmartRule(rows: [RuleRow(field: "genre", op: "any", value: .list([]))])) == nil)
 }
@@ -120,7 +121,8 @@ private func item(_ id: Int, _ kind: String, _ title: String, series: Int? = nil
     #expect(index.evaluate(comedy, types: [.episode], now: now).map(\.id) == [4, 5])
     #expect(index.evaluate(try parsed(#"EPISODETITLE "Christmas" OR LABEL "Holiday""#), types: [.episode], now: now).map(\.id) == [5])
     #expect(index.evaluate(try parsed(#"YEAR ">=1980" AND NOT GENRE "Horror""#), types: [.movie], now: now).map(\.id) == [1])
-    #expect(index.evaluate(try parsed("UNWATCHED"), types: [.movie], now: now).map(\.id) == [1])
+    // The retired filter's old meaning, as the upgrade capture reads it.
+    #expect(index.evaluate(try RuleExpression.parse("UNWATCHED", allowRetired: true), types: [.movie], now: now).map(\.id) == [1])
     #expect(index.evaluate(try parsed(#"ADDED "<=7""#), types: [.movie], now: now).map(\.id) == [1])
     #expect(index.evaluate(try parsed(#"RUNTIME "<=30""#), types: [.episode], now: now).count == 2)
     #expect(index.evaluate(try parsed(#"ACTOR "nielsen""#), types: [.movie], now: now).map(\.id) == [1])

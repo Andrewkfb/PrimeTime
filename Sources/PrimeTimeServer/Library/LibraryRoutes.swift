@@ -4,7 +4,7 @@ import NIOCore
 import PrimeTimeCore
 
 struct ConnectionTest: ResponseCodable {
-    enum Failure: String, Codable { case credentials, unreachable, userRequired }
+    enum Failure: String, Codable { case credentials, unreachable }
     var ok: Bool
     var libraries: [MediaLibrary]
     var message: String?
@@ -35,12 +35,9 @@ func addLibraryRoutes(_ api: RouterGroup<BasicRequestContext>, services: AppServ
         let provider = try requireProvider(provider)
         do {
             let libraries = try await provider.libraries()
-            if let jellyfin = provider as? JellyfinClient, !jellyfin.readsMetadataOnly { _ = try await jellyfin.userID() }
             return ConnectionTest(ok: true, libraries: libraries.map(\.mediaLibrary))
         } catch let error as JellyfinError {
             switch error {
-            case .userRequired:
-                return ConnectionTest(ok: false, libraries: [], message: error.description, failure: .userRequired)
             case .rejected(status: 401, endpoint: _, parameters: _), .rejected(status: 403, endpoint: _, parameters: _):
                 return ConnectionTest(ok: false, libraries: [], message: "Jellyfin rejected PrimeTime's API key. Check the key or reconnect.", failure: .credentials)
             default:

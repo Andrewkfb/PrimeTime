@@ -19,7 +19,7 @@ export function timelineGeometry(data) {
   return { span, blocks, position: time => left(seconds(time)) };
 }
 
-export function timelineHTML(data, { live = false } = {}) {
+export function timelineHTML(data) {
   const geometry = timelineGeometry(data);
   const time = value => new Date(value).toLocaleTimeString(undefined, {
     timeZone: data.timeZone, hour: "numeric", minute: "2-digit", timeZoneName: "short",
@@ -33,7 +33,6 @@ export function timelineHTML(data, { live = false } = {}) {
   return `<div class="timeline-heading"><h3>Day timeline</h3><span class="meta">${h(data.date)} · ${h(data.timeZone)} · ${duration(geometry.span)} day</span></div>
     <p class="meta">Select a program or requested start to edit its slot. Striped areas have no forecast.</p>
     ${data.historical ? '<p class="callout">This past date is reconstructed using today’s library and settings; it is not a recording of what aired.</p>' : ""}
-    ${live ? '<p class="callout">This is the library fallback schedule. A live creator stream can take precedence.</p>' : ""}
     <div class="timeline-scroll" tabindex="0" aria-label="Day schedule; scroll horizontally to see all times">
       <div class="timeline-canvas"><div class="timeline-ruler">${ticks.join("")}</div>
         <div class="timeline-slots">${data.slots.filter(slot => slot.plannedStart).map(slot => `<button type="button" data-timeline-slot="${h(slot.id)}" data-timeline-template="${h(slot.templateID)}" style="left:${geometry.position(slot.plannedStart)}%" aria-label="Edit slot ${slot.number}, requested start ${h(time(slot.plannedStart))}">${slot.number}<span>${h(time(slot.plannedStart))}</span></button>`).join("")}</div>
@@ -113,7 +112,7 @@ export function createSchedulePreview(root, { trigger, getDraft, getRequest, ren
     }));
   }
 
-  async function render({ data, scope, source, fallback }) {
+  async function render({ data, scope, source }) {
     const revision = ++paint;
     if (!root.open || disposed) return;
     const windowLabel = scope === "day" ? data.date : "Up next";
@@ -121,11 +120,11 @@ export function createSchedulePreview(root, { trigger, getDraft, getRequest, ren
     const forecast = scope !== "saved-upcoming";
     context.textContent = [sourceLabel, forecast ? "Forecast" : "Scheduled", windowLabel, data.timeZone].filter(Boolean).join(" · ");
     if (mode === "timeline") {
-      body.innerHTML = timelineHTML(data, { live: fallback });
+      body.innerHTML = timelineHTML(data);
       bindTimeline(data);
       return;
     }
-    const html = await renderList(data, { day: scope === "day", forecast, fallback });
+    const html = await renderList(data, { day: scope === "day", forecast });
     if (disposed || !root.open || revision !== paint) return;
     body.innerHTML = html;
     body.querySelectorAll("[data-preview-slot]").forEach(button => button.addEventListener("click", () =>
