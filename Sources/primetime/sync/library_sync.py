@@ -17,11 +17,11 @@ from typing import TYPE_CHECKING, Any
 from primetime import swiftjson
 from primetime.database.sqlite import Database
 from primetime.providers.jellyfin_client import JellyfinError, URLError, is_timeout
-from primetime.providers.library_provider import ProviderItem, ProviderLibrary
+from primetime.providers.library_provider import ProviderLibrary
 from primetime.sync.faststart_probe import FaststartProbe
-from primetime.sync.library_writer import LibraryWriter
+from primetime.sync.library_writer import LibraryWriter, PackedItem
 from primetime.sync.personal_data_cache import PersonalDataCache
-from primetime.util import iso8601_datetime
+from primetime.util import iso8601_datetime, release_memory
 
 if TYPE_CHECKING:
     from primetime.operations.operations import OperationLog
@@ -319,6 +319,7 @@ class LibrarySync:
                 pass
             finally:
                 _job_context.job = None
+                release_memory()
                 job.done.set()
 
         threading.Thread(target=run, daemon=True, name="library-sync").start()
@@ -427,11 +428,12 @@ class LibrarySync:
                 return
             libraries = [library for library in provider.libraries() if LibraryWriter.is_supported(library)]
             self._step(1)
-            fetched: list[tuple[ProviderLibrary, list[ProviderItem]]] = []
+            fetched: list[tuple[ProviderLibrary, list[PackedItem]]] = []
             for library in libraries:
                 self._set_detail(library.name)
                 try:
-                    fetched.append((library, provider.items_in(library)))
+                    # PERFORMANCE: packed as each page arrives (see `PackedItem`); Swift keeps `[ProviderItem]`.
+                    fetched.append((library, [PackedItem(item) for item in provider.iter_items_in(library)]))
                 except Exception as error:  # noqa: BLE001
                     raise SyncStepError(f"Reading “{library.name}”", error) from None
             self._step(2)
@@ -454,6 +456,11 @@ class LibrarySync:
                 return dataclasses.replace(writer.summary)
 
             summary = db.transaction(save)
+            # PERFORMANCE: Swift keeps the fetched library until the run returns. Dropping it here means the probe
+            # and the playout refresh in `after_sync` (which builds its own rule index) don't hold both at once.
+            fetched.clear()
+            collections = []
+            writer.release_lookups()
             self._refresh_video_folders(provider, libraries)
             self._step(4)
             self._probe(provider, writer, summary)

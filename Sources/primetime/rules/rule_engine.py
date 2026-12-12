@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -59,7 +60,10 @@ class RuleItem:
     content_rating: str | None
     score: float | None
     critic_score: float | None
-    overview: str
+    #: The summary. PERFORMANCE: the index stores a non-ASCII summary as UTF-8 bytes (`summary_text` reads it back):
+    #: Python keeps text with a character past U+00FF, such as a curly quote, at 2 or 4 bytes per character, which
+    #: doubled the index's largest field.
+    overview: str | bytes
     cast: list[str]
     directors: list[str]
     writers: list[str]
@@ -80,6 +84,14 @@ class RuleItem:
     favorited_at: float | None
     #: Can go on a channel (present, direct-playable, has a runtime).
     playable: bool
+
+    @property
+    def summary_text(self) -> str:
+        """`overview` as text."""
+        overview = self.overview
+        if type(overview) is bytes:
+            return overview.decode("utf-8", "surrogatepass")
+        return overview  # type: ignore[return-value]
 
     @property
     def category(self) -> str:
@@ -205,14 +217,42 @@ FROM items i LEFT JOIN items s ON s.id = i.series_id LEFT JOIN video_groups g ON
 LEFT JOIN libraries l ON l.id = i.library_id
 WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
         items: list[RuleItem] = []
+        # PERFORMANCE: every row and JSON value read here is a new object, so the index held one copy of "Drama", a
+        # series' title, a library's name or a ["HD", "Stereo"] list per item. `one` keeps the first equal string and
+        # `same` the first equal list (the values are unchanged; the index is a read-only snapshot, so its lists are
+        # never mutated), and a series' JSON is decoded once instead of once per episode.
+        shared: dict[Any, Any] = {}
+        one = shared.setdefault
+        lists: dict[tuple[str, ...], list[str]] = {}
+        series_json: dict[tuple[str, str], list[Any]] = {}
+
+        def same(values: list[str]) -> list[str]:
+            return lists.setdefault(tuple(values), values)
+
+        def strings(text: str | None) -> list[str]:
+            return [one(value, value) for value in _strings(text)]
+
+        def series_value(column: str, text: str | None, decode: Callable[[str | None], list[Any]]) -> list[Any]:
+            """A series' decoded JSON column, shared by its episodes (callers copy or only read it)."""
+            if text is None:
+                return decode(text)
+            key = (column, text)
+            cached = series_json.get(key)
+            if cached is None:
+                cached = series_json[key] = decode(text)
+            return cached
+
+        def people(text: str | None) -> list[Any]:
+            return _decoded_list(text, ProviderPerson)
 
         # Rows are read one at a time: holding every row (people and streams JSON included) at once tripled the
         # memory this load needs on a large library.
         def add(row: Row) -> None:
             kind = row.string("kind") or "movie"
+            kind = one(kind, kind)
             is_episode = kind == "episode"
             all_people = _decoded_list(row.string("people"), ProviderPerson) \
-                + (_decoded_list(row.string("s_people"), ProviderPerson) if is_episode else [])
+                + (series_value("people", row.string("s_people"), people) if is_episode else [])
 
             def named(types: set[str], people: list[Any] = all_people) -> list[str]:
                 seen: set[str] = set()
@@ -222,7 +262,7 @@ WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
                         key = string_key(person.name)
                         if key not in seen:
                             seen.add(key)
-                            names.append(person.name)
+                            names.append(one(person.name, person.name))
                 return names
 
             stream_list = _decoded_list(row.string("streams"), ProviderStream)
@@ -239,18 +279,20 @@ WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
             channels = row.int("audio_channels")
             if channels is not None:
                 tech.append("7.1" if channels >= 8 else "5.1" if channels >= 6 else "Stereo")
-            own_genres, own_tags, own_studios = (_strings(row.string("genres")), _strings(row.string("tags")),
-                                                 _strings(row.string("studios")))
+            own_genres, own_tags, own_studios = (strings(row.string("genres")), strings(row.string("tags")),
+                                                 strings(row.string("studios")))
             folders: list[str] = []
             group = row.string("group_name")
             if group is not None:
+                group = one(group, group)
                 folders.append(group)
                 relative = row.string("relative_path")
                 if relative is not None:
                     directories = [part for part in relative.split("/") if part][:-1]
                     if directories:
                         sub = "/".join(directories)
-                        folders += [group + "/" + sub, sub]
+                        nested = group + "/" + sub
+                        folders += [one(nested, nested), one(sub, sub)]
 
             def languages(stream_type: str, streams: list[Any] = stream_list) -> list[str]:
                 out: list[str] = []
@@ -260,7 +302,7 @@ WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
                     code = stream.language
                     if code is None or code == "und":
                         continue
-                    out.append(code)
+                    out.append(one(code, code))
                     name = localized_language_name(code)
                     if name is not None:
                         out.append(name)
@@ -273,28 +315,42 @@ WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
                 premiere = row.string("premiere_date")
                 year = swift_int(prefix(premiere, 4)) if premiere is not None else None
             path = row.string("path")
+            series_title = row.string("title") if kind == "series" else row.string("s_title")
+            series_sort_title = row.string("sort_title") if kind == "series" else row.string("s_sort")
+            content_rating = _first(row.string("official_rating"), row.string("s_rating") if is_episode else None)
+            overview: str | bytes | None = row.string("overview")
+            if overview is None:
+                overview = (row.string("s_overview") or "") if is_episode else ""
+                overview = one(overview, overview)
+            elif not overview.isascii():  # type: ignore[union-attr]
+                overview = overview.encode("utf-8", "surrogatepass")  # type: ignore[union-attr]
+            library = row.string("library_name")
+            audio_codec = row.string("audio_codec")
             items.append(RuleItem(
                 id=row.int("id"), kind=kind, title=row.string("title") or "", sort_title=row.string("sort_title") or "",
                 series_id=row.int("series_id"),
-                series_title=row.string("title") if kind == "series" else row.string("s_title"),
-                series_sort_title=row.string("sort_title") if kind == "series" else row.string("s_sort"),
+                series_title=one(series_title, series_title),
+                series_sort_title=one(series_sort_title, series_sort_title),
                 video_group_id=row.int("video_group_id"), group_order=row.int("group_order"),
                 season=row.int("season_number") if is_episode else None,
                 episode=row.int("episode_number") if is_episode else None,
                 year=year, runtime_minutes=None if kind == "series" else runtime,
-                genres=_strings(row.string("s_genres")) if not own_genres and is_episode else own_genres,
-                labels=own_tags + (_strings(row.string("s_tags")) if is_episode else []),
-                tech_tags=tech,
-                studios=_strings(row.string("s_studios")) if not own_studios and is_episode else own_studios,
-                content_rating=_first(row.string("official_rating"), row.string("s_rating") if is_episode else None),
+                genres=same(series_value("genres", row.string("s_genres"), strings)
+                            if not own_genres and is_episode else own_genres),
+                labels=same(own_tags + (series_value("tags", row.string("s_tags"), strings) if is_episode else [])),
+                tech_tags=same(tech),
+                studios=same(series_value("studios", row.string("s_studios"), strings)
+                             if not own_studios and is_episode else own_studios),
+                content_rating=one(content_rating, content_rating),
                 score=_first(row.double("community_rating"), row.double("s_score") if is_episode else None),
                 critic_score=_first(row.double("critic_rating"), row.double("s_critic") if is_episode else None),
-                overview=_first(row.string("overview"), (row.string("s_overview") or "") if is_episode else ""),
-                cast=named({"Actor", "GuestStar"}), directors=named({"Director"}), writers=named({"Writer"}),
-                producers=named({"Producer"}), folders=folders, library=row.string("library_name"),
+                overview=overview,
+                cast=same(named({"Actor", "GuestStar"})), directors=same(named({"Director"})),
+                writers=same(named({"Writer"})), producers=same(named({"Producer"})), folders=same(folders),
+                library=one(library, library),
                 resolution=resolution, audio_channels=float(channels) if channels is not None else None,
-                audio_codec=row.string("audio_codec"), audio_languages=languages("Audio"),
-                subtitle_languages=languages("Subtitle"),
+                audio_codec=one(audio_codec, audio_codec), audio_languages=same(languages("Audio")),
+                subtitle_languages=same(languages("Subtitle")),
                 filename=last_path_component(path) if path is not None else None,
                 favorite=row.bool("favorite") or False, played=row.bool("played") or False,
                 date_added=_optional_date(row.string("date_added")), released=_optional_date(row.string("premiere_date")),
@@ -509,7 +565,7 @@ WHERE i.missing = 0 AND i.kind IN ('movie', 'series', 'episode', 'video')"""
         if key == "episodeTitle":
             return [item.title] if item.kind == "episode" else []
         if key == "summary":
-            return [item.overview] if item.overview else []
+            return [item.summary_text] if item.overview else []
         if key == "cast":
             return item.cast
         if key == "director":

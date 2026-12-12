@@ -6,6 +6,7 @@ byte, so either server reads them.
 """
 from __future__ import annotations
 
+import marshal
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +18,9 @@ from primetime.providers.library_provider import (
     ProviderItem,
     ProviderItemKind,
     ProviderLibrary,
+    ProviderPerson,
     ProviderStream,
+    ProviderUserData,
     ProviderUserDataChange,
 )
 from primetime.sync.eligibility import Eligibility, MediaProblem
@@ -44,6 +47,56 @@ def _sorted_json(value: Any) -> str:
         return "null"
 
 
+class PackedItem:
+    """A fetched `ProviderItem` kept as one `marshal` blob until the writer needs it; `unpack()` returns an equal
+    item. Only the provider ID and kind stay unpacked, for `write_full`'s checks and parents-first order.
+
+    PERFORMANCE: a full sync holds every item of every library until the scan check passes, as Swift does. As
+    `ProviderItem`s that is about 30 small Python objects per item, and Python keeps most of the memory they used
+    after the sync. One bytes object per item takes less than half as much and is freed whole."""
+
+    __slots__ = ("id", "kind", "_data")
+
+    def __init__(self, item: ProviderItem):
+        self.id = item.id
+        self.kind = item.kind
+        self._data = marshal.dumps((
+            item.title, item.sort_title, item.path, item.overview, item.year, item.premiere_date, item.official_rating,
+            item.community_rating, item.critic_rating, item.series_id, item.season_id, item.season_number,
+            item.episode_number, item.runtime_ticks, item.file_size, item.container,
+            [(s.type, s.codec, s.codecTag, s.profile, s.language, s.title, s.width, s.height, s.channels,
+              s.channelLayout, s.bitRate, s.isDefault) for s in item.streams],
+            [(p.name, p.role, p.type) for p in item.people],
+            item.genres, item.tags, item.studios, item.provider_ids, item.image_tag, item.date_added,
+            (item.user_data.played, item.user_data.favorite, item.user_data.play_count, item.user_data.position_ticks,
+             item.user_data.last_played)))
+
+    def unpack(self) -> ProviderItem:
+        (title, sort_title, path, overview, year, premiere_date, official_rating, community_rating, critic_rating,
+         series_id, season_id, season_number, episode_number, runtime_ticks, file_size, container, streams, people,
+         genres, tags, studios, provider_ids, image_tag, date_added, user_data) = marshal.loads(self._data)
+        played, favorite, play_count, position_ticks, last_played = user_data
+        return ProviderItem(
+            id=self.id, kind=self.kind, title=title, sort_title=sort_title, path=path, overview=overview, year=year,
+            premiere_date=premiere_date, official_rating=official_rating, community_rating=community_rating,
+            critic_rating=critic_rating, series_id=series_id, season_id=season_id, season_number=season_number,
+            episode_number=episode_number, runtime_ticks=runtime_ticks, file_size=file_size, container=container,
+            streams=[ProviderStream(type=type_, codec=codec, codecTag=codec_tag, profile=profile, language=language,
+                                    title=stream_title, width=width, height=height, channels=channels,
+                                    channelLayout=layout, bitRate=bit_rate, isDefault=is_default)
+                     for (type_, codec, codec_tag, profile, language, stream_title, width, height, channels, layout,
+                          bit_rate, is_default) in streams],
+            people=[ProviderPerson(name=name, role=role, type=kind) for name, role, kind in people],
+            genres=genres, tags=tags, studios=studios, provider_ids=provider_ids, image_tag=image_tag,
+            date_added=date_added,
+            user_data=ProviderUserData(played=played, favorite=favorite, play_count=play_count,
+                                       position_ticks=position_ticks, last_played=last_played))
+
+
+def _unpacked(item: ProviderItem | PackedItem) -> ProviderItem:
+    return item.unpack() if isinstance(item, PackedItem) else item
+
+
 class LibraryWriter:
     """Swift `LibraryWriter`."""
 
@@ -67,10 +120,17 @@ class LibraryWriter:
         self._group_ids: dict[str, int] = {}
         self._touched_groups: set[int] = set()
 
+    def release_lookups(self) -> None:
+        """Forgets the provider-ID and video-group lookups built while writing. The probe and summary that follow a
+        full write don't use them. PERFORMANCE: memory only; Swift keeps them for the writer's lifetime."""
+        self._local_ids = {}
+        self._group_ids = {}
+
     # MARK: Full and incremental writes
 
-    def write_full(self, libraries: list[tuple[ProviderLibrary, list[ProviderItem]]],
+    def write_full(self, libraries: list[tuple[ProviderLibrary, list[ProviderItem] | list[PackedItem]]],
                    collections: list[ProviderCollection]) -> None:
+        """`libraries` holds each library's items as `ProviderItem`s or as `PackedItem`s (what a full sync keeps)."""
         db = self.db
         # Empty responses can be a provider outage or a scan in progress. Preserve the last usable cache;
         # deliberate emptying can still arrive as explicit deletion events.
@@ -88,7 +148,7 @@ class LibraryWriter:
             library_id = self._upsert_library(library)
             library_ids.append(library_id)
             for item in self.parents_first(items):
-                self._upsert_item(item, library, library_id, fetched_ids)
+                self._upsert_item(_unpacked(item), library, library_id, fetched_ids)
         placeholders = ",".join("?" for _ in library_ids)
         db.run(f"UPDATE libraries SET missing = 1 WHERE id NOT IN ({placeholders})", *library_ids)
 
@@ -157,7 +217,8 @@ class LibraryWriter:
         return best
 
     @staticmethod
-    def parents_first(items: list[ProviderItem]) -> list[ProviderItem]:
+    def parents_first(items: list[Any]) -> list[Any]:
+        """Series, then seasons, then everything else, each in fetched order (`ProviderItem`s or `PackedItem`s)."""
         rank = {ProviderItemKind.series: 0, ProviderItemKind.season: 1}
         return [item for _, item in sorted(enumerate(items), key=lambda pair: (rank.get(pair[1].kind, 2), pair[0]))]
 

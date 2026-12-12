@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -475,6 +475,13 @@ class JellyfinClient(LibraryProvider):
 
     def _all_items(self, query: dict[str, str], fields: str | None = None) -> list[JellyfinItem]:
         """Fetches every page of an `/Items` query."""
+        return [item for page in self._item_pages(query, fields) for item in page]
+
+    def _item_pages(self, query: dict[str, str], fields: str | None = None) -> Iterator[list[JellyfinItem]]:
+        """Swift `allItems`, one page at a time.
+
+        PERFORMANCE: Swift collects every page first; a caller that converts each page as it arrives never holds the
+        whole library twice (Jellyfin's form and PrimeTime's). The requests and their order are the same."""
         query = dict(query)
         user_id = self._personal_user_id
         if user_id is None:
@@ -486,9 +493,9 @@ class JellyfinClient(LibraryProvider):
         query["enableImageTypes"] = "Primary"
         query["imageTypeLimit"] = "1"
         limit = self.library_page_size
-        items: list[JellyfinItem] = []
+        count = 0
         while True:
-            query["startIndex"] = str(len(items))
+            query["startIndex"] = str(count)
             query["limit"] = str(limit)
             try:
                 page: JellyfinItemPage = self._get(JellyfinItemPage, "Items", query, library_read=True)
@@ -500,9 +507,10 @@ class JellyfinClient(LibraryProvider):
             if user_id is None:
                 for item in page.items:
                     item.userData = None
-            items.extend(page.items)
-            if not page.items or len(items) >= page.totalRecordCount:
-                return items
+            count += len(page.items)
+            yield page.items
+            if not page.items or count >= page.totalRecordCount:
+                return
 
     # MARK: LibraryProvider
 
@@ -527,6 +535,9 @@ class JellyfinClient(LibraryProvider):
                 for folder in self._get(list[_VirtualFolder], "Library/VirtualFolders")]
 
     def items_in(self, library: ProviderLibrary) -> list[ProviderItem]:
+        return list(self.iter_items_in(library))
+
+    def iter_items_in(self, library: ProviderLibrary) -> Iterator[ProviderItem]:
         kind = library.kind
         if kind == "movies":
             types = "Movie"
@@ -539,9 +550,12 @@ class JellyfinClient(LibraryProvider):
         elif kind is None or kind == "mixed":
             types = "Movie,Series,Season,Episode,Video"
         else:
-            return []
-        items = self._all_items({"parentId": library.id, "recursive": "true", "includeItemTypes": types})
-        return [converted for item in items if (converted := item.provider_item) is not None]
+            return
+        for page in self._item_pages({"parentId": library.id, "recursive": "true", "includeItemTypes": types}):
+            for item in page:
+                converted = item.provider_item
+                if converted is not None:
+                    yield converted
 
     def items(self, ids: list[str]) -> list[ProviderItem]:
         result: list[ProviderItem] = []

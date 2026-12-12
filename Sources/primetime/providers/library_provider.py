@@ -6,7 +6,7 @@ Swift overloads `items(in:)` and `items(ids:)`; here they are `items_in(library)
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -48,7 +48,7 @@ class ProviderItemKind(StrEnum):
     video = "video"
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class ProviderStream:
     type: str
     codec: str | None = None
@@ -65,14 +65,14 @@ class ProviderStream:
     isDefault: bool = swiftjson.json_field(required=True, default=False)
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class ProviderPerson:
     name: str
     role: str | None = None
     type: str
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class ProviderUserData:
     played: bool = False
     favorite: bool = False
@@ -89,7 +89,7 @@ class ProviderUserDataChange:
     user_data: ProviderUserData
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True, slots=True)
 class ProviderItem:
     """One library item in backend-neutral form. Every item carries both the provider ID and the path."""
 
@@ -187,6 +187,11 @@ class LibraryProvider:
     def items_in(self, library: ProviderLibrary) -> list[ProviderItem]:
         """Swift `items(in:)`: all playable items and their containers (series, seasons) in one library."""
         raise NotImplementedError
+
+    def iter_items_in(self, library: ProviderLibrary) -> Iterator[ProviderItem]:
+        """`items_in`, item by item. Python only: a provider that reads in pages yields each page as it arrives, so a
+        caller that keeps a compact form of each item never holds the whole library as `ProviderItem`s."""
+        yield from self.items_in(library)
 
     def items(self, ids: list[str]) -> list[ProviderItem]:
         """Swift `items(ids:)`: items by provider ID, for incremental updates."""

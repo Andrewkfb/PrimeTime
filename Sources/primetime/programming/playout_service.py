@@ -20,6 +20,7 @@ from primetime.programming.playout_builder import AiringDraft, PlayoutBuilder
 from primetime.programming.program_list import ChannelEntry, ExpansionContext, ProgramList
 from primetime.programming.schedule_day import Calendar, schedule_day
 from primetime.programming.schedule_engine import ScheduleEngine, State
+from primetime.util import release_memory
 
 if TYPE_CHECKING:
     from primetime.channels.channel_store import ChannelDraft
@@ -162,10 +163,14 @@ class PlayoutService:
 
     def refresh_all(self) -> None:
         """After a sync or at 3:00 AM. One rule index serves every channel."""
-        with self._lock:
-            context = ExpansionContext(self.db)
-            for row in self.db.query("SELECT id FROM channels ORDER BY number"):
-                self.refresh(row.int("id"), context=context)  # type: ignore[arg-type]
+        try:
+            with self._lock:
+                context = ExpansionContext(self.db)
+                for row in self.db.query("SELECT id FROM channels ORDER BY number"):
+                    self.refresh(row.int("id"), context=context)  # type: ignore[arg-type]
+        finally:
+            context = None
+            release_memory()
 
     def _last_airing(self, channel_id: int) -> AiringDraft | None:
         rows = self.db.query("SELECT * FROM airings WHERE channel_id = ? ORDER BY start DESC LIMIT 1", channel_id)

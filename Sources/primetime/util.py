@@ -1,6 +1,7 @@
 """Small helpers shared by the whole server (Python-only module)."""
 from __future__ import annotations
 
+import gc
 import os
 import re
 import time
@@ -18,6 +19,15 @@ WHITESPACE_AND_NEWLINES = (
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 _SWIFT_INT = re.compile(r"[+-]?[0-9]+\Z", re.ASCII)
+
+
+def release_memory() -> None:
+    """A full garbage collection, run after a large job (a library sync or a playout refresh). Python only.
+
+    PERFORMANCE: the jobs leave no reference cycles worth collecting; the point is that a full collection also empties
+    the interpreter's free lists (tuples, lists, dicts, floats). Their cached objects otherwise stay scattered
+    through the memory the job used and keep Python from returning it to the system between jobs."""
+    gc.collect()
 
 
 def iso_now() -> str:
