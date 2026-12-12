@@ -1,6 +1,6 @@
 // Compact month calendar for Programmed channels: which day plan wins each server-local date.
 //
-// Matching mirrors the server exactly (Sources/PrimeTimeServer/Programming/ChannelProgramming.swift):
+// Matching mirrors the server exactly (Sources/primetime/programming/channel_programming.py):
 // - `ChannelProgramming.template(on:)`: the first dated override whose `date` equals the server-local
 //   YYYY-MM-DD wins; otherwise the first recurring template (in array order) whose `matches` is true.
 // - `DayTemplate.matches`: everyDay; weekdays = Mon–Fri (2...6); weekends = Sun/Sat (1, 7); chosen =

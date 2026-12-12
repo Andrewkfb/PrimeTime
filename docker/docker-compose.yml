@@ -1,5 +1,5 @@
-# Standard install from a locally built image (see Scripts/build-linux.sh and
-# docker/Dockerfile). PrimeTime and the Jellyfin Live TV tuner run
+# Standard install from a locally built image (see docker/Dockerfile).
+# PrimeTime and the Jellyfin Live TV tuner run
 # from PRIMETIME_IMAGE, each with its own entrypoint and user. Keep this file
 # aligned with docker-compose.ghcr.yml.
 services:

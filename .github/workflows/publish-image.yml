@@ -7,9 +7,6 @@ on:
     paths:
       - "Sources/**"
       - "Public/**"
-      - "Package.swift"
-      - "Package.resolved"
-      - "Scripts/build-linux.sh"
       - "Scripts/check-jellyfin.py"
       - "Scripts/livetv_docker.py"
       - "Scripts/test-jellyfin-live-tv.py"
@@ -26,39 +23,13 @@ permissions:
   contents: read
 
 jobs:
-  build-server:
-    runs-on: ubuntu-24.04
-    container: swift:6.4.1-jammy
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install build tools
-        run: apt-get update && apt-get install -y curl file ca-certificates
-      - name: Install static Linux SDK
-        run: >
-          swift sdk install
-          https://download.swift.org/swift-6.4.1-release/static-sdk/swift-6.4.1-RELEASE/swift-6.4.1-RELEASE_static-linux-0.1.0.artifactbundle.tar.gz
-          --checksum cef5592d7430ed3c5ae1ddda479849c6f5252bd94a5723db1559f984caf38a7c
-      - name: Build static amd64 server
-        run: Scripts/build-linux.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PrimeTimeServer
-          path: dist/PrimeTimeServer
-          if-no-files-found: error
-          retention-days: 3
-
   publish:
-    needs: build-server
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: PrimeTimeServer
-          path: dist
       - name: Compute image name
         run: |
           owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
@@ -88,6 +59,22 @@ jobs:
             python --version | grep -qx "Python 3.13.13"
             ffmpeg -hide_banner -version | head -n 1 | grep -q "^ffmpeg version 6\.1\.2 "
             ffprobe -hide_banner -version > /dev/null
+          '
+          # The server is the Python package behind a sh wrapper; no Swift binary is left in the image.
+          docker run --rm --entrypoint sh "$ref" -euc '
+            server=/usr/local/bin/PrimeTimeServer
+            test "$(head -c 2 "$server")" = "#!"
+            head -n 1 "$server" | grep -qx "#!/bin/sh"
+            grep -qxF "exec /usr/local/bin/python -B -P -m primetime \"\$@\"" "$server"
+            if find /usr/local/bin /usr/local/lib/primetime /usr/local/share/primetime \
+                \( -name "*.swift" -o -name "PrimeTimeServer*" -o -name PORTING.md \) \
+                ! -path /usr/local/bin/PrimeTimeServer | grep -q .; then
+              echo "Swift sources, PORTING.md or another server binary found in the image" >&2
+              exit 1
+            fi
+            PYTHONPATH=/usr/local/lib/primetime/server python -B -c "import primetime, primetime.app, primetime.database.migrations"
+            test -f /usr/local/lib/primetime/server/primetime/__pycache__/app.cpython-313.pyc
+            test "$(stat -c %u /usr/local/lib/primetime/server/primetime/app.py)" = 0
           '
       - name: Validate Compose files
         run: |
@@ -191,13 +178,21 @@ jobs:
           PY
           device_id="$(curl -fsS http://127.0.0.1:8091/discover.json | jq -r .DeviceID)"
           echo "Tuner DeviceID for http://127.0.0.1:8091: $device_id"
+          # The wrapper execs Python as PID 1 (no init), which stops cleanly on SIGTERM.
+          pid1="$("${compose[@]}" exec -T primetime cat /proc/1/cmdline | tr '\0' ' ')"
+          [[ "$pid1" == "/usr/local/bin/python -B -P -m primetime " ]] || { echo "PID 1: $pid1" >&2; exit 1; }
+          server_id="$("${compose[@]}" ps -q primetime)"
+          "${compose[@]}" stop --timeout 30 primetime
+          exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$server_id")"
+          [[ "$exit_code" == 0 ]] || { echo "PrimeTime exited with $exit_code after SIGTERM" >&2; exit 1; }
       - name: Test the release image with installed Jellyfin
-        timeout-minutes: 20
+        # The upgrade modes start four Compose stacks each (previous release, upgrade, restart, rollback).
+        timeout-minutes: 30
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           docker pull jellyfin/jellyfin:12.4
-          docker pull ghcr.io/andrewkfb/primetime:sha-445e15e
+          docker pull ghcr.io/andrewkfb/primetime:sha-7221078
           results="$RUNNER_TEMP/primetime-acceptance"
           install -d -m 0700 "$results"
           outcome=0

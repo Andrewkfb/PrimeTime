@@ -195,7 +195,7 @@ def tuner_smoke(binary, upstream):
 
 
 def main():
-    binary = os.environ.get("PRIMETIME_BINARY", str(Path(__file__).resolve().parents[1] / ".build/debug/PrimeTimeServer"))
+    binary = os.environ.get("PRIMETIME_BINARY", str(Path(__file__).resolve().parents[1] / "Scripts/primetime-server"))
     with server(binary) as base:
         hardening_smoke(binary, base)
         status, body = get(base + "/health")

@@ -8,16 +8,22 @@ The harness uses generated media and temporary state. Host HTTP ports are bound 
    and a throwaway API key, scan generated media, and check API-key-only static byte ranges for
    MP4 (faststart and not), MKV, AC-3/Opus audio and HEVC tagged hev1. The adapter's own FFmpeg
    arguments then decode a mid-file seek of each format through a loopback auth proxy.
-2. ``stack`` phase (needs a PrimeTime build with ``PRIMETIME_TUNER_SOCKET``): start the Swift
-   server and the Python adapter with a temporary Unix socket, sync, create a channel, check the
-   private ``/v1`` routes (UDS only), source status, secret-free public payloads, a direct
+2. ``stack`` phase (needs a PrimeTime build with ``PRIMETIME_TUNER_SOCKET``): start the
+   ``--binary`` server and the Python adapter with a temporary Unix socket, sync, create a
+   channel, check the private ``/v1`` routes (UDS only), source status, secret-free public payloads, a direct
    mid-program tune, one-tuner refusal and slot release, then add the HDHomeRun tuner and XMLTV
    guide to Jellyfin, play the channel as the viewer across a program boundary, close it, check
    slot cleanup, missing-source status and that source-item watch history did not change.
 3. Linux ``--image`` mode: run disposable Jellyfin and the supplied local image on an isolated
    Docker bridge. Check both Compose container image IDs, renumber and tune the additional
-   formats and a scheduled filler. With ``--upgrade``, seed the published standalone release,
-   then validate Compose migration and rollback using the saved config directory.
+   formats and a scheduled filler. With ``--upgrade``, first check that the image refuses a
+   schema-10 database built from the shipped migration SQL. Then seed a Compose install of
+   ``--previous-image`` (the last Swift release, schema 12) with browser-saved or environment
+   credentials, collection, Smart Rule, shuffled and logo channels and artwork, and record its
+   XMLTV IDs, program hashes, committed airings and guide. Switch the same Compose project and
+   config to the image under test: everything must carry over unchanged, with no migration and no
+   rebuilt schedule, also after a restart and full sync, and Jellyfin must import and tune the
+   lineup. Finally switch back to the previous tag on the same config, with no restore.
 
 The harness uses only generated credentials. It registers GitHub Actions masks and scrubs
 console messages and JSON reports. Temporary directories with raw fixtures are deleted
@@ -25,6 +31,7 @@ unless ``--keep`` is given.
 """
 import argparse
 from array import array
+import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -707,15 +714,18 @@ def source_stack(report, args, jf, key, personal):
     return pt, tuner, pt, tuner, request, lambda: child_count(adapter_proc.pid), logs
 
 
-def compose_stack(report, args, network, config, connection):
-    stack = containers.Compose(args.image, args.image_id, ROOT / "docker/docker-compose.yml",
+def compose_stack(report, args, network, config, connection, image=None, image_id=None, label=None):
+    """Start the standard Compose install from the image under test, or from `image` (with its ID)."""
+    stack = containers.Compose(image or args.image, image_id or args.image_id, ROOT / "docker/docker-compose.yml",
                                args.work, network, config, clean_env(**connection))
     args.processes.append(stack)
     stack.start()
     wait_for("PrimeTime health", lambda: http("GET", stack.pt + "/health", timeout=2)[0] == 200, 60)
     wait_for("adapter health", lambda: http("GET", stack.tuner + "/health", timeout=2)[0] == 200, 60)
-    report.check("Compose services run the exact built image on loopback", True, stack.image_id)
-    report.check("tuner socket permissions", stack.socket_mode() == "660", stack.socket_mode())
+    prefix = f"{label}: " if label else ""
+    report.check(prefix + ("Compose services run the expected image on loopback" if label
+                           else "Compose services run the exact built image on loopback"), True, stack.image_id)
+    report.check(prefix + "tuner socket permissions", stack.socket_mode() == "660", stack.socket_mode())
     return stack
 
 
@@ -1157,7 +1167,7 @@ def run_compatibility_script(report, jf, key, user_id, label):
 
 
 # ---------------------------------------------------------------------------------------------
-# Standalone image upgrade and rollback
+# Upgrade from the last Swift release, rollback and older-schema refusal
 
 
 def sync_library(pt):
@@ -1180,12 +1190,20 @@ def sync_library(pt):
 
 
 def xmltv_channel_ids(pt):
-    # Channel IDs are independent of merged programme blocks. The old image's merged
-    # guide can be slow with a dense schedule of short fixture clips.
+    # Channel IDs are independent of merged programme blocks, which can be slow to build
+    # with a dense schedule of short fixture clips.
     status, _, guide = http("GET", pt + "/api/guide.xml?days=1&raw=1")
     if status != 200:
         raise HarnessError(f"XMLTV guide returned HTTP {status}")
     return sorted(node.attrib["id"] for node in ElementTree.fromstring(guide).findall("channel"))
+
+
+def guide_programmes(pt, start):
+    """One day of raw (unmerged) XMLTV programmes from a fixed start, one per committed airing."""
+    status, _, guide = http("GET", pt + f"/api/guide.xml?days=1&raw=1&from={start}", limit=64 * 1024 * 1024)
+    if status != 200:
+        raise HarnessError(f"XMLTV guide returned HTTP {status}")
+    return [ElementTree.tostring(node, encoding="unicode") for node in ElementTree.fromstring(guide).findall("programme")]
 
 
 def airing_identity(airing):
@@ -1197,6 +1215,42 @@ def db_rows(config, sql, params=()):
     database = (config / "primetime.sqlite").as_uri()
     with contextlib.closing(sqlite3.connect(database + "?mode=ro", uri=True)) as connection:
         return connection.execute(sql, params).fetchall()
+
+
+# Every stored airing column, including the playout cursor JSON.
+AIRING_COLUMNS = ("id, channel_id, start, end, item_id, seq_index, seq_day, airing_kind, in_point, out_point, "
+                  "guide_group, guide_title, guide_hidden, loop, cursor")
+
+
+def committed_airings(config, since):
+    """Airings still running or ahead at `since` (seconds); playout keeps 36 hours of history."""
+    return db_rows(config, f"SELECT {AIRING_COLUMNS} FROM airings WHERE end > ? ORDER BY id", (since,))
+
+
+def kept_airings(before, after):
+    """True when every airing in `before` is still stored unchanged. Only airings appended after the
+    last one in `before` (a longer horizon) may be new; a rebuilt schedule replaces rows and fails."""
+    last = max((row[0] for row in before), default=0)
+    return bool(before) and [row for row in after if row[0] <= last] == before
+
+
+def program_hashes(config):
+    return db_rows(config, "SELECT id, program_hash FROM channels ORDER BY id")
+
+
+def playout_refreshed(report, label, config, since, channels=4):
+    """Startup refreshes playout on a background thread, after /health answers. A refresh (an extension
+    or a rebuild) carries every channel to at least seven days past its start, which is after `since`."""
+    horizon = since + 7 * 86_400
+
+    def done():
+        ends = db_rows(config, "SELECT MAX(end) FROM airings GROUP BY channel_id")
+        return len(ends) == channels and all(end >= horizon for (end,) in ends)
+
+    try:
+        wait_for(f"{label} playout refresh", done, 180, 1)
+    except HarnessError as error:
+        report.check(f"{label}: playout refreshed to the seven-day horizon", False, str(error))
 
 
 def backup(report, pt, label, secrets_to_check):
@@ -1225,49 +1279,87 @@ def same_account(actual, expected):
     return (actual or "").replace("-", "").lower() == expected.replace("-", "").lower()
 
 
-def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_password, items_by_file):
+def schema_10_database(config):
+    """A database at schema 10 (the last standalone releases), built from the shipped migration SQL."""
+    tree = ast.parse((ROOT / "Sources/primetime/database/migrations.py").read_text())
+    migrations = next(ast.literal_eval(node.value) for node in tree.body
+                      if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "MIGRATIONS")
+    database = config / "primetime.sqlite"
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        connection.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+        for version, sql in enumerate(migrations[:10], 1):
+            connection.executescript(sql)
+            connection.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                               (version, "2026-01-01T00:00:00Z"))
+        connection.commit()
+    os.chown(database, 10001, 10001)
+
+
+def older_schema_refusal(report, args):
+    """The image under test cannot upgrade schema 1-11; it must say so and leave the database alone."""
+    config = args.work / "schema-10-config"
+    containers.make_config(config)
+    schema_10_database(config)
+    name = "primetime-ci-schema-10-" + uuid.uuid4().hex[:12]
+    probe = None
+    try:
+        probe = containers.docker("run", "--rm", "--name", name, "--network", "none",
+                                  "--mount", f"type=bind,src={config},dst=/config", args.image, check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        containers.docker("rm", "--force", name, check=False)
+    output = (probe.stdout + probe.stderr).decode(errors="replace").strip() if probe else ""
+    report.check("image refuses a schema-10 database with the older-schema message",
+                 probe is not None and probe.returncode != 0
+                 and "older PrimeTime schema" in output and "sha-7221078" in output,
+                 f"exit {probe.returncode}: {output[-300:]}" if probe else "still running after 60 s")
+    version = db_rows(config, "SELECT MAX(version) FROM schema_migrations")
+    report.check("refused database stays at schema 10", version == [(10,)], str(version))
+
+
+def upgrade(report, args, jf, network, key, viewer_id, viewer_token, items_by_file):
+    """Seed the last Swift release's Compose install, switch the same project and config to the
+    image under test, then switch back. Both releases use schema 12, so neither direction migrates."""
+    older_schema_refusal(report, args)
     pt = containers.Compose.pt
     config = args.work / "primetime-config"
     containers.make_config(config)
-    by_title = {name: item["Id"] for name, item in items_by_file.items()}
-    old_movies = [by_title[MEDIA[index][1]] for index in (0, 1)]
-    for item, date in zip(old_movies, ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")):
-        jf.post(f"/UserPlayedItems/{item}", viewer_token, query={"userId": viewer_id, "datePlayed": date})
-    jf.post(f"/UserFavoriteItems/{old_movies[1]}", viewer_token, query={"userId": viewer_id})
+    previous_id = containers.output("image", "inspect", "--format", "{{.Id}}", args.previous_image)
+    report.fact("previousImageID", previous_id)
+    favorite = items_by_file[MEDIA[1][1]]["Id"]
+    jf.post(f"/UserFavoriteItems/{favorite}", viewer_token, query={"userId": viewer_id})
 
+    # Upgraded .env files may still hold the obsolete playback token; both releases ignore it.
     connection = ({"JELLYFIN_URL": jf.stack_base, "JELLYFIN_API_KEY": key, "JELLYFIN_USER_ID": viewer_id,
-                   "JELLYFIN_PLAYBACK_TOKEN": viewer_token} if args.upgrade == "environment" else {})
+                   "JELLYFIN_PLAYBACK_TOKEN": key} if args.upgrade == "environment" else {})
     expected_source = args.upgrade
-    previous = containers.Standalone(args.previous_image, network, config, connection)
-    args.processes.append(previous)
-    wait_for("previous standalone health", lambda: http("GET", pt + "/health", timeout=2)[0] == 200, 60)
+    previous = compose_stack(report, args, network, config, connection, args.previous_image, previous_id,
+                             "previous release")
+    setup_path = pt + "/api/setup/jellyfin"
     if args.upgrade == "saved":
         headers = {"X-PrimeTime-Setup": "1"}
-        js("POST", pt + "/api/setup/jellyfin", headers, {"url": jf.stack_base, "apiKey": key}, expect=(200,))
-        wait_for("reload with saved Jellyfin credentials",
-                 lambda: js("GET", pt + "/api/setup/jellyfin").get("source") == "saved", 60)
-        js("POST", pt + "/api/setup/jellyfin/viewer", headers,
-           {"userId": viewer_id, "password": viewer_password}, expect=(200,))
-        wait_for("reload with saved Jellyfin viewer",
-                 lambda: same_account(js("GET", pt + "/api/setup/jellyfin").get("viewerUserId"), viewer_id), 60)
+        js("POST", setup_path, headers, {"url": jf.stack_base, "apiKey": key})
+        wait_for("previous release browser connection", lambda: js("GET", setup_path).get("source") == "saved", 60)
+        js("PUT", setup_path + "/personal-account", headers, {"userId": viewer_id})
+        wait_for("previous release personal account selection",
+                 lambda: same_account(js("GET", setup_path).get("personalUserId"), viewer_id), 60)
         credentials = config / "credentials.json"
         saved = json.loads(credentials.read_text())
-        report.secret(saved["playbackToken"])
-        report.check("previous browser setup saved mode-0600 credentials",
-                     saved["apiKey"] == key and stat.S_IMODE(credentials.stat().st_mode) == 0o600)
+        report.check("previous release browser setup saved mode-0600 credentials",
+                     saved.get("apiKey") == key and stat.S_IMODE(credentials.stat().st_mode) == 0o600)
     else:
-        report.check("previous standalone read its environment connection",
-                     js("GET", pt + "/api/setup/jellyfin").get("source") == "environment"
+        setup = js("GET", setup_path)
+        report.check("previous release reads its environment connection",
+                     setup.get("source") == "environment" and same_account(setup.get("personalUserId"), viewer_id)
                      and not (config / "credentials.json").exists())
 
-    # The legacy image can auto-sync after startup or the browser setup reload.
     sync_library(pt)
     entries = js("GET", pt + "/api/library/items?tab=movies&limit=500")["entries"]
-    legacy_refs = [next(e["id"] for e in entries if e["title"].startswith(f"Harness {title}"))
-                   for title in ("Alpha", "Bravo")]
-    movies = [{"kind": "movie", "refID": ref} for ref in legacy_refs]
-    report.check("previous install synced selected account's favorite",
-                 db_rows(config, "SELECT id FROM items WHERE favorite = 1") == [(legacy_refs[1],)])
+    refs = [next(e["id"] for e in entries if e["title"].startswith(f"Harness {title}")) for title in ("Alpha", "Bravo")]
+    movies = [{"kind": "movie", "refID": ref} for ref in refs]
+    report.check("previous release synced the selected account's favorite",
+                 db_rows(config, "SELECT id FROM items WHERE favorite = 1") == [(refs[1],)])
 
     collection = js("POST", pt + "/api/collections", body={"title": "Harness Collection", "entries": movies,
                                                           "playback": "order"})
@@ -1284,33 +1376,18 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
         data = js("POST", pt + "/api/channels", body=dict(name=name, number=number, entries=entries, **extra))
         return data["channel"]["id"]
 
-    def rule_entry(expr):
-        return {"kind": "rule", "refID": 0, "rule": {"expr": expr}, "ruleTypes": ["movie"]}
-
-    smart_id = channel("Harness Smart", 102, [rule_entry('MOVIE AND FAVORITE')])
-    retired_rule = rule_entry("MOVIE AND WATCHED")
-    retired_preview = js("POST", pt + "/api/rules/preview",
-                         body={"rule": retired_rule["rule"], "types": ["movie"]})
-    retired_order = [item["id"] for item in retired_preview["items"] if item["playable"]]
-    report.check("previous Watched rule resolved a nonempty ordered result", set(retired_order) == set(legacy_refs))
-    retired_collection = js("POST", pt + "/api/collections", body={"title": "Harness Recently Watched",
-                               "entries": movies, "sortBy": "watched", "playback": "order"})
-    retired_id = retired_collection["id"]
-    watched_sort = [row["itemID"] for row in retired_collection["plays"]]
-    report.check("previous Date Watched sort resolved newest first", watched_sort == legacy_refs[::-1])
-    watch_id = channel("Harness Watched", 103, [retired_rule, {"kind": "pcollection", "refID": retired_id}])
-    creator_id = channel("Harness Creator Fallback", 104, movies, liveCreator={
-        "url": "https://www.twitch.tv/primetimeacceptancefixture", "platform": "twitch", "quality": "best"})
-    report.check("previous Twitch creator has scheduled fallback",
-                 bool(js("GET", pt + f"/api/channels/{creator_id}").get("liveCreator"))
-                 and bool(js("GET", pt + f"/api/now?id={creator_id}").get("current")))
+    smart_id = channel("Harness Smart", 102,
+                       [{"kind": "rule", "refID": 0, "rule": {"expr": "MOVIE AND FAVORITE"}, "ruleTypes": ["movie"]}])
+    # Seeded daily shuffle of every generated title: its order and cursors must match byte for byte.
+    random_id = channel("Harness Random", 103, [{"kind": "movie", "refID": e["id"]} for e in entries], orderMode="random")
+    logo_id = channel("Harness Logo", 104, movies)
 
     image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL1sAAAAASUVORK5CYII=")
-    artwork = (collection_url + "/image", f"/api/channels/{creator_id}/logo")
+    artwork = (collection_url + "/image", f"/api/channels/{logo_id}/logo")
     for path in artwork:
         upload_artwork(pt, path, image)
-    old_backup = backup(report, pt, "Standalone", report.secrets)
-    archive_path = config / "standalone-backup.json"
+    old_backup = backup(report, pt, "Previous release", report.secrets)
+    archive_path = config / "previous-release-backup.json"
     archive_path.write_bytes(old_backup)
     archive_path.chmod(0o600)
 
@@ -1319,90 +1396,84 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
         details = {c["id"]: js("GET", pt + f"/api/channels/{c['id']}") for c in channels}
         return channels, details
 
+    def tuner_device():
+        return js("GET", containers.Compose.tuner + "/discover.json")["DeviceID"]
+
     old_version = js("GET", pt + "/api/playout")["schemaVersion"]
     old_lineup, old_details = channel_state()
     old_xml = xmltv_channel_ids(pt)
+    old_device = tuner_device()
     samples = {c["id"]: js("GET", pt + f"/api/channels/{c['id']}/upnext?count=8")["airings"] for c in old_lineup}
     now_snapshot = {c["id"]: js("GET", pt + f"/api/now?id={c['id']}") for c in old_lineup}
-    report.check("standalone has XMLTV IDs, now-airing and upcoming fixtures",
-                 len(old_xml) == 4 and all(len(rows) == 8 for rows in samples.values())
-                 and all(row.get("current") and row.get("next") for row in now_snapshot.values()))
-    report.fact("standaloneLineup", old_lineup)
-    report.fact("standaloneXMLTVIDs", old_xml)
-    report.fact("standaloneAirings", {cid: [airing_identity(a) for a in rows] for cid, rows in samples.items()})
-    report.fact("standaloneNow", {cid: {key: airing_identity(value[key]) for key in ("current", "next") if value.get(key)}
-                                  for cid, value in now_snapshot.items()})
-    sample_ids = sorted({a["id"] for rows in samples.values() for a in rows}
-                        | {a["id"] for row in now_snapshot.values() for a in (row.get("current"), row.get("next")) if a})
-    airing_sql = ("SELECT id, channel_id, item_id, start, end, airing_kind, in_point, out_point, loop "
-                  f"FROM airings WHERE id IN ({','.join('?' for _ in sample_ids)}) ORDER BY id")
-    old_airings = db_rows(config, airing_sql, sample_ids)
+    guide_start = int(time.time())
+    old_guide = guide_programmes(pt, guide_start)
+    report.check("previous release has schema 12, XMLTV IDs, guide, now-airing and upcoming fixtures",
+                 old_version == 12 and len(old_xml) == 4 and len(old_guide) > 4
+                 and all(len(rows) == 8 for rows in samples.values())
+                 and all(row.get("current") and row.get("next") for row in now_snapshot.values()),
+                 f"schema {old_version}, {len(old_guide)} programmes")
+    report.fact("previousLineup", old_lineup)
+    report.fact("previousXMLTVIDs", old_xml)
+    report.fact("previousAirings", {cid: [airing_identity(a) for a in rows] for cid, rows in samples.items()})
+    report.fact("previousNow", {cid: {key: airing_identity(value[key]) for key in ("current", "next") if value.get(key)}
+                                for cid, value in now_snapshot.items()})
 
-    previous.stop()
+    # Upgrade as the README describes: `docker compose down` (the tuner volume stays), new tag, `up -d`.
+    previous.stop(volumes=False)
     args.processes.remove(previous)
-    saved_config = args.work / "pre-upgrade-copy"
-    containers.copy_config(config, saved_config)
-    # Send the old variable to the server with a value the legacy build would reject.
-    new_env = dict(connection, JELLYFIN_PLAYBACK_TOKEN=key) if connection else connection
-    stack = compose_stack(report, args, network, config, new_env)
+    old_hashes = program_hashes(config)
+    old_airings = committed_airings(config, guide_start)
+    report.check("previous release stored a program hash for every channel",
+                 len(old_hashes) == 4 and all(value for _, value in old_hashes))
+    report.fact("previousProgramHashes", dict(old_hashes))
+    switched_at = int(time.time())
+    stack = compose_stack(report, args, network, config, connection)
 
-    schema = js("GET", pt + "/api/playout")["schemaVersion"]
-    report.check("standalone database migrates from schema 10 to 12", (old_version, schema) == (10, 12),
-                 f"schema {old_version} to {schema}")
-    setup = js("GET", pt + "/api/setup/jellyfin")
+    def carried_over(label, since):
+        """Checks that hold on the image under test after the switch and again after a restart and sync."""
+        playout_refreshed(report, label, config, since)
+        report.check(f"{label}: schema stays 12", js("GET", pt + "/api/playout")["schemaVersion"] == 12)
+        report.check(f"{label}: channel program hashes unchanged", program_hashes(config) == old_hashes)
+        report.check(f"{label}: committed airings unchanged",
+                     kept_airings(old_airings, committed_airings(config, guide_start)), f"{len(old_airings)} airings")
+        report.check(f"{label}: guide programmes unchanged", guide_programmes(pt, guide_start) == old_guide,
+                     f"{len(old_guide)} programmes from {guide_start}")
+
+    carried_over("upgrade", switched_at)
+    setup = js("GET", setup_path)
     report.check("Jellyfin connection and personal-data account carry over",
                  setup["source"] == expected_source and same_account(setup.get("personalUserId"), viewer_id)
                  and setup["personalDataState"] == "ready")
     lineup, details = channel_state()
     report.check("channels and XMLTV IDs carry over", lineup == old_lineup and xmltv_channel_ids(pt) == old_xml)
-    report.check("schedule settings, collection channel and Smart Rule carry over",
-                 all(details[cid]["programming"] == old_details[cid]["programming"] for cid in details)
+    report.check("schedule settings, collection, Smart Rule and shuffle channels carry over",
+                 all(details[cid]["programming"] == old_details[cid]["programming"]
+                     and details[cid]["entries"] == old_details[cid]["entries"] for cid in old_details)
+                 and set(details) == set(old_details)
+                 and details[random_id].get("orderMode") == old_details[random_id].get("orderMode")
                  and js("GET", pt + collection_url)["plays"] == collection["plays"]
-                 and details[lineup_id]["entries"] == old_details[lineup_id]["entries"]
-                 and details[smart_id]["entries"] == old_details[smart_id]["entries"])
-    report.check("committed now-airing and next airings carry over",
-                 len(old_airings) == len(sample_ids) and db_rows(config, airing_sql, sample_ids) == old_airings)
-    report.check("Twitch creator becomes a scheduled channel with its fallback",
-                 not details[creator_id].get("liveCreator") and not details[creator_id].get("liveStatus")
-                 and details[creator_id]["entries"] == old_details[creator_id]["entries"]
-                 and bool(js("GET", pt + f"/api/now?id={creator_id}").get("current")))
+                 and bool(details[smart_id]["entries"]) and bool(details[lineup_id]["entries"]))
     report.check("uploaded collection artwork and channel logo carry over",
                  all((lambda result: result[0] == 200 and result[2] == image)(http("GET", pt + path)) for path in artwork))
+    report.check("tuner device ID carries over", tuner_device() == old_device)
     report.check("saved backup remains byte-identical", archive_path.read_bytes() == old_backup)
     backup(report, pt, "Upgraded", report.secrets)
 
-    def retired_state():
-        frozen = js("GET", pt + f"/api/collections/{retired_id}")
-        rule = js("GET", pt + f"/api/channels/{watch_id}")["entries"][0]
-        snapshots = {scope: json.loads(data)["itemIDs"] for scope, data in
-                     db_rows(config, "SELECT scope, result FROM retired_rule_results WHERE result IS NOT NULL")}
-        return frozen, rule, snapshots
-
-    frozen, rule, snapshots = retired_state()
-    report.check("Watched filter and Date Watched order retained with original configuration",
-                 frozen["retired"]["state"] == rule["retired"]["state"] == "retained"
-                 and frozen["draft"]["sortBy"] == "watched" and rule["rule"] == old_details[watch_id]["entries"][0]["rule"]
-                 and [row["itemID"] for row in frozen["plays"]] == watched_sort
-                 and snapshots == {"collection": watched_sort, "rule": retired_order})
-
-    for item in old_movies:
-        status, _, _ = http("DELETE", jf.base + f"/UserPlayedItems/{item}?userId={viewer_id}", jf.headers(viewer_token))
-        if status not in (200, 204):
-            raise HarnessError(f"Resetting fixture watch history returned HTTP {status}")
-    stack.stop()
+    stack.stop(volumes=False)
+    restarted_at = int(time.time())
     stack.start()
     wait_for("upgraded PrimeTime after restart", lambda: http("GET", pt + "/health", timeout=2)[0] == 200, 60)
+    wait_for("upgraded tuner after restart", lambda: http("GET", stack.tuner + "/health", timeout=2)[0] == 200, 60)
     sync_library(pt)
-    report.check("retired rule and sort remain frozen after restart and full sync",
-                 retired_state() == (frozen, rule, snapshots)
-                 and db_rows(config, "SELECT id FROM items WHERE played = 1") == []
-                 and db_rows(config, "SELECT id FROM items WHERE favorite = 1") == [(legacy_refs[1],)])
+    carried_over("restart and full sync", restarted_at)
+    report.check("favorite still read from the selected account after restart and sync",
+                 db_rows(config, "SELECT id FROM items WHERE favorite = 1") == [(refs[1],)])
     for method, path in (("GET", "/api/ondemand"), ("GET", "/api/settings/appletv"),
-                         ("POST", f"/api/items/{legacy_refs[0]}/played"), ("POST", "/api/playback/problems"),
-                         ("POST", f"/api/ondemand/items/{legacy_refs[0]}/playback"), ("POST", "/api/setup/tv-connected"),
+                         ("POST", f"/api/items/{refs[0]}/played"), ("POST", "/api/playback/problems"),
+                         ("POST", f"/api/ondemand/items/{refs[0]}/playback"), ("POST", "/api/setup/tv-connected"),
                          ("POST", "/api/setup/jellyfin/viewer"), ("GET", "/api/settings/live"),
-                         ("GET", f"/api/channels/{creator_id}/live"),
-                         ("GET", f"/api/channels/{creator_id}/live/stream")):
+                         ("GET", f"/api/channels/{logo_id}/live"),
+                         ("GET", f"/api/channels/{logo_id}/live/stream")):
         status, _, _ = http(method, pt + path, body={} if method == "POST" else None)
         report.check(f"retired route {method} {path} returns 404", status == 404, f"HTTP {status}")
 
@@ -1422,28 +1493,27 @@ def upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_pass
         wait_for("upgraded tuner encoder to exit", lambda: stack.encoders() == 0, 60)
     check_logs(report, stack.logs)
 
-    stack.stop()
+    # Rollback: same schema, so the previous tag opens the same config directory without a restore.
+    stack.stop(volumes=False)
     args.processes.remove(stack)
-    migrated = args.work / "post-upgrade-config"
-    config.rename(migrated)
-    # Probe on a copy: supported rollback restores the saved directory.
-    rejected_config = args.work / "schema-rejection-copy"
-    containers.copy_config(migrated, rejected_config)
-    probe = containers.docker("run", "--rm", "--network", network.name,
-                              "--mount", f"type=bind,src={rejected_config},dst=/config", args.previous_image, check=False)
-    report.check("old image rejects the newer database schema", probe.returncode != 0
-                 and b"Database schema is newer than this server" in probe.stdout + probe.stderr)
-    containers.copy_config(saved_config, config)
-    previous = containers.Standalone(args.previous_image, network, config, connection)
-    args.processes.append(previous)
-    wait_for("restored standalone health", lambda: http("GET", pt + "/health", timeout=2)[0] == 200, 60)
-    restored = js("GET", pt + "/api/setup/jellyfin")
-    report.check("rollback reopens the previous schema, connection, channels and airings",
-                 js("GET", pt + "/api/playout")["schemaVersion"] == old_version
-                 and restored["source"] == expected_source and same_account(restored.get("viewerUserId"), viewer_id)
+    upgraded_hashes = program_hashes(config)
+    rolled_back_at = int(time.time())
+    previous = compose_stack(report, args, network, config, connection, args.previous_image, previous_id,
+                             "rollback")
+    playout_refreshed(report, "rollback", config, rolled_back_at)
+    restored = js("GET", setup_path)
+    report.check("rollback opens the same schema-12 database, connection and channels",
+                 js("GET", pt + "/api/playout")["schemaVersion"] == 12
+                 and restored["source"] == expected_source and same_account(restored.get("personalUserId"), viewer_id)
                  and channel_state()[0] == old_lineup and xmltv_channel_ids(pt) == old_xml
-                 and db_rows(config, airing_sql, sample_ids) == old_airings and archive_path.read_bytes() == old_backup
-                 and all(http("GET", pt + path)[2] == image for path in artwork))
+                 and all(http("GET", pt + path)[2] == image for path in artwork)
+                 and archive_path.read_bytes() == old_backup)
+    report.check("rollback keeps program hashes, committed airings and guide",
+                 program_hashes(config) == upgraded_hashes == old_hashes
+                 and kept_airings(old_airings, committed_airings(config, guide_start))
+                 and guide_programmes(pt, guide_start) == old_guide)
+    report.check("rollback serves the same tuner device", tuner_device() == old_device)
+    check_logs(report, previous.logs)
 
 
 def main():
@@ -1453,9 +1523,11 @@ def main():
     parser.add_argument("--jellyfin", default=DEFAULT_JELLYFIN)
     parser.add_argument("--jellyfin-ffmpeg", default=None, help="FFmpeg for Jellyfin (default: bundled beside the binary)")
     parser.add_argument("--image", help="run the exact locally built Docker image on a Linux host")
-    parser.add_argument("--upgrade", choices=("saved", "environment"), help="exercise a standalone upgrade and rollback")
-    parser.add_argument("--previous-image", default="ghcr.io/andrewkfb/primetime:sha-445e15e")
-    parser.add_argument("--binary", default=str(ROOT / ".build/debug/PrimeTimeServer"))
+    parser.add_argument("--upgrade", choices=("saved", "environment"),
+                        help="upgrade a Compose install of --previous-image to --image, then roll back")
+    parser.add_argument("--previous-image", default="ghcr.io/andrewkfb/primetime:sha-7221078",
+                        help="last Swift release (schema 12), pulled beforehand (default: %(default)s)")
+    parser.add_argument("--binary", default=str(ROOT / "Scripts/primetime-server"))
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
     parser.add_argument("--ffprobe", default=shutil.which("ffprobe"))
     parser.add_argument("--seconds", type=int, default=40, help="length of each generated title")
@@ -1533,7 +1605,7 @@ def main():
         baseline = {"viewer": jf.user_data(viewer_id), "admin": jf.user_data(admin_id)}
 
         if args.upgrade:
-            upgrade(report, args, jf, network, key, viewer_id, viewer_token, viewer_password, items_by_file)
+            upgrade(report, args, jf, network, key, viewer_id, viewer_token, items_by_file)
         else:
             range_checks(report, jf, key, files, items_by_file)
             open_streams = sorted(k.rsplit(".", 1)[1] for k, v in report.facts.items()
