@@ -1527,7 +1527,7 @@ def main():
                         help="upgrade a Compose install of --previous-image to --image, then roll back")
     parser.add_argument("--previous-image", default="ghcr.io/andrewkfb/primetime:sha-7221078",
                         help="last Swift release (schema 12), pulled beforehand (default: %(default)s)")
-    parser.add_argument("--binary", default=str(ROOT / ".build/debug/PrimeTimeServer"))
+    parser.add_argument("--binary", default=str(ROOT / "Scripts/primetime-server"))
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"))
     parser.add_argument("--ffprobe", default=shutil.which("ffprobe"))
     parser.add_argument("--seconds", type=int, default=40, help="length of each generated title")

@@ -34,7 +34,7 @@ from test_setup_jellyfin import FakeJellyfin
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-#: Every route the Swift server registers (`grep` of `api.`/`router.` registrations in `Sources/PrimeTimeServer`), with
+#: Every route the Swift server registers (`grep` of `api.`/`router.` registrations in `Sources/PrimeTimeServer` at `46dfa93`), with
 #: its group prefix. The public router serves all but the `/v1/` routes, which only the tuner router serves.
 SWIFT_ROUTES = {
     ("GET", "/health"), ("GET", "/jellyfin/ping"),

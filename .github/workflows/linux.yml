@@ -5,20 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  # The Swift sources stay in the repository until the port is finished; the image no longer uses them.
   linux:
-    runs-on: ubuntu-24.04
-    container: swift:6.4.1-jammy
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install check tools
-        run: apt-get update && apt-get install -y python3 ffmpeg
-      - name: Swift tests and platform goldens
-        run: Scripts/test.sh
-      - name: HTTP smoke (Swift server)
-        run: python3 Scripts/smoke-test.py
-
-  python:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -33,18 +20,14 @@ jobs:
       - name: Python server tests
         # Tests that read the private NAS copy skip when it is absent, as it always is in CI.
         run: PYTHONPATH=Sources python3 -m unittest discover -s Tests/Python -t Tests/Python
-      - name: HTTP smoke (Python server)
-        # The same kind of wrapper as the image's /usr/local/bin/PrimeTimeServer.
+      - name: HTTP smoke
+        run: python3 Scripts/smoke-test.py
+      - name: No Swift left in the build
         run: |
-          wrapper="$RUNNER_TEMP/PrimeTimeServer"
-          printf '%s\n' '#!/bin/sh' \
-            "PYTHONPATH='$GITHUB_WORKSPACE/Sources'" \
-            'PYTHONDONTWRITEBYTECODE=1' \
-            'export PYTHONPATH PYTHONDONTWRITEBYTECODE' \
-            "exec '$(command -v python3)' -B -P -m primetime \"\$@\"" > "$wrapper"
-          chmod 0755 "$wrapper"
-          cat "$wrapper"
-          PRIMETIME_BINARY="$wrapper" python3 Scripts/smoke-test.py
+          if git ls-files | grep -E '\.swift$|^Package\.(swift|resolved)$|^Sources/(PrimeTimeServer|PrimeTimeCore|CSQLite)/' | grep -v '^Scripts/generate-icons\.swift$'; then
+            echo "Swift files found" >&2
+            exit 1
+          fi
       - name: Acceptance harness compiles
         run: python3 -m py_compile Scripts/test-jellyfin-live-tv.py Scripts/livetv_docker.py
       - name: JavaScript syntax

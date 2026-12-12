@@ -1,8 +1,12 @@
-# Porting the Swift server to Python
+# The Python server and its Swift origins
 
-Working guide for the Python port (branch `feature/python-port`). The plan and decisions live in Foundry:
+PrimeTime's server was written in Swift and ported to Python in December 2026. The plan and decisions live in Foundry:
 `PrimeTime - Development Plan.md` § "2026-12-11 — Python port plan" and `PrimeTime - Decisions.md` § "2026-12-11 — Python port scope".
-Delete or fold this file into the README when Swift is removed (plan step 10).
+
+The Swift sources were removed in plan step 10. Comments in this package still name Swift files, types and
+behavior (`# SWIFT-PARITY:` marks a Swift quirk kept on purpose). To read the Swift code they refer to, use the last
+commit that has it: `git show 46dfa93:Sources/PrimeTimeServer/<Folder>/<FileName>.swift`. The rules below are the
+rules of the port; the "same behavior" rule ends with it, and later fixes may change Swift-parity behavior on purpose.
 
 ## Hard rules
 
@@ -11,7 +15,7 @@ Delete or fold this file into the README when Swift is removed (plan step 10).
   message, SQL statement, file format and environment variable. If the Swift code has a bug, port it as-is and add a
   `# SWIFT-PARITY:` comment describing it; fixes come after the port. The one exception is noted in a task brief.
   A query or algorithm may differ from Swift when that is needed to meet the "no slower than Swift" rule, provided
-  the output is identical (proved by tests and `Scripts/compare-servers.py`). Mark it with a `# PERFORMANCE:` comment.
+  the output is identical (proved by tests and the side-by-side harness `Scripts/compare-servers.py`, in git history at `46dfa93`). Mark it with a `# PERFORMANCE:` comment.
 - **Schema 12, no new migrations.** The Python server opens schema-12 databases and creates fresh ones. It refuses
   schema 1–11 (start the last Swift image, `sha-7221078`, once to upgrade) and anything newer than 12.
 - **Byte-identical where bytes are stored or hashed**: `channels.program_hash` fingerprints, `airings.cursor` JSON, the
@@ -44,7 +48,9 @@ Run everything from the repository root:
 
 ```sh
 PYTHONPATH=Sources python3 -m unittest discover -s Tests/Python -t Tests/Python
-PYTHONPATH=Sources python3 -m primetime            # the server
+Scripts/primetime-server                           # the server, as the image runs it
+Scripts/dev-server.sh                              # the server with a local dev config
+Scripts/test.sh                                    # everything CI runs
 ```
 
 ## Conventions
@@ -70,5 +76,5 @@ PYTHONPATH=Sources python3 -m primetime            # the server
   `Calendar.current`/`TimeZone.current`. Swift `Date().timeIntervalSince1970` → `time.time()`. `isoNow()` →
   `primetime.util.iso_now()` (UTC, whole seconds, `Z`).
 - **Tests.** Port each Swift test case to a `unittest` method with the same name in snake_case, keeping its assertions.
-  Shared fixtures go in `Tests/Python/support.py`. Golden files under `Tests/Contracts/` are shared with Swift and must
+  Shared fixtures go in `Tests/Python/support.py`. Golden files under `Tests/Contracts/` were made by the Swift server and must
   not change.

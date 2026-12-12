@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds and runs the server for local development, loading dev-config/server.env if present.
+# Runs the server for local development, loading dev-config/server.env if present.
 # The database goes to ./data (ignored by Git); the webhook secret defaults to a dev-only value.
 set -eu
 cd "$(dirname "$0")/.."
@@ -15,5 +15,4 @@ if [ -z "${PRIMETIME_TUNER_SOCKET:-}" ]; then
 fi
 mkdir -p "$(dirname "$PRIMETIME_TUNER_SOCKET")"
 export PRIMETIME_WEBHOOK_SECRET="${PRIMETIME_WEBHOOK_SECRET:-dev-hook-secret}"
-"${SWIFT_BIN:-swift}" build --product PrimeTimeServer
-exec .build/debug/PrimeTimeServer
+exec Scripts/primetime-server
